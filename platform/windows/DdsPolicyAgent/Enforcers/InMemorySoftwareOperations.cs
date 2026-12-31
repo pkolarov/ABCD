@@ -8,11 +8,20 @@ namespace DDS.PolicyAgent.Enforcers;
 /// </summary>
 public sealed class InMemorySoftwareOperations : ISoftwareOperations
 {
-    private readonly HashSet<string> _installed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string?> _installed = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _downloadedFiles = new();
 
     /// <summary>Whether to simulate SHA-256 verification failure.</summary>
     public bool SimulateHashMismatch { get; set; }
+
+    /// <summary>Source URLs passed to <see cref="DownloadAndVerifyAsync"/>.</summary>
+    public List<string> Downloads { get; } = [];
+
+    /// <summary>Extra arguments of each <see cref="InstallMsi"/> call.</summary>
+    public List<string?> MsiInstalls { get; } = [];
+
+    /// <summary>Exit codes for the next installs, in order; 0 once empty.</summary>
+    public Queue<int> InstallExitCodes { get; } = new();
 
     public Task<string> DownloadAndVerifyAsync(
         string sourceUrl, string expectedSha256, CancellationToken ct = default)
@@ -23,13 +32,14 @@ public sealed class InMemorySoftwareOperations : ISoftwareOperations
 
         var fakePath = Path.Combine(Path.GetTempPath(), $"dds-fake-{Guid.NewGuid():N}.msi");
         _downloadedFiles[sourceUrl] = fakePath;
+        Downloads.Add(sourceUrl);
         return Task.FromResult(fakePath);
     }
 
     public int InstallMsi(string msiPath, string? extraArgs = null)
     {
-        _installed.Add(msiPath);
-        return 0;
+        MsiInstalls.Add(extraArgs);
+        return FinishInstall(msiPath);
     }
 
     public int UninstallMsi(string productCode)
@@ -40,16 +50,27 @@ public sealed class InMemorySoftwareOperations : ISoftwareOperations
 
     public int InstallExe(string exePath, string silentArgs)
     {
-        _installed.Add(exePath);
-        return 0;
+        return FinishInstall(exePath);
+    }
+
+    private int FinishInstall(string path)
+    {
+        var exitCode = InstallExitCodes.TryDequeue(out var code) ? code : 0;
+        if (exitCode == 0)
+            _installed[path] = null;
+        return exitCode;
     }
 
     public bool IsInstalled(string packageId)
-        => _installed.Contains(packageId);
+        => _installed.ContainsKey(packageId);
+
+    public string? GetInstalledVersion(string packageId)
+        => _installed.GetValueOrDefault(packageId);
 
     public string? GetUninstallString(string packageId)
-        => _installed.Contains(packageId) ? $"msiexec /x {packageId}" : null;
+        => _installed.ContainsKey(packageId) ? $"msiexec /x {packageId}" : null;
 
     /// <summary>Mark a package as installed (for test setup).</summary>
-    public void SeedInstalled(string packageId) => _installed.Add(packageId);
+    public void SeedInstalled(string packageId, string? version = null)
+        => _installed[packageId] = version;
 }

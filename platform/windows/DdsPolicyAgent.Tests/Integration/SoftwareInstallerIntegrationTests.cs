@@ -102,6 +102,22 @@ public sealed class SoftwareInstallerIntegrationTests : IDisposable
         Assert.True(_ops.IsInstalled("DDS Test Package"));
     }
 
+    [SkippableFact]
+    public void GetInstalledVersion_Reads_DisplayVersion()
+    {
+        SkipIfNotAdmin();
+        var msiPath = GetTestMsiFullPath();
+
+        Assert.Null(_ops.GetInstalledVersion("DDS Test Package"));
+
+        _ops.InstallMsi(msiPath);
+        _installed = true;
+
+        // By display name and by product code.
+        Assert.Equal(0, PackageVersion.Compare("1.0", _ops.GetInstalledVersion("DDS Test Package")));
+        Assert.Equal(0, PackageVersion.Compare("1.0", _ops.GetInstalledVersion(ProductCode)));
+    }
+
     // ----------------------------------------------------------------
     // Download + SHA-256 verification
     // ----------------------------------------------------------------
