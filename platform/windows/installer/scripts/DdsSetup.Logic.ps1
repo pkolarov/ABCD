@@ -359,7 +359,11 @@ function Get-ConsoleRows {
     $rows = New-Object 'System.Collections.Generic.List[string]'
     for ($y = 0; $y -lt $cells.GetLength(0); $y++) {
         $row = New-Object Text.StringBuilder
-        for ($x = 0; $x -lt $cells.GetLength(1); $x++) { [void]$row.Append($cells[$y, $x].Character) }
+        for ($x = 0; $x -lt $cells.GetLength(1); $x++) {
+            # Not inside the call: there the comma would separate arguments.
+            $cell = $cells[$y, $x]
+            [void]$row.Append($cell.Character)
+        }
         $rows.Add($row.ToString())
     }
     return $rows.ToArray()

@@ -474,7 +474,7 @@ function Get-StaleVersionQuestion {
     $mine = (Get-DdsProp $doc 'version' 0) -as [long]
     # Something that is no number is for the publish command to explain.
     if ($null -eq $mine -or $next -le 1 -or $mine -ge $next) { return '' }
-    return "Version $($next - 1) of '$(Get-DdsProp $doc 'policy_id' '')' is already published, so version $mine would be refused. Publish it as version $next?"
+    return "Version $($next - 1) of '$(Get-DdsProp $doc 'policy_id' '')' is already published, so version $mine would be refused. Publish it as version $($next)?"
 }
 
 function Resolve-ClaimPublish {

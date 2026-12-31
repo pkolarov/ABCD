@@ -177,11 +177,13 @@ Assert-True (-not ($console -match 'created[^."]*\bfirst (time|sign)')) "no text
 Section "A second administrator"
 . (Join-Path $PSScriptRoot 'DdsConsole.Logic.ps1')
 $words = @([regex]::Matches((Get-SecondAdminText), "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
-Assert-Equal 'sudo dds-user|Make THIS machine able to approve things|Manage people & admins|Make this person an admin' ($words -join '|') "the words were found"
+Assert-Equal 'Manage people & admins|Make THIS PC able to approve|Make this person an admin' ($words -join '|') "the words were found"
+foreach ($button in $words) { Assert-Has $console ('Content="' + $button.Replace('&', '&amp;')) "the console has the button '$button'" }
+# An ID made on a Mac or Linux computer can be made an administrator, too.
+Assert-Has $console "'sudo dds-user'" "the console names the tool of a Mac or Linux computer"
 foreach ($file in @('platform\linux\packaging\scripts\dds-user.sh', 'platform\macos\packaging\dds-user.sh')) {
-    Assert-Has ([IO.File]::ReadAllText((Join-Path $repo $file))) $words[1] "$file has this menu entry"
+    Assert-Has ([IO.File]::ReadAllText((Join-Path $repo $file))) 'Make THIS machine able to approve things' "$file has this menu entry"
 }
-foreach ($button in $words[2..3]) { Assert-Has $console ('Content="' + $button.Replace('&', '&amp;')) "the console has the button '$button'" }
 Assert-Has $console 'Test-CanMakeAdmin -Person $u' "the button follows the tested rule"
 Assert-Has $console 'x:Name="TbMgAdminNote"' "the list of administrators has a place for the text"
 

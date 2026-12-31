@@ -194,9 +194,14 @@ fn a_refusal_of_the_node_is_a_sentence() {
         (
             403,
             r#"{"error":"permission_denied"}"#,
-            "Make THIS machine able to approve things",
+            if cfg!(windows) {
+                "Make THIS PC able to approve"
+            } else {
+                "Make THIS machine able to approve things"
+            },
         ),
-        (500, "", "log"),
+        // Where to read the log differs between systems.
+        (500, "", "for the reason"),
     ] {
         let node = mock(status, body);
         let out = dds_fido2(&store, &VOUCH)

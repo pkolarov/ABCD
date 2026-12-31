@@ -84,6 +84,17 @@ impl HostOs {
         }
     }
 
+    /// How this machine gets the key of an administrator of its own.
+    pub const fn approve_here(self) -> &'static str {
+        match self {
+            HostOs::Windows => {
+                "open the DDS Console, choose \"Manage people & admins\" and then \"Make THIS PC \
+                 able to approve\""
+            }
+            _ => "run `sudo dds-user` and choose \"Make THIS machine able to approve things\"",
+        }
+    }
+
     /// How a machine of a domain that has an administrator gets one, too.
     pub const fn next_admin_setup(self) -> &'static str {
         match self {
@@ -357,9 +368,9 @@ fn code_sentence(code: &str, os: HostOs) -> Option<String> {
              and use the key that was registered."
             .to_string(),
         "permission_denied" => format!(
-            "The node refused. Usually this admin is not trusted on this machine yet (run \
-             `sudo dds-user` and choose \"Make THIS machine able to approve things\"), may not \
-             approve this kind of access, or there is nothing to revoke. {logs}"
+            "The node refused. Usually this admin is not trusted on this machine yet ({}), may \
+             not approve this kind of access, or there is nothing to revoke. {logs}",
+            os.approve_here()
         ),
         "invalid_input" | "invalid_request" => {
             "The node could not use the request: a value is missing or malformed.".to_string()
@@ -370,17 +381,19 @@ fn code_sentence(code: &str, os: HostOs) -> Option<String> {
         "subject_not_found" => "The node does not know this person or machine. Check the URN: \
              `dds cp enrolled-users` lists people, `dds platform devices` lists machines."
             .to_string(),
-        "not_a_domain_admin" => "This security key belongs to an admin this machine does not \
-             trust. Run `sudo dds-user` and choose \"Make THIS machine able to approve things\", \
-             then ask a trusted admin to promote it."
-            .to_string(),
+        "not_a_domain_admin" => format!(
+            "This security key belongs to an admin this machine does not trust. To set one up \
+             here, {}; then ask a trusted admin to promote it.",
+            os.approve_here()
+        ),
         "approval_right_missing" => "This admin may not give this kind of approval. Ask the first \
              admin of the domain to do it."
             .to_string(),
-        "admin_key_not_on_this_machine" => "The security key is right, but this admin's signing \
-             key is on another machine. Approve from the machine where the admin was set up, or \
-             run `sudo dds-user` here and choose \"Make THIS machine able to approve things\"."
-            .to_string(),
+        "admin_key_not_on_this_machine" => format!(
+            "The security key is right, but this admin's signing key is on another machine. \
+             Approve from the machine where the admin was set up, or set one up here: {}.",
+            os.approve_here()
+        ),
         "nothing_to_revoke" => {
             "This person has no active approval from this admin, so there is nothing to revoke."
                 .to_string()
@@ -682,6 +695,17 @@ mod tests {
         assert!(t(401, r#"{"error":"auth_failed"}"#).contains("Start the step again"));
         assert!(t(403, r#"{"error":"permission_denied"}"#).contains("sudo dds-user"));
         assert!(t(500, r#"{"error":"internal_error"}"#).contains("journalctl -u dds-node"));
+        // Windows has no `sudo` and no `dds-user`.
+        for code in [
+            "permission_denied",
+            "not_a_domain_admin",
+            "admin_key_not_on_this_machine",
+        ] {
+            let body = format!(r#"{{"error":"{code}"}}"#);
+            let said = NodeError::parse(403, body.as_bytes()).text(HostOs::Windows);
+            assert!(said.contains("Make THIS PC able to approve"), "{said}");
+            assert!(!said.contains("sudo"), "{said}");
+        }
         // Older node: a sentence in `error`.
         assert_eq!(
             t(400, r#"{"error":"device_urn is required"}"#),

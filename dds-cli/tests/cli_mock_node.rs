@@ -745,7 +745,14 @@ fn publisher_status_steps_carry_the_platform() {
         .says(&[
             "Can publish:     NO",
             "dds policy publisher-init --platform linux",
-            "sudo dds-fido2 vouch --subject-urn urn:vouchsafe:n.x --purpose dds:policy-publisher-linux",
+            // Named after the tool of the system `dds` runs on.
+            if cfg!(windows) {
+                "dds-enroll-user.exe --vouch --subject-urn urn:vouchsafe:n.x \
+                 --purpose dds:policy-publisher-linux"
+            } else {
+                "sudo dds-fido2 vouch --subject-urn urn:vouchsafe:n.x \
+                 --purpose dds:policy-publisher-linux"
+            },
         ])
         .never_says(&["dds admin vouch"]);
 }
@@ -880,7 +887,12 @@ fn enrolled_users_show_who_may_sign_in() {
         assert_eq!(line.contains(','), dated, "only when it matters: {line}");
     }
     assert!(ran.out.contains("After the date shown"), "{}", ran.out);
-    assert!(ran.out.contains("sudo dds-user"));
+    let tool = if cfg!(windows) {
+        "DDS Console"
+    } else {
+        "sudo dds-user"
+    };
+    assert!(ran.out.contains(tool), "{}", ran.out);
     assert_eq!(n.request().param("include_revoked"), Some("1"));
     assert_eq!(n.dds(&["cp", "enrolled-users", "--json"]).ok().json(), body);
     assert_eq!(n.requests()[1].param("include_revoked"), None);

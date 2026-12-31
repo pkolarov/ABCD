@@ -21,7 +21,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev
-      - run: cargo test --workspace --all-features
+      - run: cargo test --no-fail-fast --workspace --all-features
 
   clippy:
     name: cargo clippy
@@ -176,7 +176,7 @@ jobs:
       - name: Build Rust workspace (x86_64-pc-windows-msvc)
         run: cargo build --workspace --target x86_64-pc-windows-msvc
       - name: Test Rust workspace (x86_64-pc-windows-msvc)
-        run: cargo test --workspace --target x86_64-pc-windows-msvc
+        run: cargo test --no-fail-fast --workspace --target x86_64-pc-windows-msvc
 
       # ---- C++ native components (MSBuild) ----
       - name: Add MSBuild to PATH
