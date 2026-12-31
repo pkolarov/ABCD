@@ -867,28 +867,43 @@ function Resolve-InitialPage {
       <Grid x:Name="PageDecommission" Visibility="Collapsed">
         <Grid.RowDefinitions>
           <RowDefinition Height="Auto"/>
-          <RowDefinition Height="Auto"/>
-          <RowDefinition Height="Auto"/>
           <RowDefinition Height="*"/>
+          <RowDefinition Height="150"/>
         </Grid.RowDefinitions>
         <TextBlock Grid.Row="0" FontSize="16" FontWeight="SemiBold" Foreground="#B33A00"
                    Text="Remove DDS / leave the domain on this machine"/>
-        <TextBlock Grid.Row="1" Foreground="#555555" Margin="0,6,0,10" TextWrapping="Wrap"
-                   Text="This wipes this machine's DDS domain identity (node key, domain files, admission cert) and stops the services, returning the machine to an un-provisioned state. Windows accounts already created on this PC are NOT deleted. Use this before uninstalling, or to re-join a different domain."/>
-        <StackPanel Grid.Row="2">
-          <CheckBox x:Name="CbDecomRevoke" Margin="0,0,0,6"
-                    Content="Also revoke this machine's admission so peers stop trusting it (recommended)"/>
-          <TextBlock Foreground="#888888" FontSize="11" TextWrapping="Wrap" Margin="20,0,0,10"
-                     Text="Requires the domain key on THIS machine. If the domain key lives elsewhere, leave this off and run 'dds-node revoke-admission' from the machine that has it. Without revocation, other nodes keep trusting this machine's peer id until its admission cert expires."/>
-          <CheckBox x:Name="CbDecomConfirm" Margin="0,0,0,10"
-                    Content="I understand this wipes DDS provisioning state on this machine."/>
-          <StackPanel Orientation="Horizontal">
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,6,0,0">
+          <StackPanel Margin="0,0,10,0">
+            <TextBlock Foreground="#555555" Margin="0,0,0,10" TextWrapping="Wrap"
+                       Text="This wipes this machine's DDS domain identity (node key, domain files, admission cert) and stops the services, returning the machine to an un-provisioned state. Windows accounts already created on this PC are NOT deleted. Use this before uninstalling, or to re-join a different domain."/>
+
+            <!-- Shown only while domain_key.bin is on this machine. -->
+            <Border x:Name="PnlDecomKey" Visibility="Collapsed" Background="#FFF6E5"
+                    BorderBrush="#E0A030" BorderThickness="1" Padding="10,8" Margin="0,0,0,12">
+              <StackPanel>
+                <TextBlock FontWeight="SemiBold" Text="This machine holds the domain key"/>
+                <TextBlock TextWrapping="Wrap" Margin="0,4,0,0"
+                           Text="Leaving deletes it here. Without it nobody can revoke a machine or make new provision bundles for this domain again, and it cannot be recreated. Save a copy first, for example on a USB stick that you keep in a safe place."/>
+                <TextBlock x:Name="TbDecomKeyProtect" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                <Button x:Name="BtnDecomSaveKey" Content="Save a copy of the domain key..."
+                        Padding="12,4" Margin="0,8,0,0" HorizontalAlignment="Left"/>
+                <TextBlock x:Name="TbDecomKeyStatus" TextWrapping="Wrap" Margin="0,4,0,0" Foreground="#555555"/>
+                <CheckBox x:Name="CbDecomDeleteKey" IsEnabled="False" Margin="0,8,0,0"
+                          Content="The copy is in a safe place. Delete the domain key from this machine."/>
+              </StackPanel>
+            </Border>
+
+            <CheckBox x:Name="CbDecomRevoke" Margin="0,0,0,4"
+                      Content="Also sign a revocation of this machine, so the others can stop trusting it (recommended)"/>
+            <TextBlock x:Name="TbDecomRevokeHelp" Foreground="#666666" FontSize="11" TextWrapping="Wrap" Margin="20,0,0,10"/>
+            <CheckBox x:Name="CbDecomConfirm" Margin="0,0,0,10"
+                      Content="I understand this wipes DDS provisioning state on this machine."/>
             <Button x:Name="BtnDecomRun" Content="Leave domain / wipe state" IsEnabled="False"
-                    Padding="14,6" Margin="0,0,10,0" Background="#F3D6C6"/>
-            <TextBlock x:Name="TbDecomStatus" VerticalAlignment="Center" Foreground="#555555"/>
+                    Padding="14,6" HorizontalAlignment="Left" Background="#F3D6C6"/>
+            <TextBlock x:Name="TbDecomStatus" TextWrapping="Wrap" Margin="0,8,0,0" Foreground="#555555"/>
           </StackPanel>
-        </StackPanel>
-        <TextBox Grid.Row="3" x:Name="TbDecomLog" IsReadOnly="True" FontFamily="Consolas" FontSize="11"
+        </ScrollViewer>
+        <TextBox Grid.Row="2" x:Name="TbDecomLog" IsReadOnly="True" FontFamily="Consolas" FontSize="11"
                  Margin="0,10,0,0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                  TextWrapping="NoWrap" Background="#1e1e1e" Foreground="#dcdcdc"/>
       </Grid>
@@ -943,7 +958,8 @@ $names = @(
     'BtnManage','BtnMgRefreshUsers','CbMgShowRevoked','LbMgUsers','TbMgUserDetail',
     'BtnMgOffboard','BtnMgMakeAdmin','BtnMgRefreshAdmins','LbMgAdmins','TbMgAdminDetail',
     'BtnMgRemoveAdmin','TbMgReplStatus','TbMgLog',
-    'CbDecomRevoke','CbDecomConfirm','BtnDecomRun','TbDecomStatus','TbDecomLog','BtnDecommission',
+    'PnlDecomKey','TbDecomKeyProtect','BtnDecomSaveKey','TbDecomKeyStatus','CbDecomDeleteKey',
+    'CbDecomRevoke','TbDecomRevokeHelp','CbDecomConfirm','BtnDecomRun','TbDecomStatus','TbDecomLog','BtnDecommission',
     'PubBanner','TbPubStatus','BtnPubCheck','BtnPubCopyGrant','BtnPubAuthorize',
     'BtnEnrollNewPerson','TbEnrollNpStatus','CbClaimSubject','BtnLoadUsers','TbClaimSubject','TbAcctUser','TbAcctFullName','TbAcctGroups',
     'RbAcctAllDevices','RbAcctDevice','TbAcctDeviceUrn','CbAcctPwNever','BtnCreateAccount',
@@ -1102,6 +1118,7 @@ function Update-NavForPage {
             $el.BtnNext.Visibility = 'Hidden'
             $el.BtnBack.IsEnabled = ($script:pageStack.Count -gt 0)
             $el.BtnCancel.Content = 'Close'
+            Enter-DecomPage
         }
         'PageError' {
             $el.HdrSubtitle.Text = 'Error'
@@ -1485,6 +1502,21 @@ function Run-Bootstrap {
         return
     }
 
+    # "Wipe any existing state" covers this machine's own state. The domain
+    # key of an existing domain needs its own yes (see Confirm-DomainKeyRemoval);
+    # with the box off, the bootstrap window asks for both itself.
+    $deleteKey = $false
+    if ($el.CbForce.IsChecked) {
+        $deleteKey = Test-Path -LiteralPath (Join-Path $NodeData 'domain_key.bin')
+        $why = Confirm-DomainKeyRemoval | Select-Object -Last 1
+        if ($why -cne '') {
+            $el.TbIdentityWarn.Text = $why
+            Show-Page -Name 'PageNewDomain_Identity' -NoStack
+            return
+        }
+    }
+    $el.TbIdentityWarn.Text = ''
+
     Stop-AdminSetupWait
     $script:provisionBundleSeeded = $false
     Show-Page -Name 'PageNewDomain_Run'
@@ -1504,6 +1536,7 @@ function Run-Bootstrap {
     )
     if ($el.RbPass.IsChecked)  { $args += '-NoFido2' }
     if ($el.CbForce.IsChecked) { $args += '-Force' }
+    if ($deleteKey)            { $args += '-DeleteDomainKey' }
 
     $script:bootstrapProcess = Start-Process `
         -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" `
@@ -1536,9 +1569,11 @@ function Run-Bootstrap {
 # Every value spliced into one of these payloads MUST go through this
 # first — it is the ONLY correct way to embed arbitrary text inside a
 # PowerShell single-quoted literal.
+# PowerShell also ends such a literal at the typographic quotes U+2018,
+# U+2019, U+201A and U+201B, so those are doubled as well.
 function ConvertTo-SingleQuotedLiteral {
     param([string]$Value)
-    return $Value -replace "'", "''"
+    return $Value -replace "(['\u2018\u2019\u201A\u201B])", '$1$1'
 }
 
 function Save-ProvisionBundleCopy {
@@ -2189,10 +2224,14 @@ $el.BtnResumeRestart.add_Click({
         Set-Error -Message "Reset-DdsBootstrap.ps1 not found at $ResetScript."
         return
     }
-    Start-Process `
-        -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" `
-        -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$ResetScript`"",'-Force') `
-        -Wait
+    $keyHere = Test-Path -LiteralPath (Join-Path $NodeData 'domain_key.bin')
+    $why = Confirm-DomainKeyRemoval | Select-Object -Last 1
+    if ($why -cne '') { $el.ResumeDetail.Text = $why; return }
+    $code = Start-DdsPowerShell -Arguments (Get-ResetArguments -Script $ResetScript -InstallDir $InstallRoot -DataDir $DataRoot -DeleteDomainKey:$keyHere)
+    if ($code -ne 0) {
+        Set-Error -Message "The old setup was not fully removed (exit $code)." -Detail "Close programs that use files in $DataRoot, then run this in PowerShell as administrator to see what is left:`r`n& `"$ResetScript`""
+        return
+    }
     Show-Page -Name 'PageWelcome' -NoStack
 })
 $el.BtnResumeNew.add_Click({ Show-Page -Name 'PageWelcome' -NoStack })
@@ -3142,79 +3181,488 @@ $el.BtnMgRemoveAdmin.add_Click({
 })
 
 # ── Decommission / leave domain page ──────────────────────────────
-function Update-DecomButton {
-    $el.BtnDecomRun.IsEnabled = [bool]$el.CbDecomConfirm.IsChecked
+# Two facts shape this flow:
+#   1. A machine cannot deliver its own revocation. A running node reads its
+#      revocation list only at start, and a node that finds its own peer id
+#      in that list refuses to start. So the console signs the revocation,
+#      keeps the file OUTSIDE everything the wipe (or a later uninstall)
+#      deletes, and tells the operator to import it on another machine.
+#   2. domain_key.bin lives in node-data\, which the wipe deletes. The whole
+#      domain depends on that key, so the wipe needs a checked copy and a
+#      separate yes.
+# Nothing is deleted until the copy and the revocation (if asked for) are
+# both on disk. DdsConsole.LeaveDomain.Tests.ps1 runs these functions.
+#
+# Paths under the copy's folder are built with [IO.Path]::Combine: Join-Path
+# throws in Windows PowerShell 5.1 when the drive (a USB stick) is gone.
+$script:decomBackupDir      = ''
+$script:decomRevocationFile = ''
+$script:decomRevokedPeerId  = ''
+$script:decomPeerId         = ''
+$script:decomRunning        = $false
+
+function Test-PathInside {
+    param([string]$Path, [string]$Parent)
+    $sep = [IO.Path]::DirectorySeparatorChar
+    $a = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/') + $sep
+    $b = [IO.Path]::GetFullPath($Parent).TrimEnd('\', '/') + $sep
+    return $a.StartsWith($b, [StringComparison]::OrdinalIgnoreCase)
 }
-$el.CbDecomConfirm.add_Click({ Update-DecomButton })
-$el.BtnDecomRun.add_Click({
-    if (-not $el.CbDecomConfirm.IsChecked) { return }
+
+# Byte-for-byte comparison (these files are a few KB). Missing, unreadable
+# or empty files are never "the same".
+function Test-SameContent {
+    param([string]$PathA, [string]$PathB)
+    try {
+        $a = [Convert]::ToBase64String([IO.File]::ReadAllBytes($PathA))
+        $b = [Convert]::ToBase64String([IO.File]::ReadAllBytes($PathB))
+    } catch { return $false }
+    return ($a.Length -gt 0 -and $a -ceq $b)
+}
+
+# How domain_key.bin is protected. The file is a CBOR map whose first entry
+# is "v", the format version (dds-node/src/domain_store.rs, VERSION_*):
+# 1 and 4 = plain, 2 and 5 = passphrase, 3 = security key.
+function Get-DomainKeyProtection {
+    param([string]$Path)
+    try { $b = [IO.File]::ReadAllBytes($Path) } catch { return 'unknown' }
+    if ($b.Length -lt 4 -or $b[1] -ne 0x61 -or $b[2] -ne 0x76) { return 'unknown' }
+    switch ([int]$b[3]) {
+        1       { return 'none' }
+        4       { return 'none' }
+        2       { return 'passphrase' }
+        5       { return 'passphrase' }
+        3       { return 'securitykey' }
+        default { return 'unknown' }
+    }
+}
+
+function Get-DomainKeyProtectionText {
+    param([string]$Protection)
+    switch ($Protection) {
+        'none'        { return 'This key has no protection of its own: whoever gets the copy controls the domain.' }
+        'passphrase'  { return 'The copy opens only with the passphrase set when the domain was created. Keep that too.' }
+        'securitykey' { return 'The copy opens only with the security key used when the domain was created. Keep that too.' }
+        default       { return 'Keep the passphrase or security key that belongs to it as well.' }
+    }
+}
+
+# True when $BackupDir holds an exact copy of the domain key (and of
+# domain.toml, which every command that uses the key also needs).
+function Test-DomainKeyBackup {
+    param([string]$SourceDir, [string]$BackupDir)
+    if (-not $BackupDir) { return $false }
+    foreach ($name in @('domain_key.bin', 'domain.toml')) {
+        $src = [IO.Path]::Combine($SourceDir, $name)
+        if ($name -eq 'domain.toml' -and -not (Test-Path -LiteralPath $src)) { continue }
+        if (-not (Test-SameContent -PathA $src -PathB ([IO.Path]::Combine($BackupDir, $name)))) { return $false }
+    }
+    return $true
+}
+
+# Copy the domain key into a new folder under $TargetDir, check the copy,
+# and return the new folder. Throws with a readable message otherwise.
+function Save-DomainKeyBackup {
+    param([string]$SourceDir, [string]$TargetDir, [string[]]$ForbiddenRoots)
+    foreach ($root in $ForbiddenRoots) {
+        if (Test-PathInside -Path $TargetDir -Parent $root) {
+            throw "Leaving or uninstalling DDS deletes $root. Choose a folder somewhere else."
+        }
+    }
+    # An uninstall also deletes this folder in every user profile.
+    if (([IO.Path]::GetFullPath($TargetDir).TrimEnd('\', '/') + '\') -match '\\AppData\\Local\\DDS\\') {
+        throw "Uninstalling DDS deletes $TargetDir. Choose a folder somewhere else."
+    }
+    $dir = [IO.Path]::Combine($TargetDir, ("DDS-domain-key-{0}-{1:yyyyMMdd-HHmmss}" -f $env:COMPUTERNAME, (Get-Date)))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    foreach ($name in @('domain_key.bin', 'domain.toml')) {
+        $src = [IO.Path]::Combine($SourceDir, $name)
+        if (Test-Path -LiteralPath $src) {
+            Copy-Item -LiteralPath $src -Destination ([IO.Path]::Combine($dir, $name))
+        }
+    }
+    if (-not (Test-DomainKeyBackup -SourceDir $SourceDir -BackupDir $dir)) {
+        throw "The copy in $dir does not match the original. Do not rely on it."
+    }
+    return $dir
+}
+
+# What still stops the wipe, or '' when nothing does.
+function Get-DecomBlocker {
+    param([bool]$KeyHere, [bool]$BackupOk, [bool]$DeleteKeyTicked, [bool]$WipeTicked)
+    if ($KeyHere -and -not $BackupOk)        { return 'Save a copy of the domain key first.' }
+    if ($KeyHere -and -not $DeleteKeyTicked) { return 'Confirm that the copy of the domain key is in a safe place.' }
+    if (-not $WipeTicked)                    { return 'Tick the last box to confirm the wipe.' }
+    return ''
+}
+
+function Get-ResetArguments {
+    param([string]$Script, [string]$InstallDir, [string]$DataDir, [switch]$DeleteDomainKey)
+    # Start-Process joins these with spaces and quotes nothing by itself.
+    $list = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$Script`"", '-Force',
+              '-InstallRoot', "`"$($InstallDir.TrimEnd('\'))`"",
+              '-DataRoot',    "`"$($DataDir.TrimEnd('\'))`"")
+    if ($DeleteDomainKey) { $list += '-DeleteDomainKey' }
+    return $list
+}
+
+# Run Windows PowerShell and return its exit code; with -OutFile the window
+# is hidden and what it prints goes to that file. An unknown exit code
+# counts as a failure, never as 0.
+function Start-DdsPowerShell {
+    param([string[]]$Arguments, [string]$OutFile = '')
+    $sp = @{
+        FilePath     = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+        ArgumentList = $Arguments
+        PassThru     = $true
+        Wait         = $true
+    }
+    if ($OutFile) { $sp['NoNewWindow'] = $true; $sp['RedirectStandardOutput'] = $OutFile }
+    $p = Start-Process @sp
+    if ($null -eq $p.ExitCode) { return -1 }
+    return [int]$p.ExitCode
+}
+
+# The script that signs the revocation in its own window. A visible window
+# is needed for the security key prompt (see Run-JoinUnseal). dds-node reads
+# the passphrase only from DDS_DOMAIN_PASSPHRASE and never asks for it, so
+# the window asks and sets it for that one process.
+function New-SelfRevocationPayload {
+    param([string]$NodeExe, [string]$KeyFile, [string]$DomainFile, [string]$PeerId, [string]$OutFile, [string]$Protection)
+    $ask = if ($Protection -eq 'passphrase' -or $Protection -eq 'unknown') { '$true' } else { '$false' }
+    $text = @'
+Write-Host 'Signing the revocation of this machine with the domain key.'
+if (__ASK__) {
+    $secure = Read-Host 'Domain key passphrase' -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    $env:DDS_DOMAIN_PASSPHRASE = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+} else {
+    Write-Host 'If your security key blinks, touch it.'
+}
+$global:LASTEXITCODE = 1
+& '__NODEBIN__' revoke-admission --domain-key '__KEY__' --domain '__DOMAIN__' --peer-id '__PEER__' --reason 'left the domain' --out '__OUT__'
+$code = $LASTEXITCODE
+if ($code -ne 0) {
+    Write-Host ''
+    Write-Host "=== Not signed (exit $code) ===" -ForegroundColor Red
+    Read-Host 'Press Enter to close'
+}
+exit $code
+'@
+    # .Replace() and not -replace: '$' in a path is special to -replace.
+    $text = $text.Replace('__ASK__',     $ask)
+    $text = $text.Replace('__NODEBIN__', (ConvertTo-SingleQuotedLiteral $NodeExe))
+    $text = $text.Replace('__KEY__',     (ConvertTo-SingleQuotedLiteral $KeyFile))
+    $text = $text.Replace('__DOMAIN__',  (ConvertTo-SingleQuotedLiteral $DomainFile))
+    $text = $text.Replace('__PEER__',    (ConvertTo-SingleQuotedLiteral $PeerId))
+    $text = $text.Replace('__OUT__',     (ConvertTo-SingleQuotedLiteral $OutFile))
+    return $text
+}
+
+# What the operator must do with the signed file. Shown in the log and saved
+# next to the file, because the log is gone once the console is closed.
+function Get-RevocationInstructions {
+    param([string]$Computer, [string]$PeerId, [string]$File)
+    $name = [IO.Path]::GetFileName($File)
+    return @(
+        "Revocation of $Computer (peer id $PeerId)",
+        "",
+        "The other machines in the domain keep trusting $Computer until one of them imports this file.",
+        "From that machine it spreads to the others by itself.",
+        "",
+        "1. Copy this file to a machine that is still in the domain:",
+        "     $File",
+        "   Do not take domain_key.bin along.",
+        "",
+        "2. Import it there. After --in, write where you put the file.",
+        "   Windows (PowerShell as administrator):",
+        "     & `"C:\Program Files\DDS\bin\dds-node.exe`" import-revocation --data-dir `"C:\ProgramData\DDS\node-data`" --config `"C:\Program Files\DDS\config\node.toml`" --in `".\$name`"",
+        "   Linux:",
+        "     sudo dds-node import-revocation --data-dir /var/lib/dds/node --config /var/lib/dds/dds.toml --in ./$name",
+        "   macOS:",
+        "     sudo dds-node import-revocation --data-dir `"/Library/Application Support/DDS/node-data`" --config `"/Library/Application Support/DDS/dds.toml`" --in ./$name",
+        "",
+        "3. Restart DDS on that machine. It reads the list only when it starts.",
+        "   Windows:  Restart-Service DdsNode -Force",
+        "   Linux:    sudo systemctl restart dds-node",
+        "   macOS:    sudo launchctl kickstart -k system/com.dds.node"
+    )
+}
+
+function Get-LocalPeerId {
+    try {
+        $info = Invoke-DdsNodeGet -Path '/v1/node/info' | ConvertFrom-Json
+        return [string]$info.peer_id
+    } catch { return '' }
+}
+
+function Set-DecomStatus {
+    param([string]$Text, [string]$Color = '#555555')
+    $el.TbDecomStatus.Text = $Text
+    $el.TbDecomStatus.Foreground = [Windows.Media.BrushConverter]::new().ConvertFromString($Color)
+    # The steps below block this thread, so let the window draw the text now.
+    # "Loaded" ranks after drawing and before input: clicks stay queued.
+    try { [void]$window.Dispatcher.Invoke([Action]{ }, [Windows.Threading.DispatcherPriority]::Loaded) } catch { }
+}
+
+# While leaving runs, the window takes no clicks and can't be closed (see
+# add_Closing below). Clicks made meanwhile wait in the queue; "Background"
+# ranks after input, so they are dropped before the window opens up again.
+function Set-DecomLock {
+    param([bool]$Locked)
+    if ($Locked) {
+        $script:decomRunning = $true
+        $window.IsEnabled = $false
+    } else {
+        try { [void]$window.Dispatcher.Invoke([Action]{ }, [Windows.Threading.DispatcherPriority]::Background) } catch { }
+        $window.IsEnabled = $true
+        $script:decomRunning = $false
+    }
+}
+
+# What the page and the disk say right now.
+function Get-DecomReadiness {
+    $keyHere  = Test-Path -LiteralPath (Join-Path $NodeData 'domain_key.bin')
+    $backupOk = $keyHere -and (Test-DomainKeyBackup -SourceDir $NodeData -BackupDir $script:decomBackupDir)
+    $blocker  = Get-DecomBlocker -KeyHere $keyHere -BackupOk $backupOk `
+        -DeleteKeyTicked ([bool]$el.CbDecomDeleteKey.IsChecked) -WipeTicked ([bool]$el.CbDecomConfirm.IsChecked)
+    return [pscustomobject]@{ KeyHere = $keyHere; BackupOk = $backupOk; Blocker = $blocker }
+}
+
+function Update-DecomButton {
+    $now = Get-DecomReadiness
+    $el.CbDecomDeleteKey.IsEnabled = $now.BackupOk
+    if (-not $now.BackupOk) {
+        $el.CbDecomDeleteKey.IsChecked = $false
+        if ($now.KeyHere -and $script:decomBackupDir) {
+            $el.TbDecomKeyStatus.Text = "The copy can't be read any more: $script:decomBackupDir. Put the drive back or save a new copy."
+        }
+    }
+    $el.BtnDecomRun.IsEnabled = ($now.Blocker -eq '')
+}
+
+function Enter-DecomPage {
+    $keyFile = Join-Path $NodeData 'domain_key.bin'
+    if (Test-Path -LiteralPath $keyFile) {
+        $el.PnlDecomKey.Visibility = 'Visible'
+        $el.TbDecomKeyProtect.Text = Get-DomainKeyProtectionText -Protection (Get-DomainKeyProtection -Path $keyFile)
+        $el.CbDecomRevoke.IsEnabled = $true
+        $el.TbDecomRevokeHelp.Text = "The signed file is saved next to the copy of the domain key. It has no effect until you import it on another machine of the domain; this page shows how. Until then the others keep trusting this machine's peer id, at most until its admission cert expires."
+    } else {
+        $el.PnlDecomKey.Visibility = 'Collapsed'
+        $el.CbDecomRevoke.IsChecked = $false
+        $el.CbDecomRevoke.IsEnabled = $false
+        $el.TbDecomRevokeHelp.Text = "The domain key is not on this machine, so it cannot be signed here. Run 'dds-node revoke-admission' on the machine that has the key; the peer id to use is shown here after leaving. Until then the others keep trusting this machine, at most until its admission cert expires."
+    }
+    Update-DecomButton
+}
+
+function Select-DomainKeyBackupFolder {
+    Add-Type -AssemblyName System.Windows.Forms
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = 'Where should the copy of the domain key go? A new folder is made there.'
+    $dlg.ShowNewFolderButton = $true
+    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return '' }
+    return $dlg.SelectedPath
+}
+
+function Save-DecomKeyCopy {
+    try {
+        $target = Select-DomainKeyBackupFolder
+        if (-not $target) { return }
+        $script:decomBackupDir = Save-DomainKeyBackup -SourceDir $NodeData -TargetDir $target -ForbiddenRoots @($DataRoot, $InstallRoot)
+        $el.TbDecomKeyStatus.Text = "Saved and checked: $script:decomBackupDir"
+    } catch {
+        $el.TbDecomKeyStatus.Text = "Not saved. $($_.Exception.Message)"
+    }
+    Update-DecomButton
+}
+
+function Show-DdsQuestion {
+    param([string]$Text, [string]$Title)
+    return ([Windows.MessageBox]::Show($Text, $Title, 'YesNo', 'Warning', 'No') -eq 'Yes')
+}
+
+# Ask before a new setup replaces the domain key that is on this machine
+# (used by "Start a new domain" and by "Discard and start over"). Returns ''
+# when there is no key or the operator agreed, otherwise the reason to show.
+# Callers test for exactly '', so an unexpected result never means "agreed".
+function Confirm-DomainKeyRemoval {
+    $keyFile = Join-Path $NodeData 'domain_key.bin'
+    if (-not (Test-Path -LiteralPath $keyFile)) { return '' }
+    $kept  = 'Nothing was changed. The domain key is still on this machine.'
+    $title = 'Delete the domain key?'
+
+    # A setup that never finished leaves this marker, and a key that nobody
+    # depends on yet. The marker can outlive a setup that did finish, so ask.
+    if (Test-Path -LiteralPath (Join-Path $DataRoot 'bootstrap\.in-progress.json')) {
+        if (Show-DdsQuestion -Title $title -Text "This also deletes the domain key that the interrupted setup made on this machine.`n`nThat is fine if no other machine has joined this domain. If one has, choose No and use 'Leave domain...' on the service status page: it saves a copy of the key first.`n`nDelete the domain key and start over?") { return '' }
+        return $kept
+    }
+
+    if (-not (Show-DdsQuestion -Title $title -Text "This machine holds the domain key of an existing domain. A new domain replaces it.`n`nWithout that key nobody can revoke a machine or make new provision bundles for the existing domain again, and it cannot be recreated. So a copy must be saved first.`n`nThe other machines keep trusting this one. To revoke it as well, choose No and use 'Leave domain...' on the service status page.`n`nChoose a folder for the copy now?")) { return $kept }
+    try {
+        $target = Select-DomainKeyBackupFolder
+        if (-not $target) { return $kept }
+        $dir = Save-DomainKeyBackup -SourceDir $NodeData -TargetDir $target -ForbiddenRoots @($DataRoot, $InstallRoot)
+    } catch { return "$kept The copy was not saved: $($_.Exception.Message)" }
+
+    $protect = Get-DomainKeyProtectionText -Protection (Get-DomainKeyProtection -Path $keyFile)
+    if (-not (Show-DdsQuestion -Title $title -Text "The copy is saved and checked:`n$dir`n`n$protect`n`nDelete the domain key from this machine and start the new domain?")) {
+        return "$kept The copy is in $dir"
+    }
+    # The question may have been open for a while; the copy must still be there.
+    if (-not (Test-DomainKeyBackup -SourceDir $NodeData -BackupDir $dir)) {
+        return "$kept The copy can't be read any more: $dir"
+    }
+    return ''
+}
+
+# Sign this machine's revocation into the copy's folder. Returns $true only
+# when the signed file is there. Otherwise it has said why on the page.
+function Save-SelfRevocation {
+    param([string]$PeerId)
+    # A retry after a wipe that failed: the node is stopped by then, and the
+    # file is already signed. Don't ask for the key a second time.
+    if ($script:decomRevocationFile -and (Test-Path -LiteralPath $script:decomRevocationFile) -and
+        (-not $PeerId -or $PeerId -eq $script:decomRevokedPeerId)) {
+        Append-Log $el.TbDecomLog "[decom] using the revocation signed before: $script:decomRevocationFile"
+        return $true
+    }
+    if (-not $PeerId) {
+        Append-Log $el.TbDecomLog "[decom] the node did not answer, so this machine's peer id is unknown."
+        Set-DecomStatus "Nothing was deleted. The revocation needs this machine's peer id, and the DdsNode service did not answer. Start it on the service status page and try again, or untick the revocation to leave without one." '#B00020'
+        return $false
+    }
+    $keyFile = Join-Path $NodeData 'domain_key.bin'
+    $out     = [IO.Path]::Combine($script:decomBackupDir, "revocation-$env:COMPUTERNAME.cbor")
+    if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
+    Set-DecomStatus "Signing the revocation. Follow the new window."
+    Append-Log $el.TbDecomLog "[decom] signing: dds-node revoke-admission --peer-id $PeerId --out $out"
+    $payload = New-SelfRevocationPayload -NodeExe $NodeBin -KeyFile $keyFile -DomainFile (Join-Path $NodeData 'domain.toml') `
+        -PeerId $PeerId -OutFile $out -Protection (Get-DomainKeyProtection -Path $keyFile)
+    $cmd  = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
+    $code = Start-DdsPowerShell -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $cmd)
+    if ($code -ne 0 -or -not (Test-Path -LiteralPath $out -PathType Leaf)) {
+        Append-Log $el.TbDecomLog "[decom] revoke-admission did not produce the file (exit $code)."
+        Set-DecomStatus "Nothing was deleted. The revocation was not signed (exit $code). Try again, or untick the revocation to leave without one." '#B00020'
+        return $false
+    }
+    $script:decomRevocationFile = $out
+    $script:decomRevokedPeerId  = $PeerId
+    Append-Log $el.TbDecomLog "[decom] signed. No other machine knows about it yet."
+    try {
+        Get-RevocationInstructions -Computer $env:COMPUTERNAME -PeerId $PeerId -File $out |
+            Set-Content -LiteralPath ([IO.Path]::Combine($script:decomBackupDir, 'READ-ME-revocation.txt')) -Encoding UTF8
+    } catch {
+        Append-Log $el.TbDecomLog "[decom] could not save the instructions next to it: $($_.Exception.Message)"
+    }
+    return $true
+}
+
+function Invoke-LeaveDomain {
+    if ($script:decomRunning) { return }
+    $now = Get-DecomReadiness
+    if ($now.Blocker) { Set-DecomStatus "Nothing was deleted. $($now.Blocker)" '#B00020'; Update-DecomButton; return }
+    $keyHere = $now.KeyHere
+
     $el.BtnDecomRun.IsEnabled = $false
     $el.TbDecomLog.Clear()
-
-    # Optionally revoke this machine's admission first (best-effort;
-    # requires the domain key on THIS machine). We record the intent in a
-    # journal so a crash between revoke and wipe is visible on next launch.
-    Write-Journal -Flow 'decommission' -State @{ status='started'; revoke=[bool]$el.CbDecomRevoke.IsChecked }
-
-    if ($el.CbDecomRevoke.IsChecked) {
-        $el.TbDecomStatus.Text = "Revoking this machine's admission..."
-        Append-Log $el.TbDecomLog "[decom] attempting: dds-node revoke-admission (needs the domain key on this machine)"
-        try {
-            $peerId = ''
-            try {
-                $info = Invoke-DdsNodeGet -Path '/v1/node/info' | ConvertFrom-Json
-                $peerId = [string]$info.peer_id
-            } catch { }
-            $domainKey = Join-Path $NodeData 'domain_key.bin'
-            $domainToml = Join-Path $NodeData 'domain.toml'
-            if (-not ((Test-Path $domainKey) -and (Test-Path $domainToml) -and $peerId)) {
-                Append-Log $el.TbDecomLog "[decom] skipping revocation: domain key not on this machine or peer id unknown. Run 'dds-node revoke-admission' from the machine that holds the domain key."
-            } else {
-                # dds-node revoke-admission --domain-key <f> --domain <f> --peer-id <id> --out <f>
-                $args2 = @('revoke-admission','--domain-key',$domainKey,'--domain',$domainToml,'--peer-id',$peerId,'--out',(Join-Path $NodeData 'self-revocation.cbor'))
-                $p = Start-Process -FilePath $NodeBin -ArgumentList $args2 -NoNewWindow -PassThru -Wait
-                if ($p.ExitCode -eq 0) {
-                    Append-Log $el.TbDecomLog "[decom] admission revoked; importing so it fans out to peers before we stop..."
-                    $imp = @('import-revocation','--file',(Join-Path $NodeData 'self-revocation.cbor'))
-                    Start-Process -FilePath $NodeBin -ArgumentList $imp -NoNewWindow -PassThru -Wait | Out-Null
-                    # Give gossip a moment to fan the revocation out.
-                    Start-Sleep -Seconds 2
-                } else {
-                    Append-Log $el.TbDecomLog "[decom] revoke-admission exited $($p.ExitCode); continuing with local wipe."
-                }
-            }
-        } catch {
-            Append-Log $el.TbDecomLog "[decom] revocation step failed: $($_.Exception.Message). Continuing with local wipe."
-        }
-    }
-
-    # Wipe local provisioning state via the existing Reset script (-Force).
-    if (-not (Test-Path $ResetScript)) {
-        Append-Log $el.TbDecomLog "[decom] Reset-DdsBootstrap.ps1 not found -- reinstall the MSI."
-        $el.TbDecomStatus.Text = "Reset script missing."
-        Clear-Journal -Flow 'decommission'
-        $el.BtnDecomRun.IsEnabled = $true
+    if (-not (Test-Path -LiteralPath $ResetScript)) {
+        Append-Log $el.TbDecomLog "[decom] not found: $ResetScript"
+        Set-DecomStatus "Nothing was deleted. The reset script is missing; reinstall the MSI and try again." '#B00020'
+        Update-DecomButton
         return
     }
-    $el.TbDecomStatus.Text = "Wiping DDS state..."
-    Append-Log $el.TbDecomLog "[decom] running Reset-DdsBootstrap.ps1 -Force ..."
+
+    $revoke = $keyHere -and [bool]$el.CbDecomRevoke.IsChecked
+    # Best-effort record, so a crash between signing and wiping is visible.
+    Write-Journal -Flow 'decommission' -State @{ status='started'; revoke=$revoke }
+    $wiping = $false
+    $outFile = ''
     try {
-        $p = Start-Process -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" `
-            -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$ResetScript`"",'-Force') `
-            -NoNewWindow -PassThru -Wait
-        if ($p.ExitCode -eq 0) {
-            Append-Log $el.TbDecomLog "[decom] DONE. This machine has left the domain. You can now uninstall DDS or join a different domain."
-            $el.TbDecomStatus.Text = "Done -- machine left the domain."
-        } else {
-            Append-Log $el.TbDecomLog "[decom] Reset exited $($p.ExitCode)."
-            $el.TbDecomStatus.Text = "Reset failed (exit $($p.ExitCode))."
+        Set-DecomLock $true
+        # Keep the peer id: after a wipe that failed the node no longer
+        # answers, and it is what an admin needs to revoke this machine.
+        $peerId = Get-LocalPeerId
+        if ($peerId) { $script:decomPeerId = $peerId } else { $peerId = $script:decomPeerId }
+        if ($peerId) { Append-Log $el.TbDecomLog "[decom] peer id of this machine: $peerId" }
+        if ($revoke) {
+            # Only the function's own last word counts: any stray output in
+            # front of a $false would make the whole result look true.
+            $signedNow = Save-SelfRevocation -PeerId $peerId | Select-Object -Last 1
+            if ($signedNow -ne $true) { return }
         }
+
+        Set-DecomStatus "Wiping DDS state..."
+        $outFile = [IO.Path]::GetTempFileName()
+
+        # The signing window may have been open for minutes. Look at the copy
+        # and the ticks once more, with nothing between this and the wipe.
+        $now = Get-DecomReadiness
+        if ($now.Blocker -or $now.KeyHere -ne $keyHere) {
+            $why = if ($now.KeyHere -and -not $now.BackupOk) {
+                "The copy of the domain key can't be read any more. Put the drive back or save a new copy, then try again."
+            } elseif ($now.Blocker) { $now.Blocker } else { 'The domain files changed meanwhile. Try again.' }
+            Append-Log $el.TbDecomLog "[decom] stopped before the wipe: $why"
+            Set-DecomStatus "Nothing was deleted. $why" '#B00020'
+            return
+        }
+        Append-Log $el.TbDecomLog "[decom] running Reset-DdsBootstrap.ps1 ..."
+        $wiping  = $true
+        $code = Start-DdsPowerShell -OutFile $outFile `
+            -Arguments (Get-ResetArguments -Script $ResetScript -InstallDir $InstallRoot -DataDir $DataRoot -DeleteDomainKey:$keyHere)
+        foreach ($line in @(Get-Content -LiteralPath $outFile)) { Append-Log $el.TbDecomLog "  $line" }
+
+        if ($code -ne 0 -or (Test-Path -LiteralPath $NodeData)) {
+            Append-Log $el.TbDecomLog "[decom] the wipe did not finish (exit $code)."
+            Set-DecomStatus "The wipe did not finish (exit $code), so domain files may still be on this machine. The log below says what is left. Try again." '#B00020'
+            return
+        }
+
+        Append-Log $el.TbDecomLog "[decom] DONE. This machine has left the domain. You can now uninstall DDS or join a different domain."
+        if ($script:decomBackupDir) { Append-Log $el.TbDecomLog "[decom] the domain key is gone from this machine. The copy is in $script:decomBackupDir" }
+        $signed = $script:decomRevocationFile
+        if ($signed) {
+            Append-Log $el.TbDecomLog ""
+            foreach ($line in (Get-RevocationInstructions -Computer $env:COMPUTERNAME -PeerId $script:decomRevokedPeerId -File $signed)) {
+                Append-Log $el.TbDecomLog $line
+            }
+            $readMe = [IO.Path]::Combine([IO.Path]::GetDirectoryName($signed), 'READ-ME-revocation.txt')
+            $where  = if (Test-Path -LiteralPath $readMe) { "The log below and $readMe say how." } else { "The log below says how. Copy it before you close this window." }
+            Set-DecomStatus "This machine has left the domain. One step is left: the other machines still trust it until you import the revocation on one of them. $where" '#9A5B00'
+        } else {
+            $how = " This machine's peer id is not known, because the node did not answer."
+            if ($peerId) {
+                $how = ' The log below shows the command.'
+                Append-Log $el.TbDecomLog "[decom] to revoke this machine, run this where the domain key is, then import the file on a machine of the domain:"
+                Append-Log $el.TbDecomLog "  dds-node revoke-admission --domain-key domain_key.bin --domain domain.toml --peer-id $peerId --out revocation-$env:COMPUTERNAME.cbor"
+            }
+            Set-DecomStatus "This machine has left the domain, but it was not revoked. If the domain has other machines, they keep trusting its peer id until its admission cert expires or an admin revokes it.$how" '#9A5B00'
+        }
+        # A later join in this same window gets a new identity and key.
+        $script:decomBackupDir = ''; $script:decomRevocationFile = ''; $script:decomRevokedPeerId = ''; $script:decomPeerId = ''
+        $el.CbDecomConfirm.IsChecked = $false
+        $el.TbDecomKeyStatus.Text = ''
     } catch {
-        Append-Log $el.TbDecomLog "[decom] wipe failed: $($_.Exception.Message)"
-        $el.TbDecomStatus.Text = "Wipe failed."
+        Append-Log $el.TbDecomLog "[decom] failed: $($_.Exception.Message)"
+        $what = if ($wiping) { 'The wipe may be incomplete.' } else { 'Nothing was deleted.' }
+        Set-DecomStatus "$what $($_.Exception.Message)" '#B00020'
+    } finally {
+        if ($outFile) { Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue }
+        Clear-Journal -Flow 'decommission'
+        try { Enter-DecomPage } finally { Set-DecomLock $false }
     }
-    Clear-Journal -Flow 'decommission'
-    $el.BtnDecomRun.IsEnabled = $true
+}
+
+$el.BtnDecomSaveKey.add_Click({ Save-DecomKeyCopy })
+$el.CbDecomDeleteKey.add_Click({ Update-DecomButton })
+$el.CbDecomConfirm.add_Click({ Update-DecomButton })
+$el.BtnDecomRun.add_Click({ Invoke-LeaveDomain })
+$window.add_Closing({
+    param($s, $e)
+    if ($script:decomRunning) { $e.Cancel = $true }
 })
 
 $el.BtnUsersPolicy.add_Click({ Show-Page -Name 'PagePolicy' })
