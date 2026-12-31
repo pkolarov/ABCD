@@ -3156,7 +3156,7 @@ impl DdsNode {
     /// wrapping it in a `GossipEnvelopeV3` when the domain has the
     /// `enc-v3` capability.
     ///
-    /// Returns `Ok(())` even when gossipsub reports `InsufficientPeers`
+    /// Returns `Ok(())` even when gossipsub reports `NoPeersSubscribedToTopic`
     /// (no mesh peers yet) because callers log that condition
     /// separately via the loadtest / e2e harness. Any other publish
     /// error is returned as a `String`.
@@ -3187,7 +3187,7 @@ impl DdsNode {
             cbor
         };
         match self.swarm.behaviour_mut().gossipsub.publish(topic, wire) {
-            Ok(_) | Err(libp2p::gossipsub::PublishError::InsufficientPeers) => {}
+            Ok(_) | Err(libp2p::gossipsub::PublishError::NoPeersSubscribedToTopic) => {}
             Err(e) => return Err(format!("gossipsub publish: {e:?}")),
         }
         Ok(())

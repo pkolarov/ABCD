@@ -19,7 +19,12 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/example/dds"
-rust-version = "1.85"
+rust-version = "1.88"
+
+[workspace.lints.clippy]
+# From rust-version 1.88 on, clippy asks to merge nested `if let`s into let
+# chains. That is a matter of style; the existing code keeps its form.
+collapsible_if = "allow"
 
 [workspace.dependencies]
 # Core (no_std compatible)
@@ -49,7 +54,7 @@ zeroize = { version = "1", features = ["derive"] }
 redb = "2"
 
 # Networking
-libp2p = { version = "0.55", features = ["gossipsub", "kad", "mdns", "noise", "tcp", "quic", "yamux", "tokio", "macros", "identify", "request-response", "cbor"] }
+libp2p = { version = "0.57", features = ["gossipsub", "kad", "mdns", "noise", "tcp", "quic", "yamux", "tokio", "macros", "identify", "request-response", "cbor"] }
 tokio = { version = "1", features = ["full"] }
 
 # Auth

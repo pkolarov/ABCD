@@ -397,10 +397,10 @@ async fn publish_fixture(
 
     // C-3: build self-attestation + self-vouches for the publisher-capability
     // purposes. These are included in every publish iteration (see loop below)
-    // to guard against gossipsub InsufficientPeers races: wait_for_mesh returns
+    // to guard against gossipsub NoPeersSubscribedToTopic races: wait_for_mesh returns
     // as soon as admission completes, but gossipsub subscription exchange is a
     // separate event that may arrive in the very next poll cycle. If the first
-    // iteration's publish_gossip_op returns InsufficientPeers the vouches are
+    // iteration's publish_gossip_op returns NoPeersSubscribedToTopic the vouches are
     // silently dropped; sending them again on iteration 2+ ensures they arrive
     // before the policy token in the same gossip burst, satisfying
     // `publisher_capability_ok` on node_a.

@@ -14,7 +14,6 @@ use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use futures::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -29,78 +28,90 @@ use crate::admission::{AdmissionRequest, AdmissionResponse};
 use crate::pq_envelope::{EpochKeyRequest, EpochKeyResponse};
 use crate::sync::{SyncRequest, SyncResponse};
 
-/// Combined network behaviour for DDS nodes.
-#[derive(NetworkBehaviour)]
-pub struct DdsBehaviour {
-    /// Gossipsub for directory operation propagation.
-    pub gossipsub: gossipsub::Behaviour,
-    /// Kademlia DHT for peer discovery and routing.
-    pub kademlia: kad::Behaviour<kad::store::MemoryStore>,
-    /// mDNS for local network peer discovery (toggleable via config).
-    pub mdns: libp2p::swarm::behaviour::toggle::Toggle<mdns::tokio::Behaviour>,
-    /// Identify protocol for exchanging peer metadata.
-    pub identify: identify::Behaviour,
-    /// Anti-entropy / catch-up sync over libp2p `request_response`.
-    /// Lets a node that missed gossip messages (offline window, slow
-    /// peer, message loss) pull the diff from any connected peer. The
-    /// in-memory protocol is `SyncRequest`/`SyncResponse` defined in
-    /// `dds_net::sync`; the wire format is CBOR via the built-in codec.
-    /// Resolves B6 (the gossipsub-only delivery gap surfaced by the
-    /// 2026-04-09 chaos soak).
-    pub sync: request_response::Behaviour<BoundedCborCodec<SyncRequest, SyncResponse>>,
-    /// **H-12 (security review)**: per-peer admission handshake.
-    /// Immediately after Noise completes, each side asks the other
-    /// for its admission cert over `/dds/admission/1.0.0/<domain>`
-    /// and verifies it against the domain pubkey + its own `PeerId`
-    /// expectation. Only admitted peers are allowed to publish into
-    /// gossip or request sync; `dds-node` enforces the check against
-    /// the result of this exchange. Kept as a separate behaviour
-    /// (not piggybacked on `sync`) so the protocol version can evolve
-    /// independently.
-    pub admission: request_response::cbor::Behaviour<AdmissionRequest, AdmissionResponse>,
-    /// **Z-1 Phase B.5 (`docs/pqc-phase-b-plan.md` §4.5 + §4.5.1)**:
-    /// per-recipient epoch-key release exchange on
-    /// `/dds/epoch-keys/1.0.0/<domain>`. Used by:
-    ///
-    /// 1. A publisher pushing fresh
-    ///    [`crate::pq_envelope::EpochKeyRelease`] blobs to
-    ///    already-admitted peers when it rotates mid-connection (the
-    ///    H-12 piggy-back on
-    ///    [`AdmissionResponse::epoch_key_releases`] only fires on
-    ///    fresh handshakes).
-    /// 2. A receiver that observes a
-    ///    [`crate::pq_envelope::GossipEnvelopeV3`] for a
-    ///    `(publisher, epoch_id)` it has no cached key for emitting
-    ///    a single [`EpochKeyRequest`] for late-join recovery.
-    ///
-    /// Both sides advertise the protocol so either party can
-    /// initiate; `dds-node` drives the request side from the
-    /// rotation timer and the gossip-decrypt-miss path. Kept as a
-    /// separate behaviour (not piggybacked on `sync` or `admission`)
-    /// so the protocol version can evolve independently as the
-    /// epoch-key wire format changes — Phase B.4's `EpochKeyRelease`
-    /// already has additive `pq_signature: Option<…>`, but a future
-    /// v4 release shape (e.g., MLS-style rekey) would bump this
-    /// protocol while leaving sync / admission untouched.
-    pub epoch_keys: request_response::cbor::Behaviour<EpochKeyRequest, EpochKeyResponse>,
-    /// **M-1 (pre-prod review 2026-07-24)**: connection admission caps.
-    ///
-    /// The swarm binds `0.0.0.0:4001` by default, and every inbound
-    /// connection costs a Noise handshake plus an admission-challenge
-    /// allocation that lingers until the H-12 attempt budget is spent.
-    /// Without a ceiling an attacker rotating keypairs (so the PeerId
-    /// denylist never bites) can hold an unbounded number of half-open
-    /// and established connections. `connection_limits` denies past the
-    /// cap at the swarm layer, *before* any handshake work is done —
-    /// [`libp2p::swarm::SwarmEvent::IncomingConnectionError`] is emitted
-    /// instead. `dds-node` complements this with a wall-clock deadline
-    /// on connections that never complete admission.
-    ///
-    /// Declared last so the derived `DdsBehaviourEvent` variants for the
-    /// protocol behaviours above keep their ordinals; this behaviour's
-    /// event type is [`std::convert::Infallible`], so its variant is
-    /// never constructed.
-    pub limits: connection_limits::Behaviour,
+pub use behaviour::{DdsBehaviour, DdsBehaviourEvent};
+
+// `connection_limits` never emits an event: its event type is `Infallible`,
+// which newer compilers treat as the never type. The code that
+// `derive(NetworkBehaviour)` generates for that field then trips
+// `unreachable_code`. The allow has to sit on a module, because it does not
+// reach the generated impls from the struct.
+#[allow(unreachable_code)]
+mod behaviour {
+    use super::*;
+
+    /// Combined network behaviour for DDS nodes.
+    #[derive(NetworkBehaviour)]
+    pub struct DdsBehaviour {
+        /// Gossipsub for directory operation propagation.
+        pub gossipsub: gossipsub::Behaviour,
+        /// Kademlia DHT for peer discovery and routing.
+        pub kademlia: kad::Behaviour<kad::store::MemoryStore>,
+        /// mDNS for local network peer discovery (toggleable via config).
+        pub mdns: libp2p::swarm::behaviour::toggle::Toggle<mdns::tokio::Behaviour>,
+        /// Identify protocol for exchanging peer metadata.
+        pub identify: identify::Behaviour,
+        /// Anti-entropy / catch-up sync over libp2p `request_response`.
+        /// Lets a node that missed gossip messages (offline window, slow
+        /// peer, message loss) pull the diff from any connected peer. The
+        /// in-memory protocol is `SyncRequest`/`SyncResponse` defined in
+        /// `dds_net::sync`; the wire format is CBOR via the built-in codec.
+        /// Resolves B6 (the gossipsub-only delivery gap surfaced by the
+        /// 2026-04-09 chaos soak).
+        pub sync: request_response::Behaviour<BoundedCborCodec<SyncRequest, SyncResponse>>,
+        /// **H-12 (security review)**: per-peer admission handshake.
+        /// Immediately after Noise completes, each side asks the other
+        /// for its admission cert over `/dds/admission/1.0.0/<domain>`
+        /// and verifies it against the domain pubkey + its own `PeerId`
+        /// expectation. Only admitted peers are allowed to publish into
+        /// gossip or request sync; `dds-node` enforces the check against
+        /// the result of this exchange. Kept as a separate behaviour
+        /// (not piggybacked on `sync`) so the protocol version can evolve
+        /// independently.
+        pub admission: request_response::cbor::Behaviour<AdmissionRequest, AdmissionResponse>,
+        /// **Z-1 Phase B.5 (`docs/pqc-phase-b-plan.md` §4.5 + §4.5.1)**:
+        /// per-recipient epoch-key release exchange on
+        /// `/dds/epoch-keys/1.0.0/<domain>`. Used by:
+        ///
+        /// 1. A publisher pushing fresh
+        ///    [`crate::pq_envelope::EpochKeyRelease`] blobs to
+        ///    already-admitted peers when it rotates mid-connection (the
+        ///    H-12 piggy-back on
+        ///    [`AdmissionResponse::epoch_key_releases`] only fires on
+        ///    fresh handshakes).
+        /// 2. A receiver that observes a
+        ///    [`crate::pq_envelope::GossipEnvelopeV3`] for a
+        ///    `(publisher, epoch_id)` it has no cached key for emitting
+        ///    a single [`EpochKeyRequest`] for late-join recovery.
+        ///
+        /// Both sides advertise the protocol so either party can
+        /// initiate; `dds-node` drives the request side from the
+        /// rotation timer and the gossip-decrypt-miss path. Kept as a
+        /// separate behaviour (not piggybacked on `sync` or `admission`)
+        /// so the protocol version can evolve independently as the
+        /// epoch-key wire format changes — Phase B.4's `EpochKeyRelease`
+        /// already has additive `pq_signature: Option<…>`, but a future
+        /// v4 release shape (e.g., MLS-style rekey) would bump this
+        /// protocol while leaving sync / admission untouched.
+        pub epoch_keys: request_response::cbor::Behaviour<EpochKeyRequest, EpochKeyResponse>,
+        /// **M-1 (pre-prod review 2026-07-24)**: connection admission caps.
+        ///
+        /// The swarm binds `0.0.0.0:4001` by default, and every inbound
+        /// connection costs a Noise handshake plus an admission-challenge
+        /// allocation that lingers until the H-12 attempt budget is spent.
+        /// Without a ceiling an attacker rotating keypairs (so the PeerId
+        /// denylist never bites) can hold an unbounded number of half-open
+        /// and established connections. `connection_limits` denies past the
+        /// cap at the swarm layer, *before* any handshake work is done —
+        /// [`libp2p::swarm::SwarmEvent::IncomingConnectionError`] is emitted
+        /// instead. `dds-node` complements this with a wall-clock deadline
+        /// on connections that never complete admission.
+        ///
+        /// Declared last so the derived `DdsBehaviourEvent` variants for the
+        /// protocol behaviours above keep their ordinals; this behaviour's
+        /// event type is [`std::convert::Infallible`], so its variant is
+        /// never constructed.
+        pub limits: connection_limits::Behaviour,
+    }
 }
 
 /// **Single-node review 2026-10-13** — wire size caps for the anti-entropy
@@ -165,7 +176,6 @@ fn cbor_decode_error(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
 
-#[async_trait]
 impl<Req, Resp> request_response::Codec for BoundedCborCodec<Req, Resp>
 where
     Req: Send + Serialize + DeserializeOwned,

@@ -16,3 +16,6 @@ postcard = { workspace = true }
 [dev-dependencies]
 rand = { workspace = true }
 tempfile = "3"
+
+[lints]
+workspace = true
