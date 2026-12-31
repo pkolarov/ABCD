@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using DDS.PolicyAgent.MacOS.Config;
@@ -179,7 +180,7 @@ public sealed class HostProfileOperations : IProfileOperations
         return false;
     }
 
-    private static string NormalizeSha(string sha)
+    internal static string NormalizeSha(string sha)
         => sha.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
             ? sha["sha256:".Length..].ToLowerInvariant()
             : sha.ToLowerInvariant();
@@ -270,9 +271,6 @@ public sealed class ProfileEnforcer : IEnforcer
                 var b64 = item.GetProperty("mobileconfig_b64").GetString()
                     ?? throw new InvalidOperationException("missing mobileconfig_b64");
 
-                if (_ops.IsInstalled(identifier, sha))
-                    return $"[NO-OP] {desc} (already installed)";
-
                 byte[] payload;
                 try
                 {
@@ -282,6 +280,21 @@ public sealed class ProfileEnforcer : IEnforcer
                 {
                     throw new InvalidOperationException("invalid mobileconfig base64", ex);
                 }
+
+                // Check the payload against its declared hash before the
+                // "already installed" shortcut: that shortcut trusts the
+                // declared hash, so a mismatched document would otherwise
+                // be reported as applied.
+                var expectedSha = HostProfileOperations.NormalizeSha(sha);
+                var actualSha = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+                if (!string.Equals(expectedSha, actualSha, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        $"profile hash mismatch for '{identifier}': expected {expectedSha}, got {actualSha}");
+                }
+
+                if (_ops.IsInstalled(identifier, sha))
+                    return $"[NO-OP] {desc} (already installed)";
 
                 _ops.Install(identifier, displayName, sha, payload);
                 _log.LogInformation("Profiles: installed {Identifier}", identifier);
