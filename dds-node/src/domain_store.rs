@@ -137,10 +137,8 @@ struct HybridKeyMaterial {
     #[serde(with = "serde_bytes")]
     pq_sk: Vec<u8>,
     /// ML-DSA-65 public key (1,952 bytes). Carried alongside the
-    /// secret so `DomainPqKey::from_secret_bytes` can run its
-    /// secret/public self-test at load time without re-deriving the
-    /// public key (which would require an extra round-trip through
-    /// pqcrypto-mldsa internals we don't expose).
+    /// secret so `DomainPqKey::from_secret_bytes` can compare it with
+    /// the public key computed from the secret at load time.
     #[serde(with = "serde_bytes")]
     pq_pk: Vec<u8>,
 }

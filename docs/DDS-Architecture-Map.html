@@ -2874,7 +2874,7 @@ cr("x-core",["The rules of the game","dds-core"],["Notes, trust, signatures","No
  {like:"Like the rule book of a card game. It says which moves are legal. It does not deal the cards, keep the score or carry messages between the players: other parts do that.",
   x:["The crate starts with `#![cfg_attr(not(feature = \"std\"), no_std)]` and `extern crate alloc`. Its two features, `std` and `pq`, are both on by default, and the other crates of the workspace take it that way. `pq` adds ML-DSA-65, ML-KEM-768, X25519, HKDF and ChaCha20-Poly1305.",
    "With `std` the crate reads the system clock and asks for random numbers. It opens no file and no socket. It has no logging dependency: a failed check comes back as a value, for example a `TokenError`, a `TrustError` or a `PolicyDecision`.",
-   "The workspace pins `pqcrypto-mldsa` with that crate’s own `std` feature. The CI job that cross-compiled for `thumbv7em-none-eabihf` was removed with the note that the dependencies pull in `std`, and no workflow builds the crate with `--no-default-features`."],
+   "With `pq` the crate links AWS-LC through `aws-lc-rs` for ML-DSA-65. That library needs an operating system. The CI job that cross-compiled for `thumbv7em-none-eabihf` was removed with the note that the dependencies pull in `std`, and no workflow builds the crate with `--no-default-features`."],
   f:[["Modules","crypto, identity, token, trust, policy, crdt, envelope, audit, key_provider, cbor_canonical, cbor_bounded"],
    ["Default features","`std` and `pq`"],
    ["`key_provider`","one interface for the admission key: a file today, the Secure Enclave on Macs, a TPM later"],

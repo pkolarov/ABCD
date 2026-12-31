@@ -24,13 +24,9 @@
 
 use core::fmt;
 
+#[cfg(feature = "pq")]
+use dds_core::crypto::mldsa65::{self, MlDsa65KeyPair};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-#[cfg(feature = "pq")]
-use pqcrypto_mldsa::mldsa65;
-#[cfg(feature = "pq")]
-use pqcrypto_traits::sign::{
-    DetachedSignature, PublicKey as PqPublicKey, SecretKey as PqSecretKey,
-};
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -53,10 +49,10 @@ pub(crate) const REVOCATION_PQ_PREFIX_V2: &[u8] = b"dds-revocation-v2/mldsa65\x0
 
 /// ML-DSA-65 (FIPS 204) public key length, in bytes.
 #[cfg(feature = "pq")]
-pub const MLDSA65_PK_LEN: usize = 1952;
+pub const MLDSA65_PK_LEN: usize = mldsa65::PUBLIC_KEY_LEN;
 /// ML-DSA-65 detached-signature length, in bytes.
 #[cfg(feature = "pq")]
-pub const MLDSA65_SIG_LEN: usize = 3309;
+pub const MLDSA65_SIG_LEN: usize = mldsa65::SIGNATURE_LEN;
 
 /// **Z-1 Phase B.3** — wire-form length of a hybrid X25519 + ML-KEM-768
 /// public key (32 + 1184 = 1216 bytes), as ridden on
@@ -245,68 +241,51 @@ pub trait DomainSigner {
 }
 
 /// **Z-1 Phase A** — ML-DSA-65 (FIPS 204) keypair owned by a hybrid
-/// [`DomainKey`]. Wraps the raw `pqcrypto-mldsa` types so callers
-/// don't need a direct dep on the underlying crate, and so the
-/// secret-key bytes can be exported/imported for on-disk persistence.
+/// [`DomainKey`]. Wraps [`dds_core::crypto::mldsa65`] so the secret-key
+/// bytes can be exported/imported for on-disk persistence.
 #[cfg(feature = "pq")]
-pub struct DomainPqKey {
-    secret_key: mldsa65::SecretKey,
-    public_key: mldsa65::PublicKey,
-}
+pub struct DomainPqKey(MlDsa65KeyPair);
 
 #[cfg(feature = "pq")]
 impl DomainPqKey {
-    /// Generate a fresh ML-DSA-65 keypair. (`pqcrypto-mldsa` uses its
-    /// own internal RNG — no `rng` parameter exposed.)
+    /// Generate a fresh ML-DSA-65 keypair. (The library uses its own
+    /// internal RNG — no `rng` parameter exposed.)
     pub fn generate() -> Self {
-        let (public_key, secret_key) = mldsa65::keypair();
-        Self {
-            secret_key,
-            public_key,
-        }
+        Self(MlDsa65KeyPair::generate())
     }
 
     /// Reconstruct from raw secret-key bytes (for loading a persisted
-    /// hybrid domain key from disk). Recomputes the matching public key
-    /// from the secret material via a one-shot self-test sign so a
-    /// corrupt secret blob is rejected at load time rather than the
-    /// first signing attempt.
+    /// hybrid domain key from disk). The import computes the public key
+    /// from the secret one, so a corrupt secret blob and a secret stored
+    /// with a foreign public key are both rejected at load time rather
+    /// than at the first signing attempt.
     pub fn from_secret_bytes(sk_bytes: &[u8], pk_bytes: &[u8]) -> Result<Self, DomainError> {
-        let secret_key = mldsa65::SecretKey::from_bytes(sk_bytes)
+        let key = MlDsa65KeyPair::from_secret_bytes(sk_bytes)
             .map_err(|e| DomainError::Crypto(format!("ml-dsa-65 secret: {e}")))?;
-        let public_key = mldsa65::PublicKey::from_bytes(pk_bytes)
-            .map_err(|e| DomainError::Crypto(format!("ml-dsa-65 public: {e}")))?;
-        // Cheap self-test: sign a fixed sentinel and verify with the
-        // claimed public key. Catches the "secret + foreign public"
-        // mismatch at load time.
-        let probe = b"dds-pq-self-test\x00";
-        let sig = mldsa65::detached_sign(probe, &secret_key);
-        mldsa65::verify_detached_signature(&sig, probe, &public_key)
-            .map_err(|_| DomainError::Crypto("ml-dsa-65 secret/public mismatch".into()))?;
-        Ok(Self {
-            secret_key,
-            public_key,
-        })
+        if key.public_key_bytes() != pk_bytes {
+            return Err(DomainError::Crypto(
+                "ml-dsa-65 secret/public mismatch".into(),
+            ));
+        }
+        Ok(Self(key))
     }
 
     /// Raw ML-DSA-65 public-key bytes (1,952 bytes, [`MLDSA65_PK_LEN`]).
     pub fn public_key_bytes(&self) -> Vec<u8> {
-        self.public_key.as_bytes().to_vec()
+        self.0.public_key_bytes().to_vec()
     }
 
     /// Raw ML-DSA-65 secret-key bytes (for on-disk persistence —
     /// callers must protect these at the same level as the Ed25519
     /// secret).
     pub fn secret_key_bytes(&self) -> Vec<u8> {
-        self.secret_key.as_bytes().to_vec()
+        self.0.secret_key_bytes()
     }
 
     /// Sign a message with this PQ key, returning the raw 3,309-byte
     /// detached signature ([`MLDSA65_SIG_LEN`]).
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
-        mldsa65::detached_sign(message, &self.secret_key)
-            .as_bytes()
-            .to_vec()
+        self.0.sign(message)
     }
 }
 
@@ -771,14 +750,10 @@ fn verify_pq_admission_signature(
             pq_signature.len()
         )));
     }
-    let pk = mldsa65::PublicKey::from_bytes(pq_pubkey)
-        .map_err(|e| DomainError::Crypto(format!("ml-dsa-65 pk: {e}")))?;
-    let sig = mldsa65::DetachedSignature::from_bytes(pq_signature)
-        .map_err(|e| DomainError::Signature(format!("ml-dsa-65 sig: {e}")))?;
     let mut prefixed = Vec::with_capacity(ADMISSION_PQ_PREFIX_V2.len() + body_bytes.len());
     prefixed.extend_from_slice(ADMISSION_PQ_PREFIX_V2);
     prefixed.extend_from_slice(body_bytes);
-    mldsa65::verify_detached_signature(&sig, &prefixed, &pk)
+    mldsa65::verify(pq_pubkey, &prefixed, pq_signature)
         .map_err(|e| DomainError::Signature(format!("ml-dsa-65 verify: {e}")))
 }
 
@@ -924,14 +899,10 @@ fn verify_pq_revocation_signature(
             pq_signature.len()
         )));
     }
-    let pk = mldsa65::PublicKey::from_bytes(pq_pubkey)
-        .map_err(|e| DomainError::Crypto(format!("ml-dsa-65 pk: {e}")))?;
-    let sig = mldsa65::DetachedSignature::from_bytes(pq_signature)
-        .map_err(|e| DomainError::Signature(format!("ml-dsa-65 sig: {e}")))?;
     let mut prefixed = Vec::with_capacity(REVOCATION_PQ_PREFIX_V2.len() + body_bytes.len());
     prefixed.extend_from_slice(REVOCATION_PQ_PREFIX_V2);
     prefixed.extend_from_slice(body_bytes);
-    mldsa65::verify_detached_signature(&sig, &prefixed, &pk)
+    mldsa65::verify(pq_pubkey, &prefixed, pq_signature)
         .map_err(|e| DomainError::Signature(format!("ml-dsa-65 verify: {e}")))
 }
 

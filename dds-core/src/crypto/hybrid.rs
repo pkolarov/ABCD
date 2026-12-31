@@ -19,16 +19,15 @@
 
 use alloc::vec::Vec;
 use ed25519_dalek::{Signer, SigningKey as EdSigningKey};
-use pqcrypto_mldsa::mldsa65;
-use pqcrypto_traits::sign::{DetachedSignature, PublicKey as PqPublicKey};
 
+use super::mldsa65::{self, MlDsa65KeyPair};
 use super::traits::*;
 
 /// Sizes for the hybrid key/signature format.
 const ED25519_PK_LEN: usize = 32;
 const ED25519_SIG_LEN: usize = 64;
-const MLDSA65_PK_LEN: usize = 1952;
-const MLDSA65_SIG_LEN: usize = 3309;
+const MLDSA65_PK_LEN: usize = mldsa65::PUBLIC_KEY_LEN;
+const MLDSA65_SIG_LEN: usize = mldsa65::SIGNATURE_LEN;
 
 /// **M-2** — scheme-specific domain prefix for the Ed25519
 /// component of a v2 hybrid signature. Null-terminated so a longer
@@ -48,19 +47,16 @@ fn prefixed(prefix: &'static [u8], msg: &[u8]) -> Vec<u8> {
 /// Hybrid signing key: Ed25519 + ML-DSA-65.
 pub struct HybridEdMldsa {
     ed_key: EdSigningKey,
-    pq_sk: mldsa65::SecretKey,
-    pq_pk: mldsa65::PublicKey,
+    pq_key: MlDsa65KeyPair,
 }
 
 impl HybridEdMldsa {
     /// Generate a new hybrid keypair.
     pub fn generate<R: rand_core::CryptoRngCore>(rng: &mut R) -> Self {
         let ed_key = EdSigningKey::generate(rng);
-        let (pq_pk, pq_sk) = mldsa65::keypair();
         Self {
             ed_key,
-            pq_sk,
-            pq_pk,
+            pq_key: MlDsa65KeyPair::generate(),
         }
     }
 
@@ -68,7 +64,7 @@ impl HybridEdMldsa {
     pub fn public_key_bundle(&self) -> PublicKeyBundle {
         let mut bytes = Vec::with_capacity(ED25519_PK_LEN + MLDSA65_PK_LEN);
         bytes.extend_from_slice(&self.ed_key.verifying_key().to_bytes());
-        bytes.extend_from_slice(self.pq_pk.as_bytes());
+        bytes.extend_from_slice(self.pq_key.public_key_bytes());
         PublicKeyBundle {
             scheme: SchemeId::HybridEdMldsa65,
             bytes,
@@ -81,11 +77,11 @@ impl HybridEdMldsa {
     #[doc(hidden)]
     pub fn sign_v1(&self, message: &[u8]) -> SignatureBundle {
         let ed_sig = self.ed_key.sign(message);
-        let pq_sig = mldsa65::detached_sign(message, &self.pq_sk);
+        let pq_sig = self.pq_key.sign(message);
 
         let mut bytes = Vec::with_capacity(ED25519_SIG_LEN + MLDSA65_SIG_LEN);
         bytes.extend_from_slice(&ed_sig.to_bytes());
-        bytes.extend_from_slice(pq_sig.as_bytes());
+        bytes.extend_from_slice(&pq_sig);
         SignatureBundle {
             scheme: SchemeId::HybridEdMldsa65,
             bytes,
@@ -103,11 +99,11 @@ impl HybridEdMldsa {
         let ed_msg = prefixed(ED_PREFIX_V2, message);
         let pq_msg = prefixed(PQ_PREFIX_V2, message);
         let ed_sig = self.ed_key.sign(&ed_msg);
-        let pq_sig = mldsa65::detached_sign(&pq_msg, &self.pq_sk);
+        let pq_sig = self.pq_key.sign(&pq_msg);
 
         let mut bytes = Vec::with_capacity(ED25519_SIG_LEN + MLDSA65_SIG_LEN);
         bytes.extend_from_slice(&ed_sig.to_bytes());
-        bytes.extend_from_slice(pq_sig.as_bytes());
+        bytes.extend_from_slice(&pq_sig);
         SignatureBundle {
             scheme: SchemeId::HybridEdMldsa65,
             bytes,
@@ -149,13 +145,7 @@ pub fn verify_hybrid_v2(
     let ed_msg = prefixed(ED_PREFIX_V2, message);
     let pq_msg = prefixed(PQ_PREFIX_V2, message);
     super::classical::verify_ed25519(ed_pk_bytes, &ed_msg, ed_sig_bytes)?;
-    let pq_pk =
-        mldsa65::PublicKey::from_bytes(pq_pk_bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
-    let pq_sig = mldsa65::DetachedSignature::from_bytes(pq_sig_bytes)
-        .map_err(|_| CryptoError::InvalidSignature)?;
-    mldsa65::verify_detached_signature(&pq_sig, &pq_msg, &pq_pk)
-        .map_err(|_| CryptoError::InvalidSignature)?;
-    Ok(())
+    mldsa65::verify(pq_pk_bytes, &pq_msg, pq_sig_bytes)
 }
 
 /// Pre-M-2 hybrid verifier — kept so tests can pin legacy bytes.
@@ -174,13 +164,7 @@ pub fn verify_hybrid_v1(
     }
     let (ed_sig_bytes, pq_sig_bytes) = signature_bytes.split_at(ED25519_SIG_LEN);
     super::classical::verify_ed25519(ed_pk_bytes, message, ed_sig_bytes)?;
-    let pq_pk =
-        mldsa65::PublicKey::from_bytes(pq_pk_bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
-    let pq_sig = mldsa65::DetachedSignature::from_bytes(pq_sig_bytes)
-        .map_err(|_| CryptoError::InvalidSignature)?;
-    mldsa65::verify_detached_signature(&pq_sig, message, &pq_pk)
-        .map_err(|_| CryptoError::InvalidSignature)?;
-    Ok(())
+    mldsa65::verify(pq_pk_bytes, message, pq_sig_bytes)
 }
 
 #[cfg(test)]

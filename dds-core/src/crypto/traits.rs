@@ -51,6 +51,8 @@ pub enum CryptoError {
     InvalidSignature,
     /// Public key is malformed.
     InvalidPublicKey,
+    /// Secret key is malformed.
+    InvalidSecretKey,
     /// Scheme mismatch between key and signature.
     SchemeMismatch,
     /// The PQ feature is not enabled.
@@ -64,6 +66,7 @@ impl fmt::Display for CryptoError {
         match self {
             CryptoError::InvalidSignature => write!(f, "invalid signature"),
             CryptoError::InvalidPublicKey => write!(f, "invalid public key"),
+            CryptoError::InvalidSecretKey => write!(f, "invalid secret key"),
             CryptoError::SchemeMismatch => write!(f, "scheme mismatch between key and signature"),
             CryptoError::PqNotAvailable => write!(f, "post-quantum feature not enabled"),
             CryptoError::KeyGenError(e) => write!(f, "key generation error: {e}"),
