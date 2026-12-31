@@ -231,13 +231,22 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
 
     public bool IsInstalled(string packageId)
     {
-        return FindUninstallEntry(packageId) is not null;
+        return FindUninstallEntries(packageId).Any();
+    }
+
+    public string? GetInstalledVersion(string packageId)
+    {
+        var entries = FindUninstallEntries(packageId).ToList();
+        // `packageId` also matches as a fragment of the display name, so
+        // "Editor" finds "Editor Plugin" too. Trust exact matches first.
+        var exact = entries.Where(e => e.IsExactMatch).ToList();
+        return PackageVersion.Newest(
+            (exact.Count > 0 ? exact : entries).Select(e => e.DisplayVersion));
     }
 
     public string? GetUninstallString(string packageId)
     {
-        var entry = FindUninstallEntry(packageId);
-        return entry?.UninstallString;
+        return FindUninstallEntries(packageId).FirstOrDefault()?.UninstallString;
     }
 
     // ----------------------------------------------------------------
@@ -384,9 +393,11 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
         }
     }
 
-    private record UninstallEntry(string DisplayName, string? ProductCode, string? UninstallString);
+    private record UninstallEntry(
+        string DisplayName, string? ProductCode, string? UninstallString,
+        string? DisplayVersion, bool IsExactMatch);
 
-    private static UninstallEntry? FindUninstallEntry(string packageId)
+    private static IEnumerable<UninstallEntry> FindUninstallEntries(string packageId)
     {
         // Search both 64-bit and 32-bit uninstall registry
         string[] roots =
@@ -414,11 +425,14 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
                         displayName.Contains(packageId, StringComparison.OrdinalIgnoreCase)))
                 {
                     var uninstall = sub.GetValue("UninstallString") as string;
-                    return new UninstallEntry(displayName ?? subKeyName, productCode, uninstall);
+                    var exact =
+                        string.Equals(subKeyName, packageId, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(displayName, packageId, StringComparison.OrdinalIgnoreCase);
+                    yield return new UninstallEntry(
+                        displayName ?? subKeyName, productCode, uninstall,
+                        sub.GetValue("DisplayVersion") as string, exact);
                 }
             }
         }
-
-        return null;
     }
 }

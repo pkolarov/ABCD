@@ -317,11 +317,12 @@ dds-node import-revocation \
   [--config /etc/dds/node.toml]   # optional; falls back to <data_dir>/dds.toml
 ```
 
-The new entry takes effect at the next admission handshake — restart
-the node to force-renegotiate connections.
+Restart the node after the import. A running node loaded its revocation
+list when it started, so until the restart it neither refuses the revoked
+peer nor passes the entry on.
 
 You don't have to import the file on every node manually. Once any one
-node has the revocation, the H-12 admission handshake piggy-backs the
+node has imported it and been restarted, the H-12 admission handshake piggy-backs the
 local revocation list onto every `AdmissionResponse` (capped at 1024
 entries per response). Receivers verify each entry against the domain
 pubkey and persist new ones atomically, so a `revoke-admission` issued
@@ -329,6 +330,10 @@ against any one node propagates domain-wide on the order of a
 handshake round-trip. The manual `import-revocation` flow remains as a
 force-immediate path for emergency rollouts and for nodes that aren't
 currently on the network.
+
+> **Import it on a node that stays in the domain.** A node that finds its
+> own PeerId in the list refuses to start, so a machine cannot deliver its
+> own revocation.
 
 > **Phase B (`enc-v3`) side-effect:** On domains with `capabilities = ["enc-v3"]`,
 > every node that ingests a new revocation immediately schedules an epoch key
@@ -1367,7 +1372,28 @@ The DDS credential-provider/auth-bridge stack has no code to enumerate or delete
 
 **View status → Leave domain…** wipes this machine's DDS domain identity (node key, `domain.toml`/`domain_key.bin`, admission cert) and stops the three services, returning the machine to an un-provisioned state so it can be uninstalled or re-join a different domain. Windows accounts already created on the PC are **not** deleted.
 
-If you tick **"Also revoke this machine's admission"** and the domain key is present on this machine, the Console first runs `dds-node revoke-admission` + `import-revocation` so the revocation fans out to peers (H-12 gossip) before the local wipe — otherwise other nodes keep trusting this machine's peer id until its admission cert expires. If the domain key lives elsewhere, leave that option off and run `dds-node revoke-admission` from the machine that holds the key (see [Revoking a node](#revoking-a-node)).
+**If this machine holds the domain key** (`domain_key.bin`), leaving deletes it here. Without that key nobody can revoke a node or make new provision bundles for the domain again, and it cannot be recreated. The page therefore requires two things before **Leave domain / wipe state** becomes available:
+
+1. **Save a copy of the domain key…** copies `domain_key.bin` and `domain.toml` into a new folder at a place you choose, for example a USB stick, and checks the copy. Folders that DDS deletes when leaving or uninstalling are refused. The copy still needs the passphrase or FIDO2 key that protects the domain key, so keep that too.
+2. A separate tick box confirms that the copy is in a safe place and that the key may be deleted here.
+
+**Revoking this machine.** Until it is revoked, other nodes keep trusting its peer id, at most until its admission cert expires. If the domain key is on this machine, tick **"Also sign a revocation of this machine"**. The Console signs the revocation before the wipe (with a passphrase-protected key it asks for the passphrase in a new window) and saves it next to the copy of the domain key as `revocation-<COMPUTERNAME>.cbor`, with instructions in `READ-ME-revocation.txt`.
+
+The signed file has no effect until you import it on **one other machine that is still in the domain** and restart DDS there. From that machine it spreads to the others. On Windows, in PowerShell as administrator:
+
+```powershell
+& "C:\Program Files\DDS\bin\dds-node.exe" import-revocation `
+    --data-dir "C:\ProgramData\DDS\node-data" `
+    --config   "C:\Program Files\DDS\config\node.toml" `
+    --in       ".\revocation-PC1.cbor"
+Restart-Service DdsNode -Force
+```
+
+`READ-ME-revocation.txt` has the same commands for Linux and macOS. Do not take `domain_key.bin` to that machine.
+
+If the domain key lives elsewhere, the revocation cannot be signed here. After leaving, the page shows this machine's peer id and the `dds-node revoke-admission` command to run on the machine that holds the key (see [Revoking a node](#revoking-a-node)).
+
+If the copy or the requested signing fails, nothing is deleted. If the wipe itself does not finish, the page says so and its log lists what is left.
 
 ---
 
@@ -2803,6 +2829,11 @@ run together on the first Windows host.
 # Skip confirmation when re-bootstrapping over existing state:
 & "C:\Program Files\DDS\bin\Bootstrap-DdsDomain.ps1" `
     -Name acme.corp -OrgHash acme -Force
+
+# The same on a machine that holds the existing domain's key.
+# Copy domain_key.bin and domain.toml to a safe place first:
+& "C:\Program Files\DDS\bin\Bootstrap-DdsDomain.ps1" `
+    -Name acme.corp -OrgHash acme -Force -DeleteDomainKey
 ```
 
 What it does (steps printed as `[N/9] …` to stdout):
@@ -2828,8 +2859,15 @@ are written. A progress transcript is saved to `%TEMP%\dds-bootstrap-*.log`.
 
 > **Re-bootstrap:** Running the script when `domain.toml` or `node_key.bin`
 > already exist prints a list of existing files and asks for `WIPE`
-> confirmation (bypassed by `-Force`). The old domain key is destroyed;
-> any users and sibling nodes must re-enroll.
+> confirmation (bypassed by `-Force`). Any users and sibling nodes must
+> re-enroll.
+>
+> If `domain_key.bin` is on the machine, the script needs a separate yes,
+> because the existing domain cannot be managed without that key: type
+> `DELETE KEY` at the second prompt, or pass `-DeleteDomainKey`. With
+> `-Force` alone it stops before changing anything (exit code 3). In the
+> wizard, **Wipe any existing domain state** saves and checks a copy of the
+> key first.
 
 #### `Enroll-DdsDevice.ps1`
 
@@ -2916,13 +2954,19 @@ operator recovery after a failed or partial bootstrap.
 
 # Skip confirmation prompt:
 & "C:\Program Files\DDS\bin\Reset-DdsBootstrap.ps1" -Force
+
+# The same on a machine that holds the domain key.
+# Copy domain_key.bin and domain.toml to a safe place first:
+& "C:\Program Files\DDS\bin\Reset-DdsBootstrap.ps1" -Force -DeleteDomainKey
 ```
 
 What it does:
 
 1. Self-elevates via UAC if not already running as Administrator.
 2. Lists paths that will be removed and prompts for `WIPE` confirmation
-   (bypassed by `-Force`).
+   (bypassed by `-Force`). If `node-data\domain_key.bin` exists, it also
+   prompts for `DELETE KEY` (bypassed by `-DeleteDomainKey`). With `-Force`
+   alone it refuses at this point and changes nothing.
 3. Stops `DdsPolicyAgent`, `DdsAuthBridge`, and `DdsNode` services (graceful
    stop, errors silently ignored so the script continues if a service is
    already stopped or not registered).
@@ -2939,6 +2983,11 @@ What it does:
 5. Clears the `DeviceUrn` registry value under
    `HKLM\SOFTWARE\DDS\AuthBridge` so the Auth Bridge does not reference a
    now-deleted device identity.
+6. Checks what is left. Files that could not be removed are listed and the
+   script ends with an error.
+
+Exit codes: `0` wiped, or cancelled at a prompt; `3` refused because the
+domain key is on the machine; `4` some files could not be removed.
 
 After reset, re-run the onboarding wizard (or `Bootstrap-DdsDomain.ps1` /
 `Enroll-DdsDevice.ps1` directly) to bootstrap or join again.
@@ -2951,7 +3000,8 @@ Parameters:
 
 | Parameter | Default | Description |
 |---|---|---|
-| `-Force` | `$false` | Skip the `WIPE` confirmation prompt |
+| `-Force` | `$false` | Skip the `WIPE` confirmation prompt. Does not cover the domain key |
+| `-DeleteDomainKey` | `$false` | Also delete `domain_key.bin` if it is on this machine |
 | `-InstallRoot` | `C:\Program Files\DDS` | DDS install directory |
 | `-DataRoot` | `C:\ProgramData\DDS` | DDS data directory |
 

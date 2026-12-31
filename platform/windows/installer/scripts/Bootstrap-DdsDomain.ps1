@@ -30,6 +30,16 @@
     Protect the domain key with a passphrase instead of a FIDO2 hardware
     key. The default is FIDO2.
 
+.PARAMETER Force
+    Wipe existing DDS state on this machine without asking. Does not cover
+    the domain key: if domain_key.bin is here, the script stops (exit 3)
+    before it changes anything, unless -DeleteDomainKey is given too.
+
+.PARAMETER DeleteDomainKey
+    Also delete the domain_key.bin of the domain this machine has now.
+    Without that key nobody can revoke a machine or make new provision
+    bundles for that domain again. Make a copy first.
+
 .PARAMETER InstallRoot
     DDS install dir. Defaults to "C:\Program Files\DDS".
 
@@ -48,6 +58,7 @@ param(
     [string]$OrgHash  = "",
     [switch]$NoFido2,
     [switch]$Force,
+    [switch]$DeleteDomainKey,
     [string]$InstallRoot = "C:\Program Files\DDS",
     [string]$DataRoot    = "C:\ProgramData\DDS"
 )
@@ -64,6 +75,8 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     if ($OrgHash) { $argList += @("-OrgHash", "`"$OrgHash`"") }
     if ($NoFido2) { $argList += "-NoFido2" }
     if ($Force)   { $argList += "-Force" }
+    if ($DeleteDomainKey) { $argList += "-DeleteDomainKey" }
+    $argList += @("-InstallRoot", "`"$($InstallRoot.TrimEnd('\'))`"", "-DataRoot", "`"$($DataRoot.TrimEnd('\'))`"")
     Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
     exit
 }
@@ -228,6 +241,19 @@ if ($existing.Count -gt 0) {
     Write-Host "  - Any previously-enrolled users in this domain will be unreachable."
     Write-Host "  - The provision bundle for sibling nodes will be regenerated (old bundles invalid)."
     Write-Host ""
+    # The whole existing domain depends on its domain key, not just this
+    # machine. Decide about it before any service is stopped or file removed.
+    $domainKeyHere = Test-Path -LiteralPath (Join-Path $NodeData "domain_key.bin")
+    if ($domainKeyHere) {
+        Write-Host "This machine holds the DOMAIN KEY of the existing domain." -ForegroundColor Red
+        Write-Host "Without it nobody can revoke a machine or make new provision bundles for that domain, and it cannot be recreated."
+        Write-Host ""
+        if ($Force -and -not $DeleteDomainKey) {
+            Write-Host "Refused. Nothing was changed. Copy domain_key.bin and domain.toml from $NodeData to a safe place, then run this again with -DeleteDomainKey." -ForegroundColor Red
+            Read-Host "Press Enter to exit"
+            exit 3
+        }
+    }
     if ($Force) {
         Write-Host "  -Force given, wiping without confirmation." -ForegroundColor Yellow
     } else {
@@ -236,6 +262,14 @@ if ($existing.Count -gt 0) {
             Write-Host "Aborted. Existing state preserved." -ForegroundColor Cyan
             Read-Host "Press Enter to exit"
             exit 0
+        }
+        if ($domainKeyHere -and -not $DeleteDomainKey) {
+            $resp = Read-Host "Type 'DELETE KEY' if you have a copy of the domain key and want it deleted here"
+            if ($resp -ne 'DELETE KEY') {
+                Write-Host "Aborted. Existing state preserved." -ForegroundColor Cyan
+                Read-Host "Press Enter to exit"
+                exit 0
+            }
         }
     }
 

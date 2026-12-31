@@ -628,7 +628,7 @@ public class WorkerTests
         // "com.dds.active-profile" is both managed AND still declared in the
         // current policy — reconciliation must NOT remove the profile.
         var profileOps = new InMemoryProfileOperations();
-        profileOps.Install("com.dds.active-profile", "Active Profile", "sha256abc", [0x01]);
+        profileOps.Install("com.dds.active-profile", "Active Profile", "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a", [0x01]);
 
         var store = new TrackingAppliedStateStore(new()
         {
@@ -636,7 +636,7 @@ public class WorkerTests
         });
 
         var policyDoc = JsonDocument.Parse(
-            """{"policy_id":"p1","version":1,"macos":{"profiles":[{"action":"Install","identifier":"com.dds.active-profile","display_name":"Active Profile","payload_sha256":"sha256abc","payload_b64":"AQ=="}]}}""");
+            """{"policy_id":"p1","version":1,"macos":{"profiles":[{"action":"Install","identifier":"com.dds.active-profile","display_name":"Active Profile","payload_sha256":"4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a","mobileconfig_b64":"AQ=="}]}}""");
 
         var client = new TestMacDdsNodeClient
         {
@@ -650,7 +650,7 @@ public class WorkerTests
         await worker.PollAndApplyAsync(CancellationToken.None);
 
         // Profile must still be installed — reconciliation must not have touched it.
-        Assert.True(profileOps.IsInstalled("com.dds.active-profile", "sha256abc"));
+        Assert.True(profileOps.IsInstalled("com.dds.active-profile", "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a"));
 
         // The managed-profiles set must still contain the profile.
         Assert.True(store.SetCalls.ContainsKey("profiles"));

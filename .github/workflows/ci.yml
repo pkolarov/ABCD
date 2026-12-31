@@ -204,6 +204,30 @@ jobs:
       - name: Test DdsPolicyAgent (net9.0)
         run: dotnet test platform\windows\DdsPolicyAgent.Tests\DdsPolicyAgent.Tests.csproj -c Debug --framework net9.0 --filter "Category!=Integration"
 
+      # ---- Installer PowerShell scripts ----
+      # Windows PowerShell 5.1 on purpose: that is what runs them on a PC.
+      - name: Parse and test installer scripts (Windows PowerShell)
+        shell: powershell
+        run: |
+          $dir = "platform\windows\installer\scripts"
+          $bad = @()
+          foreach ($f in Get-ChildItem $dir -Filter *.ps1) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            foreach ($e in $errors) { Write-Host "$($f.Name):$($e.Extent.StartLineNumber): $($e.Message)" }
+            if ($errors.Count -gt 0) { $bad += "$($f.Name) (syntax)" }
+          }
+          foreach ($t in Get-ChildItem $dir -Filter *.Tests.ps1) {
+            Write-Host "== $($t.Name)"
+            $more = @()
+            if ($t.Name -eq 'DdsConsole.LeaveDomain.Tests.ps1') {
+              $more = @('-NodeBinary', 'target\x86_64-pc-windows-msvc\debug\dds-node.exe')
+            }
+            powershell -NoProfile -ExecutionPolicy Bypass -File $t.FullName @more
+            if ($LASTEXITCODE -ne 0) { $bad += $t.Name }
+          }
+          if ($bad.Count -gt 0) { throw "Failed: $($bad -join ', ')" }
+
       # ---- MSI compile verification ----
       # Must mirror msi.yml's flags exactly — otherwise this step
       # silently misses the same regressions msi.yml would. The bare

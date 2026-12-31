@@ -47,3 +47,6 @@ p256 = { workspace = true, features = ["pkcs8"] }
 # so the chain-validation expiry test needs a direct dep to construct
 # explicit validity windows. Already a transitive in the workspace.
 time = { version = "0.3", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

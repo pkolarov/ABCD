@@ -17,14 +17,20 @@ namespace DDS.PolicyAgent.Enforcers;
 /// {
 ///   "package_id": "com.example.editor",
 ///   "version": "2.1",
-///   "action": "Install" | "Uninstall",
+///   "action": "Install" | "Update" | "Uninstall",
 ///   "installer_type": "msi" | "exe",
-///   "source_url": "https://...",
+///   "source": "https://...",
 ///   "sha256": "abcdef...",
 ///   "silent_args": "/S",
 ///   "publisher_identity": {"Authenticode":{"subject":"Acme","root_thumbprint":null}}
 /// }
 /// </code>
+/// <c>source</c> is the field name in the signed document; the older
+/// <c>source_url</c> spelling is still accepted.
+///
+/// <c>Install</c> and <c>Update</c> both mean "this version or newer":
+/// a missing package is installed, an older one is upgraded, and an
+/// equal or newer one is left alone.
 ///
 /// <b>SC-5 Phase B.2 (security review)</b>: between the SHA-256 verify
 /// and the launch, the installer routes the staged blob through
@@ -36,6 +42,11 @@ namespace DDS.PolicyAgent.Enforcers;
 /// </summary>
 public sealed class SoftwareInstaller : IEnforcer
 {
+    // msiexec results that need more than a zero / non-zero check.
+    private const int ErrorProductVersion = 1638;      // same product code, other version
+    private const int SuccessRebootInitiated = 1641;
+    private const int SuccessRebootRequired = 3010;
+
     private readonly ISoftwareOperations _ops;
     private readonly IAuthenticodeVerifier _verifier;
     private readonly AgentConfig _config;
@@ -102,6 +113,7 @@ public sealed class SoftwareInstaller : IEnforcer
             switch (action)
             {
                 case "Install":
+                case "Update":
                     return await ApplyInstallAsync(directive, pkgId, version, installerType, desc, ct);
 
                 case "Uninstall":
@@ -127,25 +139,47 @@ public sealed class SoftwareInstaller : IEnforcer
         JsonElement directive, string pkgId, string version,
         string installerType, string desc, CancellationToken ct)
     {
-        // Already installed?
+        // Already installed? Only an older version is worth replacing.
+        var upgrading = false;
         if (_ops.IsInstalled(pkgId))
         {
-            _log.LogDebug("Software: {Pkg} already installed — skip", pkgId);
-            return new EnforcementOutcome(
-                EnforcementStatus.Ok, null,
-                [$"[NO-OP] {desc} (already installed)"]);
+            var installed = _ops.GetInstalledVersion(pkgId);
+            var order = PackageVersion.Compare(installed, version);
+            if (order is null)
+            {
+                // Cannot tell which is newer. Leave the machine alone
+                // rather than risk a downgrade, but say so.
+                _log.LogWarning(
+                    "Software: {Pkg} is installed as '{Installed}', which cannot be compared with '{Wanted}' — skip",
+                    pkgId, installed ?? "unknown", version);
+                return new EnforcementOutcome(
+                    EnforcementStatus.Ok, null,
+                    [$"[NO-OP] {desc} (already installed, cannot compare with installed version '{installed ?? "unknown"}')"]);
+            }
+            if (order >= 0)
+            {
+                _log.LogDebug("Software: {Pkg} v{Installed} already installed — skip", pkgId, installed);
+                return new EnforcementOutcome(
+                    EnforcementStatus.Ok, null,
+                    [order == 0
+                        ? $"[NO-OP] {desc} (already installed)"
+                        : $"[NO-OP] {desc} (newer version {installed} installed)"]);
+            }
+
+            upgrading = true;
+            desc += $" (upgrade from {installed})";
         }
 
-        var sourceUrl = directive.TryGetProperty("source_url", out var u)
-            ? u.GetString() : null;
+        var sourceUrl = GetNonEmptyString(directive, "source")
+            ?? GetNonEmptyString(directive, "source_url");
         var sha256 = directive.TryGetProperty("sha256", out var h)
             ? h.GetString() : null;
 
         if (string.IsNullOrEmpty(sourceUrl))
             return new EnforcementOutcome(
                 EnforcementStatus.Failed,
-                "source_url is required for Install",
-                [$"FAILED: {desc} — no source_url"]);
+                "source (or source_url) is required for Install",
+                [$"FAILED: {desc} — no source"]);
 
         if (string.IsNullOrEmpty(sha256))
             return new EnforcementOutcome(
@@ -202,6 +236,15 @@ public sealed class SoftwareInstaller : IEnforcer
                 var extraArgs = directive.TryGetProperty("silent_args", out var sa)
                     ? sa.GetString() : null;
                 exitCode = _ops.InstallMsi(localPath, extraArgs);
+                if (upgrading && exitCode == ErrorProductVersion)
+                {
+                    // The new MSI kept the old product code (a "minor
+                    // upgrade"). Windows Installer refuses a plain /i for
+                    // those and wants an in-place reinstall instead.
+                    exitCode = _ops.InstallMsi(
+                        localPath,
+                        $"{extraArgs} REINSTALL=ALL REINSTALLMODE=vomus".TrimStart());
+                }
                 break;
             case "exe":
                 var silentArgs = directive.TryGetProperty("silent_args", out var ea)
@@ -217,6 +260,15 @@ public sealed class SoftwareInstaller : IEnforcer
 
         // Clean up temp file
         try { File.Delete(localPath); } catch { /* best-effort */ }
+
+        // Replacing files that are in use commonly ends in "done, restart
+        // needed". That is a success, not a reason to retry every cycle.
+        if (exitCode is SuccessRebootRequired or SuccessRebootInitiated)
+        {
+            _log.LogWarning("Software: {Desc} — success, restart required", desc);
+            return new EnforcementOutcome(
+                EnforcementStatus.Ok, null, [$"{desc} (restart required)"]);
+        }
 
         if (exitCode != 0)
         {
@@ -297,6 +349,13 @@ public sealed class SoftwareInstaller : IEnforcer
         }
     }
 
+    private static string? GetNonEmptyString(JsonElement directive, string property)
+        => directive.TryGetProperty(property, out var value)
+            && value.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(value.GetString())
+                ? value.GetString()
+                : null;
+
     private static void TryDelete(string path)
     {
         try { File.Delete(path); } catch { /* best-effort cleanup */ }
@@ -304,12 +363,14 @@ public sealed class SoftwareInstaller : IEnforcer
 
     /// <summary>
     /// Extract the managed-item key for a software directive.
-    /// Returns the package_id for Install actions.
+    /// Returns the package_id for Install and Update actions, so that
+    /// switching an assignment to Update does not make the package look
+    /// stale and get it uninstalled by the reconcile pass.
     /// </summary>
     public static string? ExtractManagedKey(JsonElement directive)
     {
         var action = directive.TryGetProperty("action", out var a) ? a.GetString() : "Install";
-        if (action != "Install") return null;
+        if (action is not ("Install" or "Update")) return null;
         return directive.TryGetProperty("package_id", out var id) ? id.GetString() : null;
     }
 

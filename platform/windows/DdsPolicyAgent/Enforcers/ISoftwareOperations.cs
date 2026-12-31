@@ -40,6 +40,13 @@ public interface ISoftwareOperations
     bool IsInstalled(string packageId);
 
     /// <summary>
+    /// Version of the installed package, or null when the package is
+    /// not installed or did not register one. When several entries
+    /// match (e.g. two versions side by side), returns the newest.
+    /// </summary>
+    string? GetInstalledVersion(string packageId);
+
+    /// <summary>
     /// Look up the uninstall string for a package. Returns null if
     /// the package is not found.
     /// </summary>

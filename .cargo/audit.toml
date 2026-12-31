@@ -1,23 +1,29 @@
 # cargo-audit configuration
-# Advisories ignored here are upstream-blocked transitive dependencies that
-# cannot be fixed without upstream libp2p releasing a version that migrates
-# away from hickory-proto 0.25.x. Both advisories were filed 2026-05-01.
-# Track at: https://github.com/libp2p/rust-libp2p/issues (hickory-proto bump)
-# Remove these ignores once libp2p-mdns ships with hickory-proto >= 0.26.1.
+# Each entry below names an advisory that has no usable fix yet and says why it
+# does not reach shipped DDS code. Check the reason again before keeping an
+# entry, and delete it once a fixed version can be used.
 
 [advisories]
 ignore = [
-    # RUSTSEC-2026-0119: CPU exhaustion via O(n²) name compression in
-    # hickory-proto 0.25.x (via libp2p-mdns). Fix requires hickory-proto
-    # >= 0.26.1, but libp2p 0.56 still pins to 0.25.x upstream-blocked.
-    "RUSTSEC-2026-0119",
+    # RUSTSEC-2026-0387: crypto-bigint < 0.7.6 can take a secret-dependent
+    # time (via p256 0.13 -> ecdsa -> elliptic-curve). It matters only where
+    # P-256 works on secret keys. Shipped DDS code only verifies P-256
+    # signatures (FIDO2, Secure Enclave), which is public data; the software
+    # P-256 signers in dds-core are used by tests only.
+    # Remove once p256 is upgraded to 0.14, which needs rand_core 0.10.
+    "RUSTSEC-2026-0387",
 
-    # RUSTSEC-2026-0118: NSEC3 closest-encloser proof unbounded loop in
-    # hickory-proto 0.25.x. Advisory reports no fixed upgrade available;
-    # this is DNSSEC validation code that is never exercised via our mDNS
-    # peer-discovery use case (no NSEC3 signed zones involved).
-    # Remove once upstream confirms a fix or libp2p drops hickory-mdns.
-    "RUSTSEC-2026-0118",
+    # RUSTSEC-2026-0657: pqcrypto-mldsa `sign_ctx` can return uninitialised
+    # memory for a context longer than 255 bytes. DDS never calls `sign_ctx`,
+    # only `detached_sign`, which takes no context. The crate is archived, so
+    # no fix is coming. Remove once DDS moves to a maintained ML-DSA crate.
+    "RUSTSEC-2026-0657",
+
+    # RUSTSEC-2026-0586: pqcrypto-mldsa verification is not conforming when
+    # built with the `avx2` feature. DDS builds the crate with
+    # `default-features = false, features = ["std"]`, so that code is not
+    # compiled in. Keep it that way. Remove together with the entry above.
+    "RUSTSEC-2026-0586",
 
     # RUSTSEC-2026-0204: invalid pointer dereference in crossbeam-epoch's
     # `fmt::Pointer` impl for `Atomic`/`Shared` when the underlying pointer

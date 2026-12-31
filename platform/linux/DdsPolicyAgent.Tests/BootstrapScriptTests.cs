@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
+using DDS.PolicyAgent.Linux.Config;
+using Microsoft.Extensions.Configuration;
+
+namespace DDS.PolicyAgent.Linux.Tests;
+
+/// <summary>
+/// <c>dds-bootstrap-domain.sh</c> stamps the device URN and the pinned
+/// node key into <c>/etc/dds/policy-agent.json</c>. It used to write
+/// them at the JSON top level, while the agent binds only the
+/// <c>DdsPolicyAgent</c> section, so a freshly bootstrapped machine kept
+/// the template placeholders and the agent refused to start.
+///
+/// This runs the script's own stamping command on the packaged template
+/// and binds the result the way <c>Program.cs</c> does.
+/// </summary>
+public sealed class BootstrapScriptTests
+{
+    private const string DeviceUrn = "urn:vouchsafe:host-1.abc234";
+    private static readonly string NodePubkey =
+        Convert.ToBase64String(Enumerable.Range(200, 32).Select(i => (byte)i).ToArray());
+
+    [Fact]
+    public void Bootstrap_stamps_the_section_the_agent_reads()
+    {
+        var packaging = Path.Combine(TestProjectDir(), "..", "packaging");
+        var script = File.ReadAllText(
+            Path.Combine(packaging, "scripts", "dds-bootstrap-domain.sh"));
+
+        var stamp = Regex.Match(
+            script, "^ *python3 -c \"\\nimport json\\n.*?^\"$",
+            RegexOptions.Multiline | RegexOptions.Singleline);
+        Assert.True(stamp.Success, "config stamping command not found in the script");
+
+        var cfgPath = Path.Combine(Path.GetTempPath(), $"dds-policy-agent-{Guid.NewGuid():N}.json");
+        File.Copy(Path.Combine(packaging, "config", "policy-agent.json"), cfgPath);
+        try
+        {
+            RunBash(stamp.Value, cfgPath);
+
+            var cfg = new ConfigurationBuilder()
+                .AddJsonFile(cfgPath)
+                .Build()
+                .GetSection(AgentConfig.SectionName)
+                .Get<AgentConfig>();
+
+            Assert.NotNull(cfg);
+            Assert.Equal(DeviceUrn, cfg.DeviceUrn);
+            Assert.Equal(NodePubkey, cfg.PinnedNodePubkeyB64);
+            // Settings the script does not own must survive the rewrite.
+            Assert.Equal("unix:/var/lib/dds/dds.sock", cfg.NodeBaseUrl);
+            Assert.True(cfg.AuditOnly);
+        }
+        finally
+        {
+            File.Delete(cfgPath);
+        }
+    }
+
+    private static void RunBash(string command, string cfgPath)
+    {
+        var psi = new ProcessStartInfo("bash") { RedirectStandardError = true };
+        psi.ArgumentList.Add("-c");
+        psi.ArgumentList.Add(command);
+        psi.Environment["POLICY_AGENT_CFG"] = cfgPath;
+        psi.Environment["DEVICE_URN"] = DeviceUrn;
+        psi.Environment["NODE_PUBKEY_B64"] = NodePubkey;
+
+        using var proc = Process.Start(psi)!;
+        var stderr = proc.StandardError.ReadToEnd();
+        proc.WaitForExit();
+        Assert.True(proc.ExitCode == 0, $"stamping command failed: {stderr}");
+    }
+
+    private static string TestProjectDir([CallerFilePath] string path = "")
+        => Path.GetDirectoryName(path)!;
+}
