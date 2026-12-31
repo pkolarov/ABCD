@@ -586,7 +586,7 @@ public sealed class PolicyLifecycleTests : IDisposable
         // before DDS, next to a policy that really created bob.
         _agent.Accounts.AddExisting("alice");
         _agent.Accounts.AddExisting("bob");
-        _agent.Software.SeedInstalled("Example Editor", Editor.Id);
+        _agent.Software.SeedInstalled("Example Editor", productCode: Editor.Id);
         Directory.CreateDirectory(_agent.StateDir);
         File.WriteAllText(Path.Combine(_agent.StateDir, "applied-state.json"), """
         {"policies":{},"software":{},"managed_items":{
@@ -676,7 +676,7 @@ public sealed class PolicyLifecycleTests : IDisposable
         """;
 
     private static readonly InstalledProduct Editor =
-        new("{0F8FAD5B-D9CB-469F-A165-70867728950E}", "Example Editor 1.0 (x64)", IsMsi: true);
+        new("{0F8FAD5B-D9CB-469F-A165-70867728950E}", "Example Editor 1.0 (x64)", IsMsi: true, Version: "1.0");
 
     private async Task<AppliedReport> PollSoftwareAsync(string package)
         => Assert.Single(await _agent.PollWithSoftwareAsync([], [package]), r => r.TargetId == "com.example.editor");
@@ -688,7 +688,8 @@ public sealed class PolicyLifecycleTests : IDisposable
         var installed = await PollSoftwareAsync(Package("Install"));
         Assert.Equal("ok", installed.Status);
         Assert.Equal(["Install com.example.editor v1.0"], installed.Directives);
-        Assert.Equal(["https://packages.example.com/editor.msi?token=secret aa"], _agent.Software.Downloads);
+        Assert.Equal(["https://packages.example.com/editor.msi?token=secret"], _agent.Software.Downloads);
+        Assert.Equal(["aa"], _agent.Software.Hashes);
 
         var reports = await _agent.PollAsync();
 
@@ -719,7 +720,7 @@ public sealed class PolicyLifecycleTests : IDisposable
     {
         _agent.Software.InstallsAs = Editor;
         await PollSoftwareAsync(Package("Install"));
-        _agent.Software.InstallsAs = Editor with { DisplayName = "Example Editor 2.0 (x64)" };
+        _agent.Software.InstallsAs = Editor with { DisplayName = "Example Editor 2.0 (x64)", Version = "2.0" };
 
         var reports = await _agent.PollWithSoftwareAsync([], [Package("Update", "2.0")]);
 
@@ -733,11 +734,11 @@ public sealed class PolicyLifecycleTests : IDisposable
     }
 
     [Theory]
-    [InlineData("Install", "[NO-OP] Install com.example.editor v1.0 (already installed)")]
-    [InlineData("Update", "Update com.example.editor v1.0")]
-    public async Task Package_that_was_there_before_DDS_is_not_uninstalled(string action, string change)
+    [InlineData("Install", "1.0", "[NO-OP] Install com.example.editor v1.0 (already installed)")]
+    [InlineData("Update", "0.9", "Update com.example.editor v1.0 (upgrade from 0.9)")]
+    public async Task Package_that_was_there_before_DDS_is_not_uninstalled(string action, string had, string change)
     {
-        _agent.Software.SeedInstalled("Example Editor", Editor.Id);
+        _agent.Software.SeedInstalled("Example Editor", had, Editor.Id);
         _agent.Software.InstallsAs = Editor;
 
         var report = await PollSoftwareAsync(Package(action));
@@ -753,7 +754,7 @@ public sealed class PolicyLifecycleTests : IDisposable
     {
         // v1.8.4 recorded every assigned package, but could not install any:
         // a package that is there now was there before DDS.
-        _agent.Software.SeedInstalled("7-Zip 24.08 (x64)", Editor.Id);
+        _agent.Software.SeedInstalled("7-Zip 24.08 (x64)", productCode: Editor.Id);
         Directory.CreateDirectory(_agent.StateDir);
         File.WriteAllText(Path.Combine(_agent.StateDir, "applied-state.json"), """
         {"policies":{},"software":{},"managed_items":{

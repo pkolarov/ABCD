@@ -30,6 +30,16 @@
     Protect the domain key with a passphrase instead of a FIDO2 hardware
     key. The default is FIDO2.
 
+.PARAMETER Force
+    Wipe existing DDS state on this machine without asking. Does not cover
+    the domain key: if domain_key.bin is here, the script stops (exit 3)
+    before it changes anything, unless -DeleteDomainKey is given too.
+
+.PARAMETER DeleteDomainKey
+    Also delete the domain_key.bin of the domain this machine has now.
+    Without that key nobody can revoke a machine or make new provision
+    bundles for that domain again. Make a copy first.
+
 .PARAMETER InstallRoot
     DDS install dir. Defaults to "C:\Program Files\DDS".
 
@@ -52,6 +62,7 @@ param(
     [string]$OrgHash  = "",
     [switch]$NoFido2,
     [switch]$Force,
+    [switch]$DeleteDomainKey,
     [string]$InstallRoot = "C:\Program Files\DDS",
     [string]$DataRoot    = "C:\ProgramData\DDS"
 )
@@ -71,6 +82,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     if ($OrgHash) { $argList += @("-OrgHash", $OrgHash) }
     if ($NoFido2) { $argList += "-NoFido2" }
     if ($Force)   { $argList += "-Force" }
+    if ($DeleteDomainKey) { $argList += "-DeleteDomainKey" }
     Start-Process powershell.exe -Verb RunAs -ArgumentList (Join-ProcessArguments $argList)
     exit
 }
@@ -201,11 +213,21 @@ if ($existing.Count -gt 0) {
         Write-Host "A copy of the key is saved first, in the folder $env:ProgramData\DDS-domain-key-..."
     }
     Write-Host ""
+    # The whole domain depends on its key, not just this PC, so -Force alone
+    # does not cover it. Decided before any service is stopped or file removed.
+    if ($hasDomainKey -and $Force -and -not $DeleteDomainKey) {
+        Write-Host "Refused. Nothing was changed. Run this again with -DeleteDomainKey to wipe the domain key as well." -ForegroundColor Red
+        Read-Host "Press Enter to close"
+        exit 3
+    }
     if ($Force) {
         Write-Host "  -Force given, wiping without confirmation." -ForegroundColor Yellow
     } else {
-        $resp = Read-Host "Wipe and create a new domain? Type 'WIPE' to confirm, anything else to cancel"
-        if ($resp -ne 'WIPE') {
+        $confirmed = (Read-Host "Wipe and create a new domain? Type 'WIPE' to confirm, anything else to cancel") -eq 'WIPE'
+        if ($confirmed -and $hasDomainKey -and -not $DeleteDomainKey) {
+            $confirmed = (Read-Host "Type 'DELETE KEY' to delete this domain's key from this PC as well, anything else to cancel") -eq 'DELETE KEY'
+        }
+        if (-not $confirmed) {
             Write-Host "Cancelled. Nothing on this PC was changed." -ForegroundColor Cyan
             Read-Host "Press Enter to close"
             exit 3

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     The decisions and texts of DdsConsole.ps1, without the window.
 
@@ -762,37 +762,4 @@ function Get-AppliedStateModel {
     $failed = @($rows | Where-Object { $_.Failed }).Count
     $model.Text = if ($failed) { "$failed of $($rows.Count) failed. DDS tries again by itself." } else { "$($rows.Count) in the list, none failed." }
     return $model
-}
-
-# -- Leave domain ----------------------------------------------------------
-
-function Test-PathInside {
-    # Is $Path in $Folder or below it? Both are full paths.
-    param([string]$Path, [string]$Folder)
-    return $Path.StartsWith($Folder.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
-}
-
-function Test-LeaveDomainReady {
-    # With the domain key on this PC the person must type the domain name;
-    # a tick box is not enough for something that cannot be undone.
-    param([bool]$Confirmed, [bool]$HasDomainKey, [string]$DomainName, [string]$Typed, [bool]$Busy)
-    if ($Busy -or -not $Confirmed) { return $false }
-    if (-not $HasDomainKey) { return $true }
-    $expected = if ($DomainName) { $DomainName } else { 'WIPE' }
-    return ([string]$Typed).Trim() -eq $expected
-}
-
-function Get-RevocationHandoffText {
-    # A node refuses to start once it knows that it was revoked itself, so the
-    # file has to be imported on another node.
-    param([string]$Path)
-    return "Revocation saved to $Path. Copy it to another node and run there: " +
-           'dds-node import-revocation --data-dir "C:\ProgramData\DDS\node-data" --in <file> --config "C:\Program Files\DDS\config\node.toml", ' +
-           'then restart that node. Until then other nodes still trust this PC.'
-}
-
-function Get-RevokeElsewhereText {
-    param([string]$PeerId)
-    $id = if ($PeerId) { $PeerId } else { '<peer id of this PC>' }
-    return "The domain key is not on this PC, so it cannot be revoked from here. Without revocation, other nodes keep trusting this PC until its admission expires. On the PC that holds the domain key, run: dds-node revoke-admission --domain-key <domain_key.bin> --domain <domain.toml> --peer-id $id --out <file>"
 }

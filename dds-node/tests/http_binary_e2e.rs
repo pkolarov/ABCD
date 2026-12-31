@@ -866,8 +866,8 @@ async fn binary_nodes_converge_on_gossip_and_revocation() {
     let publisher = Publisher::spawn(&domain_key, &node_a.fixture);
 
     // Verify convergence: republish on every iteration to guard against
-    // gossipsub InsufficientPeers races — publish_gossip_op returns Ok(())
-    // silently on InsufficientPeers, so a single publish before the mesh
+    // gossipsub NoPeersSubscribedToTopic races — publish_gossip_op returns Ok(())
+    // silently on NoPeersSubscribedToTopic, so a single publish before the mesh
     // forms is lost. Nodes deduplicate by JTI so re-publishing is safe.
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -892,7 +892,7 @@ async fn binary_nodes_converge_on_gossip_and_revocation() {
 
     // Revoke alice's vouch and verify convergence — both nodes should
     // process the revocation. Republish on every iteration for the same
-    // InsufficientPeers reason; revocations are idempotent by JTI.
+    // NoPeersSubscribedToTopic reason; revocations are idempotent by JTI.
     let revoke = make_revoke(&root, &alice_vouch.payload.jti, "revoke-alice-cluster-e2e");
 
     let deadline = Instant::now() + Duration::from_secs(20);

@@ -57,3 +57,6 @@ harness = false
 [[bench]]
 name = "memory_budget"
 harness = false
+
+[lints]
+workspace = true

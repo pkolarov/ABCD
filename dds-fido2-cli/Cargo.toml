@@ -41,3 +41,6 @@ tempfile = "3"
 # Used to re-parse our hand-rolled attestation CBOR in tests, so the
 # encoder is checked against a real decoder rather than by eye.
 ciborium = { workspace = true }
+
+[lints]
+workspace = true

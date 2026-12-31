@@ -249,6 +249,8 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
         return FindProduct(packageId) is not null;
     }
 
+    public string? GetInstalledVersion(string packageId) => FindProduct(packageId)?.Version;
+
     public string? GetUninstallString(string packageId)
     {
         var product = FindProduct(packageId);
@@ -441,7 +443,8 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
                 var isMsi = sub.GetValue("WindowsInstaller") is 1 && Guid.TryParse(subKeyName, out _);
                 var displayName = sub.GetValue("DisplayName") as string ?? subKeyName;
                 entries.Add((
-                    new InstalledProduct(subKeyName, displayName, isMsi),
+                    new InstalledProduct(
+                        subKeyName, displayName, isMsi, sub.GetValue("DisplayVersion") as string),
                     sub.GetValue("UninstallString") as string));
             }
         }

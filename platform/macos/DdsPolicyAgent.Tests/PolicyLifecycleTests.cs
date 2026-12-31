@@ -750,7 +750,7 @@ public sealed class PolicyLifecycleTests : IDisposable
                 new Config.AgentConfig { StateDir = _agent.StateDir }),
             osVersion: new Version(26, 6));
         var policy = Policy("wifi", 1, """
-        {"profiles":[{"identifier":"com.example.wifi","display_name":"Office Wi-Fi","payload_sha256":"aa",
+        {"profiles":[{"identifier":"com.example.wifi","display_name":"Office Wi-Fi","payload_sha256":"185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969",
                       "mobileconfig_b64":"SGVsbG8=","action":"Install"}]}
         """);
 

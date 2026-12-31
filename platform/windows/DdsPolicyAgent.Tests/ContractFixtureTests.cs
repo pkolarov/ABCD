@@ -199,7 +199,8 @@ public sealed class ContractFixtureTests : IDisposable
             InstallsAs = new InstalledProduct(Guid.NewGuid().ToString("B"), name, IsMsi: extension == "msi"),
         };
         if (action != "Install")
-            software.SeedInstalled(name, software.InstallsAs.Id);
+            // An older copy: Install and Update leave the same version alone.
+            software.SeedInstalled(name, "0.1", software.InstallsAs.Id);
 
         var installer = new SoftwareInstaller(
             software,

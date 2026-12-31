@@ -44,3 +44,6 @@ ed25519-dalek = { workspace = true, features = ["std"] }
 tempfile = "3"
 # For the node that tests/real_node.rs runs in its own process.
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+
+[lints]
+workspace = true

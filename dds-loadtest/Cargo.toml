@@ -32,3 +32,6 @@ hdrhistogram = "7"
 sysinfo = "0.32"
 humantime = "2"
 tempfile = "3"
+
+[lints]
+workspace = true

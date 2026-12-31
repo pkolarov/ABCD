@@ -13,15 +13,23 @@
     Intended to be invoked from the Onboarding Wizard's "Discard and
     restart" button when the user has a half-completed bootstrap state.
 
+    If node-data\ holds the domain key (domain_key.bin), the wipe needs a
+    separate yes: -DeleteDomainKey, or typing DELETE KEY at the prompt.
+    Without that key nobody can revoke a machine or make new provision
+    bundles for the domain again, and it cannot be recreated. -Force alone
+    therefore stops before it touches anything.
+
     Self-elevates via UAC if not already running as Administrator.
 
+    Exit codes: 0 = wiped; 3 = nothing was changed (cancelled, or refused
+    because of the domain key); 4 = some files could not be removed (they are
+    listed); 1 = another error.
+
 .PARAMETER Force
-    Skip the confirmation prompt. Not enough on its own when this PC holds
-    the domain signing key; see -DeleteDomainKey.
+    Skip the WIPE confirmation prompt. Does not cover the domain key.
 
 .PARAMETER DeleteDomainKey
-    With -Force: also wipe the domain signing key (domain_key.bin). Without a
-    backup of it no PC can be added to or revoked from the domain any more.
+    Also delete domain_key.bin if it is on this machine. Make a copy first.
 
 .PARAMETER InstallRoot
     DDS install dir. Defaults to "C:\Program Files\DDS".
@@ -66,8 +74,7 @@ trap {
 
 $NodeData     = Join-Path $DataRoot "node-data"
 $statePaths   = Get-DdsStatePaths -InstallRoot $InstallRoot -DataRoot $DataRoot
-$hasDomainKey = Test-Path (Join-Path $NodeData "domain_key.bin")
-$domainName   = Get-TomlString -Path (Join-Path $NodeData "domain.toml") -Key 'name'
+$hasDomainKey = Test-Path -LiteralPath (Join-Path $NodeData "domain_key.bin")
 
 Write-Host ""
 Write-Host "=== DDS Reset ===" -ForegroundColor Yellow
@@ -76,18 +83,26 @@ foreach ($p in $statePaths) {
     if (Test-Path $p) { Write-Host "  - $p" }
 }
 if ($hasDomainKey) {
+    # The name is only for the warning: a file that is in use must not stop here.
+    $domainName = ''
+    try { $domainName = Get-TomlString -Path (Join-Path $NodeData "domain.toml") -Key 'name' } catch { }
     Write-Host ""
     Write-Host (Get-DomainKeyWarning -DomainName $domainName) -ForegroundColor Red
 }
 Write-Host ""
 
+# The whole domain depends on its key, not just this PC, so -Force alone does
+# not cover it. Decided before any service is stopped or file removed.
 if ($Force -and $hasDomainKey -and -not $DeleteDomainKey) {
-    throw "Nothing was wiped. This PC holds the domain signing key. Back it up, then run Reset again with -Force -DeleteDomainKey."
+    Write-Host "Refused. Nothing was wiped. Copy domain_key.bin and domain.toml from $NodeData to a safe place, then run this again with -DeleteDomainKey." -ForegroundColor Red
+    exit 3
 }
 if (-not $Force) {
-    $expected = if ($hasDomainKey -and $domainName) { $domainName } else { 'WIPE' }
-    $resp = Read-Host "Type '$expected' to confirm, anything else to cancel"
-    if ($resp -ne $expected) {
+    $confirmed = (Read-Host "Type 'WIPE' to confirm, anything else to cancel") -eq 'WIPE'
+    if ($confirmed -and $hasDomainKey -and -not $DeleteDomainKey) {
+        $confirmed = (Read-Host "Type 'DELETE KEY' if you have a copy of the domain key and want it deleted here") -eq 'DELETE KEY'
+    }
+    if (-not $confirmed) {
         Write-Host "Cancelled. Nothing on this PC was changed." -ForegroundColor Cyan
         exit 3
     }
@@ -109,7 +124,9 @@ if (-not (Test-Path $nodeToml) -and -not (Restore-NodeTomlTemplate -InstallRoot 
 $left += @(Remove-DdsRegistryState)
 
 if ($left.Count -gt 0) {
-    throw "Reset is NOT complete. These could not be removed: $($left -join ', '). Close the DDS tray agent, restart Windows and run Reset again."
+    Write-Host "Reset is NOT complete. These could not be removed: $($left -join ', '). Close the DDS tray agent, restart Windows and run Reset again." -ForegroundColor Red
+    if (-not $Force) { Read-Host "Press Enter to close" }
+    exit 4
 }
 Write-Host "Reset complete. Open the DDS Console to create or join a domain." -ForegroundColor Green
 exit 0

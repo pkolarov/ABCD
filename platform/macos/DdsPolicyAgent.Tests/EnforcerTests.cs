@@ -183,7 +183,7 @@ public class EnforcerTests
           {
             "identifier":"com.dds.test",
             "display_name":"DDS Test Profile",
-            "payload_sha256":"sha256:test",
+            "payload_sha256":"sha256:185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969",
             "mobileconfig_b64":"SGVsbG8=",
             "action":"Install"
           }
@@ -196,6 +196,70 @@ public class EnforcerTests
         Assert.Equal(EnforcementStatus.Ok, first.Status);
         Assert.Equal(EnforcementStatus.Ok, second.Status);
         Assert.Contains("[NO-OP]", second.Changes![0]);
+    }
+
+    private const string HelloSha = "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969";
+
+    private static JsonElement ProfileInstall(string payloadSha256)
+        => JsonSerializer.SerializeToElement(new[]
+        {
+            new
+            {
+                identifier = "com.dds.test",
+                display_name = "DDS Test Profile",
+                payload_sha256 = payloadSha256,
+                mobileconfig_b64 = "SGVsbG8=", // "Hello"
+                action = "Install",
+            },
+        });
+
+    [Theory]
+    [InlineData(HelloSha)]
+    [InlineData("sha256:" + HelloSha)]
+    [InlineData("SHA256:185F8DB32271FE25F561A6FC938B2E264306EC304EDA518007D1764826381969")]
+    public async Task ProfileEnforcer_accepts_matching_payload_hash(string declared)
+    {
+        var ops = new InMemoryProfileOperations();
+        var enforcer = new ProfileEnforcer(ops, NullLogger<ProfileEnforcer>.Instance);
+
+        var outcome = await enforcer.ApplyAsync(ProfileInstall(declared), EnforcementMode.Enforce);
+
+        Assert.Equal(EnforcementStatus.Ok, outcome.Status);
+        Assert.True(ops.IsInstalled("com.dds.test", declared));
+    }
+
+    [Theory]
+    [InlineData("sha256:0000000000000000000000000000000000000000000000000000000000000000")]
+    [InlineData("sha256:test")]
+    [InlineData("")]
+    public async Task ProfileEnforcer_refuses_payload_that_does_not_match_its_hash(string declared)
+    {
+        var ops = new InMemoryProfileOperations();
+        var enforcer = new ProfileEnforcer(ops, NullLogger<ProfileEnforcer>.Instance);
+
+        var outcome = await enforcer.ApplyAsync(ProfileInstall(declared), EnforcementMode.Enforce);
+
+        Assert.Equal(EnforcementStatus.Failed, outcome.Status);
+        Assert.Contains("hash mismatch", outcome.Error);
+        Assert.False(ops.IsInstalled("com.dds.test", declared));
+    }
+
+    [Fact]
+    public async Task ProfileEnforcer_refuses_mismatch_even_when_declared_hash_is_installed()
+    {
+        // The document declares the hash of the profile that is already
+        // installed but carries different bytes. It must not pass as a no-op.
+        const string installedSha = "sha256:4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a";
+        var ops = new InMemoryProfileOperations();
+        ops.Install("com.dds.test", "DDS Test Profile", installedSha, [0x01]);
+        var enforcer = new ProfileEnforcer(ops, NullLogger<ProfileEnforcer>.Instance);
+
+        var outcome = await enforcer.ApplyAsync(ProfileInstall(installedSha), EnforcementMode.Enforce);
+
+        Assert.Equal(EnforcementStatus.Failed, outcome.Status);
+        Assert.Contains("hash mismatch", outcome.Error);
+        // The good profile stays in place.
+        Assert.True(ops.IsInstalled("com.dds.test", installedSha));
     }
 
     [Fact]

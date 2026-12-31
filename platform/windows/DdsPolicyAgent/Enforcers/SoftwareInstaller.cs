@@ -31,6 +31,11 @@ namespace DDS.PolicyAgent.Enforcers;
 /// agents (<c>source_url</c>, <c>installer_type</c>, <c>silent_args</c>)
 /// are still accepted.
 ///
+/// <c>Install</c> and <c>Update</c> both mean "this version or newer":
+/// a missing package is installed, an older one is upgraded, and an
+/// equal or newer one is left alone, as is one whose version cannot be
+/// compared.
+///
 /// <b>SC-5 Phase B.2 (security review)</b>: between the SHA-256 verify
 /// and the launch, the installer routes the staged blob through
 /// <see cref="IAuthenticodeVerifier"/>. The signature gate runs whenever
@@ -46,6 +51,9 @@ public sealed class SoftwareInstaller : IEnforcer
     private readonly AgentConfig _config;
     private readonly ILogger<SoftwareInstaller> _log;
     public string Name => "Software";
+
+    // Windows Installer: the same product code with another version.
+    private const int ErrorProductVersion = 1638;
 
     /// <summary>
     /// Production constructor. Used by the DI container.
@@ -105,8 +113,7 @@ public sealed class SoftwareInstaller : IEnforcer
             {
                 case "Install":
                 case "Update":
-                    return await ApplyInstallAsync(
-                        directive, pkgId, isUpdate: action == "Update", desc, inventory, ct);
+                    return await ApplyInstallAsync(directive, pkgId, version, desc, inventory, ct);
 
                 case "Uninstall":
                     return ApplyUninstall(directive, pkgId, desc, inventory);
@@ -135,26 +142,45 @@ public sealed class SoftwareInstaller : IEnforcer
     }
 
     private async Task<EnforcementOutcome> ApplyInstallAsync(
-        JsonElement directive, string pkgId, bool isUpdate, string desc,
+        JsonElement directive, string pkgId, string version, string desc,
         IManagedInventory inventory, CancellationToken ct)
     {
         var displayName = GetOptionalString(directive, "display_name");
-        var installed = FindInstalled(pkgId, displayName, inventory);
-        var wasInstalled = installed is not null;
+        var installed = FindNewestInstalled(pkgId, displayName, inventory);
         // A package that was there before DDS is not DDS's to uninstall.
-        var isOurs = !wasInstalled || inventory.IsManaged(ManagedCategory.Software, pkgId);
+        var isOurs = installed is null || inventory.IsManaged(ManagedCategory.Software, pkgId);
         var note = isOurs ? string.Empty : ". It was on this machine before DDS, so DDS will not uninstall it";
 
-        if (wasInstalled && !isUpdate)
+        // Only an older version is worth replacing.
+        var upgrading = false;
+        if (installed is not null)
         {
-            _log.LogDebug("Software: {Pkg} already installed — skip", pkgId);
-            // An installation that took too long is finished by now; its
-            // product code is still missing.
-            if (isOurs)
-                inventory.AddManagedItem(ManagedCategory.Software, pkgId, installed!.Id);
-            return new EnforcementOutcome(
-                EnforcementStatus.Ok, null,
-                [$"[NO-OP] {desc} (already installed){note}"]);
+            var order = PackageVersion.Compare(installed.Version, version);
+            if (order is < 0)
+            {
+                upgrading = true;
+                desc += $" (upgrade from {installed.Version})";
+            }
+            else
+            {
+                // An installation that took too long is finished by now; its
+                // product code is still missing.
+                if (isOurs)
+                    inventory.AddManagedItem(ManagedCategory.Software, pkgId, installed.Id);
+
+                // When nobody can tell which is newer, a downgrade is the
+                // greater risk: leave it, and say so.
+                var why = order switch
+                {
+                    null => "already installed, cannot compare with installed version "
+                        + $"'{installed.Version ?? "unknown"}'",
+                    0 => "already installed",
+                    _ => $"newer version {installed.Version} installed",
+                };
+                _log.LogDebug("Software: {Pkg} {Why} — skip", pkgId, why);
+                return new EnforcementOutcome(
+                    EnforcementStatus.Ok, null, [$"[NO-OP] {desc} ({why}){note}"]);
+            }
         }
 
         var (source, isMsi) = ReadSource(directive, pkgId);
@@ -215,6 +241,14 @@ public sealed class SoftwareInstaller : IEnforcer
             exitCode = isMsi
                 ? _ops.InstallMsi(localPath, installerArgs)
                 : _ops.InstallExe(localPath, installerArgs!);
+            if (isMsi && upgrading && exitCode == ErrorProductVersion)
+            {
+                // The new .msi kept the old product code (a "minor upgrade").
+                // Windows Installer refuses a plain /i for those and wants an
+                // in-place reinstall.
+                exitCode = _ops.InstallMsi(
+                    localPath, $"{installerArgs} REINSTALL=ALL REINSTALLMODE=vomus".TrimStart());
+            }
         }
         catch (TimeoutException) when (isMsi)
         {
@@ -341,6 +375,18 @@ public sealed class SoftwareInstaller : IEnforcer
         => inventory?.GetProductCode(pkgId) is { } code && _ops.FindProduct(code) is { } known
             ? known
             : _ops.FindProduct(pkgId, displayName);
+
+    private InstalledProduct? FindNewestInstalled(
+        string pkgId, string? displayName, IManagedInventory inventory)
+    {
+        var known = FindInstalled(pkgId, displayName, inventory);
+        // Somebody may have put a newer copy next to the one DDS recorded.
+        return known is not null
+            && _ops.FindProduct(pkgId, displayName) is { } named
+            && PackageVersion.Compare(named.Version, known.Version) > 0
+                ? named
+                : known;
+    }
 
     /// <summary>
     /// SC-5 Phase B.2: route the staged installer through

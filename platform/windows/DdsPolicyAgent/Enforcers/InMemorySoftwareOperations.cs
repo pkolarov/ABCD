@@ -28,13 +28,23 @@ public sealed class InMemorySoftwareOperations : ISoftwareOperations
     /// <summary>Every install and uninstall, for example "exe /quiet".</summary>
     public List<string> Calls { get; } = [];
 
-    /// <summary>Every download as "address hash".</summary>
+    /// <summary>Exit codes for the next installs, in order; then <see cref="InstallExitCode"/>.</summary>
+    public Queue<int> InstallExitCodes { get; } = new();
+
+    /// <summary>Extra arguments of each <see cref="InstallMsi"/> call.</summary>
+    public List<string?> MsiInstalls { get; } = [];
+
+    /// <summary>Every download address.</summary>
     public List<string> Downloads { get; } = [];
+
+    /// <summary>The expected hash of each download.</summary>
+    public List<string> Hashes { get; } = [];
 
     public Task<string> DownloadAndVerifyAsync(
         string sourceUrl, string expectedSha256, CancellationToken ct = default)
     {
-        Downloads.Add($"{sourceUrl} {expectedSha256}");
+        Downloads.Add(sourceUrl);
+        Hashes.Add(expectedSha256);
         if (DownloadError is not null)
             throw DownloadError;
         if (SimulateHashMismatch)
@@ -45,7 +55,10 @@ public sealed class InMemorySoftwareOperations : ISoftwareOperations
     }
 
     public int InstallMsi(string msiPath, string? extraArgs = null)
-        => Install("msi", msiPath, extraArgs, isMsi: true);
+    {
+        MsiInstalls.Add(extraArgs);
+        return Install("msi", msiPath, extraArgs, isMsi: true);
+    }
 
     public int InstallExe(string exePath, string silentArgs)
         => Install("exe", exePath, silentArgs, isMsi: false);
@@ -53,15 +66,16 @@ public sealed class InMemorySoftwareOperations : ISoftwareOperations
     private int Install(string kind, string path, string? args, bool isMsi)
     {
         Calls.Add($"{kind} {args}".TrimEnd());
-        if (!InstallerExitCode.IsSuccess(InstallExitCode))
-            return InstallExitCode;
+        var exitCode = InstallExitCodes.TryDequeue(out var next) ? next : InstallExitCode;
+        if (!InstallerExitCode.IsSuccess(exitCode))
+            return exitCode;
 
         var product = InstallsAs ?? new InstalledProduct(path, path, isMsi);
         _installed.RemoveAll(p => p.Id == product.Id);
         _installed.Add(product);
         if (InstallTimesOut)
             throw new TimeoutException("still busy");
-        return InstallExitCode;
+        return exitCode;
     }
 
     /// <summary>Like msiexec, this only knows product codes.</summary>
@@ -81,11 +95,14 @@ public sealed class InMemorySoftwareOperations : ISoftwareOperations
 
     public bool IsInstalled(string packageId) => FindProduct(packageId) is not null;
 
+    public string? GetInstalledVersion(string packageId) => FindProduct(packageId)?.Version;
+
     public string? GetUninstallString(string packageId)
         => FindProduct(packageId) is { } product ? $"msiexec /x {product.Id}" : null;
 
     /// <summary>Mark a package as installed (for test setup).</summary>
-    public void SeedInstalled(string displayName, string? productCode = null, bool isMsi = true)
+    public void SeedInstalled(
+        string displayName, string? version = null, string? productCode = null, bool isMsi = true)
         => _installed.Add(new InstalledProduct(
-            productCode ?? Guid.NewGuid().ToString("B"), displayName, isMsi));
+            productCode ?? Guid.NewGuid().ToString("B"), displayName, isMsi, version));
 }

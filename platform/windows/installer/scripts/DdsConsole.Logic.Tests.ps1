@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Unit tests for DdsConsole.Logic.ps1: what the DDS Console decides and says.
 
@@ -387,26 +387,6 @@ foreach ($none in @('', '{"policies":{},"software":{},"managed_items":{}}')) {
     Assert-Equal 'No policy and no software has been applied on this PC yet.|0' "$($m.Text)|$(@($m.Rows).Count)" "nothing applied: '$none'"
 }
 Assert-Has (Get-AppliedStateModel '{"policies":').Text 'could not be read' "a damaged file is not 'nothing applied'"
-
-# -------------------------------------------------------------------------
-Section "Leave domain"
-Assert-True (-not (Test-LeaveDomainReady $false $false 'acme' '' $false)) "not confirmed"
-Assert-True (Test-LeaveDomainReady $true $false 'acme' '' $false) "no domain key: the check box is enough"
-Assert-True (-not (Test-LeaveDomainReady $true $true 'acme' '' $false)) "domain key: the name must be typed"
-Assert-True (-not (Test-LeaveDomainReady $true $true 'acme' 'acm' $false)) "domain key: wrong name"
-Assert-True (Test-LeaveDomainReady $true $true 'acme' ' acme ' $false) "domain key: right name"
-Assert-True (Test-LeaveDomainReady $true $true '' 'WIPE' $false) "domain key without a readable name"
-Assert-True (-not (Test-LeaveDomainReady $true $true '' '' $false)) "domain key without a readable name, nothing typed"
-Assert-True (-not (Test-LeaveDomainReady $true $false 'acme' '' $true)) "already running"
-Assert-True (Test-PathInside 'C:\ProgramData\DDS\x.cbor' 'C:\ProgramData\DDS') "inside the folder that is wiped"
-Assert-True (Test-PathInside 'c:\programdata\dds\a\x.cbor' 'C:\ProgramData\DDS\') "inside, other case"
-Assert-True (-not (Test-PathInside 'C:\ProgramData\DDS-backup\x.cbor' 'C:\ProgramData\DDS')) "a folder with a longer name is outside"
-$t = Get-RevocationHandoffText 'D:\r.cbor'
-Assert-Has $t 'Revocation saved to D:\r.cbor.' "handoff: where the file is"
-Assert-Has $t '--data-dir' "handoff: the command has --data-dir"
-Assert-Has $t '--config' "handoff: the command has --config"
-Assert-Has $t 'Until then other nodes still trust this PC.' "handoff: what is not done yet"
-Assert-Has (Get-RevokeElsewhereText '12D3Koo') '--peer-id 12D3Koo' "no domain key: the peer id is in the command"
 
 } finally {
     Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue

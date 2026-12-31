@@ -382,15 +382,15 @@ if (-not $isAdmin) {
     Add-Domain $pc -WithKey
     $key = Join-Path $pc.Data 'node-data\domain_key.bin'
     $r = Invoke-Reset $pc @('-Force')
-    Assert-Equal 1 $r.Code "-Force alone does not wipe a domain key"
+    Assert-Equal 3 $r.Code "-Force alone does not wipe a domain key"
     Assert-Has $r.Text 'Nothing was wiped' "-Force alone: says so"
     Assert-True (Test-Path $key) "-Force alone: the key is still there"
 
     $hold = [IO.File]::Open((Join-Path $pc.Data 'node_key.bin'), 'Open', 'Read', 'None')
     try     { $r = Invoke-Reset $pc @('-Force', '-DeleteDomainKey') }
     finally { $hold.Dispose() }
-    Assert-Equal 1 $r.Code "a file in use: not a success"
-    Assert-Has $r.Text 'Error: Reset is NOT complete' "a file in use: says so"
+    Assert-Equal 4 $r.Code "a file in use: not a success"
+    Assert-Has $r.Text 'Reset is NOT complete' "a file in use: says so"
     Assert-True (-not $r.Text.Contains('Reset complete')) "a file in use: no success message"
 
     $registry = 'HKLM:\SOFTWARE\DDS'

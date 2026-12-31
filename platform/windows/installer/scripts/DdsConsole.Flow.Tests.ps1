@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Tests for the flows of DdsConsole.ps1: which page follows, what the person
     is told, and that nothing destructive starts after a failed step.
@@ -48,12 +48,10 @@ foreach ($match in [regex]::Matches($source, 'x:Name="(\w+)"')) { $el[$match.Gro
     'Enter-JoinDomain', 'Complete-Join', 'Complete-EnrollUser', 'Show-EnrollLine', 'Tick-EnrollPoll',
     'Read-AdminSetupLog', 'Tick-AdminSetupWait', 'Stop-AdminSetupWait', 'Test-HasBootstrapAdmin',
     'Update-DonePage', 'Finish-NewDomainWizard', 'Start-HiddenScript',
-    'Set-DdsServices', 'Refresh-Health', 'Update-NodeStatus', 'Update-ConnectionHint', 'Tick-DeviceEnroll', 'Invoke-DdsCli', 'Refresh-PublisherStatus', 'Get-ResetFailureText',
+    'Set-DdsServices', 'Refresh-Health', 'Update-NodeStatus', 'Update-ConnectionHint', 'Tick-DeviceEnroll', 'Invoke-DdsCli', 'Refresh-PublisherStatus',
     'Load-ManageUsers', 'Load-ManageAdmins', 'Start-ManageCeremony', 'Complete-ManageCeremony',
     'Open-AdminRequest', 'Close-AdminRequest',
-    'Start-EnrollNewPerson', 'Start-ApproveNewPerson', 'Start-AuthorizeMachine', 'Run-Bootstrap', 'Run-AdminSetupStep', 'Publish-ClaimAccount', 'Publish-PastedPolicy',
-    'Enter-DecommissionPage', 'Set-DecomStatus', 'Update-DecomButton', 'Set-DecomBusy',
-    'Complete-DecomRevoke', 'Complete-LeaveDomain'
+    'Start-EnrollNewPerson', 'Start-ApproveNewPerson', 'Start-AuthorizeMachine', 'Run-Bootstrap', 'Run-AdminSetupStep', 'Publish-ClaimAccount', 'Publish-PastedPolicy'
 ))))
 
 # -- Stubs -----------------------------------------------------------------
@@ -66,9 +64,7 @@ function Run-AdminSetupStep   { $script:called += 'admin-setup' }
 function Resume-DeviceEnroll  { $script:called += 'device-enroll' }
 function Run-JoinUnseal       { $script:called += 'join' }
 function Start-EnrollPolling  { $script:called += 'poll' }
-function Start-DecomWipe      { $script:called += 'wipe' }
 function Get-CurrentJoinAction { return $script:joinAction }
-function Get-ThisPeerId       { return '12D3KooTest' }
 function Update-ManageButtons { }
 function Write-Journal        { param([string]$Flow, [hashtable]$State) }
 function Clear-Journal        { param([string]$Flow) }
@@ -490,51 +486,6 @@ Assert-True ($null -eq $script:published) "pasted policy without an id, or no JS
 Assert-Has $el.TbPolicyLog.Text 'has no policy_id' "pasted policy without an id: says so"
 
 # -------------------------------------------------------------------------
-Section "Leave domain"
-$script:pageStack = @('PageHealth')
-$script:decomBusy = $false; $script:decomName = ''; $script:decomPeerId = '12D3KooTest'
-$script:decomFile = Join-Path $folder 'revocation.cbor'
-[IO.File]::WriteAllText($DomainTomlFile, 'name = "acme"')
-[IO.File]::WriteAllText($AdmissionCert, 'x')
-Enter-DecommissionPage
-Assert-Equal 'Collapsed' $el.PanelDecomKey.Visibility "no domain key: no key warning"
-Assert-True (-not $el.CbDecomRevoke.IsEnabled) "no domain key: cannot be revoked here"
-Assert-Has $el.TbDecomRevokeNote.Text '--peer-id 12D3KooTest' "no domain key: the command for the other PC"
-[IO.File]::WriteAllText($DomainKeyFile, 'x')
-Enter-DecommissionPage
-Assert-Equal 'Visible' $el.PanelDecomKey.Visibility "domain key: warning"
-$el.CbDecomConfirm.IsChecked = $true; Update-DecomButton
-Assert-True (-not $el.BtnDecomRun.IsEnabled) "domain key: the check box alone is not enough"
-$el.TbDecomTyped.Text = 'acme'; Update-DecomButton
-Assert-True $el.BtnDecomRun.IsEnabled "domain key: name typed"
-
-$script:called = @(); $script:decomCancelled = $false
-Complete-DecomRevoke -Child ([pscustomobject]@{ Code = 1; Error = 'No key was touched.'; Fingerprint = '' })
-Assert-Equal '' ($script:called -join '|') "revocation failed: nothing is wiped"
-Assert-Has $el.TbDecomStatus.Text 'nothing was wiped. No key was touched.' "revocation failed: says so"
-Complete-DecomRevoke -Child ([pscustomobject]@{ Code = 0; Error = ''; Fingerprint = '' })
-Assert-Equal '' ($script:called -join '|') "no revocation file: nothing is wiped"
-[IO.File]::WriteAllText($script:decomFile, 'x')
-$script:decomCancelled = $true
-Complete-DecomRevoke -Child ([pscustomobject]@{ Code = 1; Error = ''; Fingerprint = '' })
-Assert-Equal 'Cancelled. Nothing was wiped.' $el.TbDecomStatus.Text "cancelled: says so"
-Assert-Equal '' ($script:called -join '|') "cancelled: nothing is wiped"
-$script:decomCancelled = $false
-Complete-DecomRevoke -Child ([pscustomobject]@{ Code = 0; Error = ''; Fingerprint = '' })
-Assert-Equal 'wipe' ($script:called -join '|') "revoked: the wipe starts"
-
-Complete-LeaveDomain -ExitCode 1 -Log 'Error: Reset is NOT complete.'
-Assert-Equal "Reset is NOT complete. $(Get-RevocationHandoffText $script:decomFile)" $el.TbDecomStatus.Text "wipe failed: says so, and where the revocation is"
-Complete-LeaveDomain -ExitCode 0 -Log ''
-Assert-Has $el.TbDecomStatus.Text 'This PC has left the domain.' "left"
-Assert-Equal 'True|PageWelcome' "$($el.BtnBack.IsEnabled)|$($script:pageStack -join ',')" "left: Back leads to joining or creating a domain"
-Assert-Has $el.TbDecomStatus.Text 'Until then other nodes still trust this PC.' "left: what is still to do"
-$script:decomFile = ''
-Complete-LeaveDomain -ExitCode 0 -Log ''
-Assert-Has $el.TbDecomStatus.Text '--peer-id 12D3KooTest' "left without revocation: how to do it elsewhere"
-Assert-True ($source -match "Start-HiddenScript -Script \`$ResetScript -Switches '-Force -DeleteDomainKey'") "the wipe may delete the key only because the page asked for it"
-
-# -------------------------------------------------------------------------
 Section "Pages that work on their own have no live buttons"
 . ([scriptblock]::Create((Get-FunctionSource $ast 'Update-NavForPage')))
 foreach ($page in @('PageNewDomain_Run', 'PageJoinDomain_Confirm', 'PageJoinDomain_DeviceEnroll', 'PageEnrollUser_Touch')) {
@@ -571,7 +522,7 @@ foreach ($h in $handlers) {
 # Whatever asks for a key touch must not outlive the window; setup steps that
 # would be left half done must.
 $closed = @($handlers | Where-Object { $_.Member.Extent.Text -eq 'add_Closed' })[0].Extent.Text
-$keepRunning = @('$script:bootstrapProcess', '$script:joinProcess', '$script:deviceEnrollProcess', '$script:resetProcess')
+$keepRunning = @('$script:bootstrapProcess', '$script:joinProcess', '$script:deviceEnrollProcess')
 $assigned = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true) |
     ForEach-Object { $_.Left.Extent.Text })
 $processes = @($assigned | Where-Object { $_ -match '^\$script:\w+(Proc|Process)$' } | Sort-Object -Unique)
@@ -589,7 +540,7 @@ Assert-True ($runEnroll -notmatch 'WriteAllText|Set-Content|Out-File|\.tmp') "th
 
 $encoded = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
     Where-Object { $_.Extent.Text.Contains('-EncodedCommand') } | ForEach-Object { $_.Name } | Sort-Object)
-Assert-Equal 'Start-HiddenScript|Start-PayloadWindow' ($encoded -join '|') "script texts are only started where their values are quoted"
+Assert-Equal 'Save-SelfRevocation|Start-HiddenScript|Start-PayloadWindow' ($encoded -join '|') "script texts are only started where their values are quoted"
 
 $passOn = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) |
     ForEach-Object { $_.Value } | Where-Object { $_.Contains('$LASTEXITCODE') })
