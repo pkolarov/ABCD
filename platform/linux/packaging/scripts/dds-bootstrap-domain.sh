@@ -216,6 +216,9 @@ echo "  device_urn: ${DEVICE_URN}"
 
 # Stamp the policy agent config with device URN + pinned node pubkey, if
 # present (mirrors macOS's appsettings.json stamp; Linux's is JSON too).
+# The agent binds only the `DdsPolicyAgent` section, so the values must be
+# written inside it: at the top level they are ignored and the agent exits
+# with "PinnedNodePubkeyB64 is not configured" or "is not valid base64".
 NODE_PUBKEY_B64="$(curl -sf --unix-socket "${API_SOCK}" \
   "${API_URL}/v1/node/info" \
   | python3 -c 'import sys,json; print(json.load(sys.stdin)["node_pubkey_b64"])')"
@@ -224,8 +227,9 @@ if [[ -n "${NODE_PUBKEY_B64}" && -f "${POLICY_AGENT_CFG}" ]]; then
   python3 -c "
 import json
 with open('${POLICY_AGENT_CFG}') as f: cfg = json.load(f)
-cfg['DeviceUrn'] = '${DEVICE_URN}'
-cfg['PinnedNodePubkeyB64'] = '${NODE_PUBKEY_B64}'
+agent = cfg.setdefault('DdsPolicyAgent', {})
+agent['DeviceUrn'] = '${DEVICE_URN}'
+agent['PinnedNodePubkeyB64'] = '${NODE_PUBKEY_B64}'
 with open('${POLICY_AGENT_CFG}', 'w') as f:
     json.dump(cfg, f, indent=2)
     f.write('\n')
