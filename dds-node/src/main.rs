@@ -581,7 +581,7 @@ fn cmd_self_admit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!(
             "p2p key not found: {}. Run this first: dds-node gen-node-key --data-dir {}",
             p2p_path.display(),
-            data_dir.display()
+            provision::shell_word(&data_dir)
         )
         .into());
     }
@@ -617,7 +617,7 @@ fn cmd_self_admit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("WARNING: domain is hybrid but epoch_keys.cbor is missing.");
         eprintln!(
             "  Run `gen-node-key --data-dir {}` first to generate the KEM keypair.",
-            data_dir.display()
+            provision::shell_word(&data_dir)
         );
         eprintln!("  Going on without it: messages to this node stay unencrypted until");
         eprintln!("  the admission cert is issued again with the KEM key.");
@@ -954,7 +954,7 @@ fn cmd_rotate_identity(args: &[String]) -> Result<(), Box<dyn std::error::Error>
              provisioning (rotate-identity refuses to run without a prior key so the old PeerId \
              can be reported)",
             p2p_path.display(),
-            data_dir.display()
+            provision::shell_word(&data_dir)
         )
         .into());
     }
@@ -1070,7 +1070,7 @@ fn cmd_rotate_identity(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         );
         println!(
             "       #   dds-node gen-node-key --data-dir {}",
-            data_dir.display()
+            provision::shell_word(&data_dir)
         );
         println!(
             "       dds-node admit --domain-key <FILE> --domain <FILE> \\\n         --peer-id {new_peer_id} --kem-pubkey <HEX> --out admission.cbor"
@@ -1206,7 +1206,7 @@ fn cmd_rotate_admission_key(args: &[String]) -> Result<(), Box<dyn std::error::E
         return Err(format!(
             "no admission_key.bin at {} — run provision-admission-key --data-dir {} --backend software first",
             key_path.display(),
-            data_dir.display()
+            provision::shell_word(&data_dir)
         )
         .into());
     }

@@ -3825,7 +3825,7 @@ impl<
         let first = unreadable.next()?;
         let more = unreadable.count();
         let data_dir = match &self.data_dir {
-            Some(dir) => dir.display().to_string(),
+            Some(dir) => crate::provision::shell_word(dir),
             None => "<DIR>".to_string(),
         };
         Some(format!(

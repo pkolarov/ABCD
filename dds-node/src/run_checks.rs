@@ -121,7 +121,7 @@ pub fn admission(
              To let it join again, run: dds-node rotate-identity --data-dir {}, \
              then ask your admin for a new admission.cbor.",
             domain.name,
-            config.data_dir.display()
+            crate::provision::shell_word(&config.data_dir)
         ));
     }
     Ok(cert)

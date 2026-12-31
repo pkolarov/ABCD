@@ -336,7 +336,9 @@ fn the_node_refuses_lists_and_says_how_to_go_on() {
         "dds-node drop-unreadable-records --data-dir {}",
         s(&node.data())
     );
-    assert!(body.contains(&command), "{body}");
+    // In JSON a backslash of a Windows path is written twice.
+    let in_json = command.replace('\\', "\\\\");
+    assert!(body.contains(&in_json), "{body}");
     let data_dir = node.data();
     let args = ["drop-unreadable-records", "--data-dir", s(&data_dir)];
     let busy = run(&args).error(1);

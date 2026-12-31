@@ -211,14 +211,14 @@ Section "Why the service did not start"
 $log = Join-Path $pc.Data 'logs\dds-node.log'
 Assert-Equal '' (Get-NodeStopReason -LogPath $log) "no log yet"
 $start  = '2026-10-02T08:00:01.123456Z  INFO dds_node: loading config path=C:\x\node.toml'
-$failed = '2026-10-02T08:00:02.000001Z ERROR dds_node::win_service: dds-node stopped: Cannot read C:\x\node.toml: line 3: missing field `org_hash`'
-New-File $log "$start`n$failed`n"
+$stopLine = '2026-10-02T08:00:02.000001Z ERROR dds_node::win_service: dds-node stopped: Cannot read C:\x\node.toml: line 3: missing field `org_hash`'
+New-File $log "$start`n$stopLine`n"
 $why = 'Cannot read C:\x\node.toml: line 3: missing field `org_hash`'
 Assert-Equal $why (Get-NodeStopReason -LogPath $log) "the reason is taken from the log"
 $early = [datetime]::SpecifyKind([datetime]'2026-10-02T08:00:02', 'Utc')
 Assert-Equal $why (Get-NodeStopReason -LogPath $log -Since $early) "a reason from this start"
 Assert-Equal '' (Get-NodeStopReason -LogPath $log -Since $early.AddSeconds(1)) "a reason from before this start is not shown"
-New-File $log "$start`n$failed`n$start`n2026-10-02T09:00:00.1Z  INFO dds_node::win_service: SCM Stop received`n"
+New-File $log "$start`n$stopLine`n$start`n2026-10-02T09:00:00.1Z  INFO dds_node::win_service: SCM Stop received`n"
 Assert-Equal '' (Get-NodeStopReason -LogPath $log) "a later start that a person ended has no reason"
 New-File $log "$start`n2026-10-02T09:00:00.1Z ERROR dds_node::win_service: dds-node service did not start: DPAPI unseal failed`n"
 Assert-Equal 'DPAPI unseal failed' (Get-NodeStopReason -LogPath $log) "it failed before it read its configuration"

@@ -43,14 +43,21 @@ foreach ($file in @(Get-ChildItem -Path (Join-Path $repo 'dds-node\src') -Filter
 Assert-True ($commands.ContainsKey('provision') -and $commands.ContainsKey('import-revocation')) "the dds-node commands were found"
 
 function Test-DdsNodeOption {
-    # The option is read by the command itself or by a function it names.
+    # The option is read by the command itself, by a function it names, or
+    # by one that such a function names.
     param([string]$Command, [string]$Option)
     $quoted = '"' + $Option + '"'
-    $body = [string]$functions[$commands[$Command]]
-    if ($body.Contains($quoted)) { return $true }
-    foreach ($m in [regex]::Matches($body, '(\w+)\(')) {
-        $helper = $m.Groups[1].Value
-        if ($functions.ContainsKey($helper) -and $functions[$helper].Contains($quoted)) { return $true }
+    $names  = @($commands[$Command])
+    foreach ($depth in 1..3) {
+        $next = @()
+        foreach ($name in $names) {
+            $body = [string]$functions[$name]
+            if ($body.Contains($quoted)) { return $true }
+            foreach ($m in [regex]::Matches($body, '(\w+)\(')) {
+                if ($functions.ContainsKey($m.Groups[1].Value)) { $next += $m.Groups[1].Value }
+            }
+        }
+        $names = @($next | Sort-Object -Unique)
     }
     return $false
 }
@@ -118,7 +125,7 @@ foreach ($script in $scripts) {
 }
 Assert-True ($found -ge 15) "the command lines were found ($found)"
 $logic = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'DdsConsole.ps1'))
-Assert-Equal 1 ([regex]::Matches($logic, '-Arguments ')).Count "Start-ProcessWithSecret is used in one place"
+Assert-Equal 1 ([regex]::Matches($logic, 'Start-ProcessWithSecret ')).Count "Start-ProcessWithSecret is used in one place"
 Assert-Has $logic "-Arguments '--password-stdin' -Secret" "with a constant"
 
 # -------------------------------------------------------------------------

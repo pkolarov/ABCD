@@ -1926,9 +1926,10 @@ fn not_joined(
         {
             return ProvisionError::Refused(format!(
                 "There is no node in the standard place ({} is missing), but an earlier version \
-                 of DDS made one in {old}. If you mean that one, add: --data-dir {old}",
+                 of DDS made one in {old}. If you mean that one, add: --data-dir {word}",
                 missing.display(),
-                old = old.display()
+                old = old.display(),
+                word = shell_word(&old)
             ));
         }
     }

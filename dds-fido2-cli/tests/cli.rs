@@ -161,7 +161,11 @@ fn a_node_that_is_down_is_reported_before_anybody_touches_a_key() {
             &[
                 "The DDS node is not running",
                 "http://127.0.0.1:1",
-                "dds-status",
+                if cfg!(windows) {
+                    "Get-Service DdsNode"
+                } else {
+                    "dds-status"
+                },
             ],
         );
     }

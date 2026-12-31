@@ -405,7 +405,13 @@ fn test_group_commands_refuse_without_demo() {
             .unwrap();
         assert_eq!(out.status.code(), Some(2));
         let err = stderr(&out);
-        for t in ["no admin key", "sudo dds-user", way, "--demo"] {
+        // Windows has the Console where the others have `sudo` tools.
+        let here = if cfg!(windows) {
+            vec!["DDS Console"]
+        } else {
+            vec!["sudo dds-user", way]
+        };
+        for t in ["no admin key", "--demo"].into_iter().chain(here) {
             assert!(err.contains(t), "missing {t:?} in {err}");
         }
         assert_eq!(stdout(&out), "", "nothing that looks like a success");
@@ -1246,7 +1252,11 @@ fn test_export_passphrase_messages() {
         &export(None),
         &[
             "domain_key.bin is protected by a passphrase. Run the command in a terminal",
-            "--preserve-env=DDS_DOMAIN_PASSPHRASE",
+            if cfg!(windows) {
+                "or set DDS_DOMAIN_PASSPHRASE."
+            } else {
+                "--preserve-env=DDS_DOMAIN_PASSPHRASE"
+            },
         ],
     );
     assert_fails(

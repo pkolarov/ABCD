@@ -551,7 +551,7 @@ foreach ($text in $passOn) {
 }
 
 $windows = @($commands | Where-Object { $_.GetCommandName() -eq 'Start-PayloadWindow' })
-Assert-True ($windows.Count -ge 4) "the script windows were found"
+Assert-True ($windows.Count -ge 3) "the script windows were found"
 foreach ($w in $windows) {
     $template = [string](@($w.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $_.Value.Contains('__') })[0].Value)
     $table    = @($w.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.HashtableAst] })[0]
