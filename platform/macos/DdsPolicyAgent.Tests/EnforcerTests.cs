@@ -105,9 +105,9 @@ public class EnforcerTests
 
         var outcome = await enforcer.ApplyAsync(directive, EnforcementMode.Enforce);
 
-        Assert.Equal(EnforcementStatus.Skipped, outcome.Status);
+        // Failed, not skipped: the next poll must ask again.
+        Assert.Equal(EnforcementStatus.Failed, outcome.Status);
         Assert.Contains("could not be determined", outcome.Error);
-        Assert.Contains("fail-closed", outcome.Error);
         Assert.DoesNotContain("out of scope", outcome.Error);
         Assert.False(ops.UserExists("alice"));
     }
@@ -364,30 +364,12 @@ public class EnforcerTests
     }
 
     [Fact]
-    public void LaunchdEnforcer_ExtractManagedKey_returns_label_for_Configure()
-    {
-        var item = JsonDocument.Parse("""
-        {"label":"com.dds.agent","plist_path":"/Library/LaunchDaemons/com.dds.agent.plist","action":"Configure"}
-        """).RootElement;
-        Assert.Equal("com.dds.agent", LaunchdEnforcer.ExtractManagedKey(item));
-    }
-
-    [Fact]
-    public void LaunchdEnforcer_ExtractManagedKey_returns_null_for_Load()
-    {
-        var item = JsonDocument.Parse("""
-        {"label":"com.dds.agent","action":"Load"}
-        """).RootElement;
-        Assert.Null(LaunchdEnforcer.ExtractManagedKey(item));
-    }
-
-    [Fact]
     public void MacAccountEnforcer_ExtractManagedKey_returns_username_for_Create()
     {
         var item = JsonDocument.Parse("""
         {"username":"alice","action":"Create","full_name":"Alice"}
         """).RootElement;
-        Assert.Equal("alice", MacAccountEnforcer.ExtractManagedKey(item));
+        Assert.Equal("alice", MacAccountEnforcer.ExtractDesiredKey(item));
     }
 
     [Fact]
@@ -396,7 +378,7 @@ public class EnforcerTests
         var item = JsonDocument.Parse("""
         {"username":"alice","action":"Delete"}
         """).RootElement;
-        Assert.Null(MacAccountEnforcer.ExtractManagedKey(item));
+        Assert.Null(MacAccountEnforcer.ExtractDesiredKey(item));
     }
 
     [Fact]
@@ -427,24 +409,6 @@ public class EnforcerTests
         {"identifier":"com.dds.wifi","action":"Remove"}
         """).RootElement;
         Assert.Null(ProfileEnforcer.ExtractManagedKey(item));
-    }
-
-    [Fact]
-    public void SoftwareInstaller_ExtractManagedKey_returns_package_id_for_Install()
-    {
-        var directive = JsonDocument.Parse("""
-        {"package_id":"com.example.app","version":"1.0","action":"Install","source":"/tmp/app.pkg","sha256":"sha256:aaa"}
-        """).RootElement;
-        Assert.Equal("com.example.app", SoftwareInstaller.ExtractManagedKey(directive));
-    }
-
-    [Fact]
-    public void SoftwareInstaller_ExtractManagedKey_returns_null_for_Uninstall()
-    {
-        var directive = JsonDocument.Parse("""
-        {"package_id":"com.example.app","action":"Uninstall"}
-        """).RootElement;
-        Assert.Null(SoftwareInstaller.ExtractManagedKey(directive));
     }
 
     // --- Reconciliation: Reconcile* methods ---
@@ -681,7 +645,7 @@ public class EnforcerTests
 
         var outcome = await enforcer.ApplyAsync(directive, EnforcementMode.Enforce);
 
-        Assert.Equal(EnforcementStatus.Ok, outcome.Status);
+        Assert.Equal(EnforcementStatus.Skipped, outcome.Status);
         Assert.Single(outcome.Changes!);
         Assert.Contains("[SKIPPED]", outcome.Changes![0]);
         Assert.False(ops.UserExists("alice smith"));
@@ -701,7 +665,7 @@ public class EnforcerTests
 
         var outcome = await enforcer.ApplyAsync(directive, EnforcementMode.Enforce);
 
-        Assert.Equal(EnforcementStatus.Ok, outcome.Status);
+        Assert.Equal(EnforcementStatus.Skipped, outcome.Status);
         Assert.Single(outcome.Changes!);
         Assert.Contains("[SKIPPED]", outcome.Changes![0]);
         Assert.False(ops.UserExists("alice"));
@@ -725,6 +689,9 @@ public class EnforcerTests
         Assert.Equal(EnforcementStatus.Ok, outcome.Status);
         Assert.Equal("/bin/bash", ops.GetShell("alice"));  // shell unchanged
         Assert.True(ops.IsAdmin("alice"));                  // admin change still applied
+        Assert.Equal(
+            ["Modify 'alice' (shell not changed: use a full path without spaces, for example /bin/zsh, admin=True)"],
+            outcome.Changes);
     }
 
     // --- MacAccountEnforcer: group name validation ---
@@ -826,6 +793,7 @@ public class EnforcerTests
         Assert.True(ops.UserExists("alice"));
         Assert.True(ops.IsInGroup("alice", "staff"));
         Assert.False(ops.IsInGroup("alice", "-G root"));
+        Assert.Contains("group not added: '-G root' is not a valid group name", Assert.Single(outcome.Changes!));
     }
 
     [Fact]

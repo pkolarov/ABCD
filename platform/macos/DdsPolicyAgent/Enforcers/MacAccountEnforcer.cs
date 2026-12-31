@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Security.Cryptography;
 using DDS.PolicyAgent.MacOS.Runtime;
+using DDS.PolicyAgent.MacOS.State;
 using Microsoft.Extensions.Logging;
 
 namespace DDS.PolicyAgent.MacOS.Enforcers;
@@ -34,6 +36,8 @@ public interface IMacAccountOperations
     bool IsAdmin(string username);
     bool IsHidden(string username);
     string? GetShell(string username);
+    string? GetFullName(string username);
+    void SetFullName(string username, string fullName);
     void SetAdmin(string username, bool isAdmin);
     void SetHidden(string username, bool hidden);
     void SetShell(string username, string? shell);
@@ -82,6 +86,8 @@ public sealed class InMemoryMacAccountOperations : IMacAccountOperations
     public bool IsAdmin(string username) => _accounts.TryGetValue(username, out var a) && a.Admin;
     public bool IsHidden(string username) => _accounts.TryGetValue(username, out var a) && a.Hidden;
     public string? GetShell(string username) => _accounts.TryGetValue(username, out var a) ? a.Shell : null;
+    public string? GetFullName(string username) => _accounts.TryGetValue(username, out var a) ? a.FullName : null;
+    public void SetFullName(string username, string fullName) { if (_accounts.TryGetValue(username, out var a)) a.FullName = fullName; }
     public void SetAdmin(string username, bool isAdmin) { if (_accounts.TryGetValue(username, out var a)) a.Admin = isAdmin; }
     public void SetHidden(string username, bool hidden) { if (_accounts.TryGetValue(username, out var a)) a.Hidden = hidden; }
     public void SetShell(string username, string? shell) { if (_accounts.TryGetValue(username, out var a)) a.Shell = shell; }
@@ -103,14 +109,21 @@ public sealed class InMemoryMacAccountOperations : IMacAccountOperations
         => _accounts.TryGetValue(username, out var a) ? a : null;
 }
 
-public sealed class HostMacAccountOperations : IMacAccountOperations
+public sealed partial class HostMacAccountOperations : IMacAccountOperations
 {
+    // dscl: "DS Error: -14136 (eDSRecordNotFound)"
+    private const int DsclRecordNotFoundExitCode = 56;
+
     private readonly ICommandRunner _runner;
 
     public HostMacAccountOperations(ICommandRunner runner) => _runner = runner;
 
+    // Only a clear "record not found" means the user does not exist. Any
+    // other error must stop the directive: creating an account over an
+    // existing one would give it a new user ID, and the clean-up after a
+    // failed create would then delete the existing account.
     public bool UserExists(string username)
-        => _runner.Run("/usr/bin/dscl", [".", "-read", UserPath(username)]).Succeeded;
+        => ReadRecord([".", "-read", UserPath(username)]) is not null;
 
     public void CreateUser(string username, string? fullName, string? shell, bool admin, bool hidden)
     {
@@ -121,14 +134,44 @@ public sealed class HostMacAccountOperations : IMacAccountOperations
         var effectiveShell = string.IsNullOrWhiteSpace(shell) ? "/bin/zsh" : shell;
         var displayName = string.IsNullOrWhiteSpace(fullName) ? username : fullName!;
 
-        RunDscl("-create", UserPath(username));
-        RunDscl("-create", UserPath(username), "RealName", displayName);
-        RunDscl("-create", UserPath(username), "UserShell", effectiveShell);
-        RunDscl("-create", UserPath(username), "UniqueID", uid.ToString());
-        RunDscl("-create", UserPath(username), "PrimaryGroupID", "20");
-        RunDscl("-create", UserPath(username), "NFSHomeDirectory", home);
-        RunDscl("-create", UserPath(username), "GeneratedUID", Guid.NewGuid().ToString().ToUpperInvariant());
+        try
+        {
+            RunDscl("-create", UserPath(username));
+            RunDscl("-create", UserPath(username), "RealName", displayName);
+            RunDscl("-create", UserPath(username), "UserShell", effectiveShell);
+            RunDscl("-create", UserPath(username), "UniqueID", uid.ToString());
+            RunDscl("-create", UserPath(username), "PrimaryGroupID", "20");
+            RunDscl("-create", UserPath(username), "NFSHomeDirectory", home);
+            RunDscl("-create", UserPath(username), "GeneratedUID", Guid.NewGuid().ToString().ToUpperInvariant());
 
+            SetBootstrapPassword(username);
+
+            if (File.Exists("/usr/sbin/createhomedir"))
+                _runner.RunChecked("/usr/sbin/createhomedir", ["-c", "-u", username]);
+
+            // A new account is neither admin nor hidden.
+            if (admin)
+                SetAdmin(username, true);
+            if (hidden)
+                SetHidden(username, true);
+        }
+        catch (Exception ex)
+        {
+            // Without this the next poll would find the half-made account,
+            // treat it as an existing one and report success.
+            var rollback = _runner.Run("/usr/bin/dscl", [".", "-delete", UserPath(username)]);
+            if (!rollback.Succeeded && UserExists(username))
+            {
+                throw new CommandExecutionException(
+                    $"{ex.Message} The half-made account could not be removed. "
+                    + $"Remove it by hand: sudo dscl . -delete {UserPath(username)}");
+            }
+            throw;
+        }
+    }
+
+    private void SetBootstrapPassword(string username)
+    {
         // The current policy model does not distribute a login password.
         // v1 therefore seeds a random local secret and expects a later
         // DDS login/bootstrap flow to rotate credentials as needed.
@@ -137,24 +180,55 @@ public sealed class HostMacAccountOperations : IMacAccountOperations
         // argv (visible to any local user via `ps`) nor in any log/report.
         // Pass it on stdin via `sysadminctl -resetPasswordFor … -newPassword -`
         // and mark the command sensitive so the runner redacts args and stdin.
-        _runner.RunChecked(
+        var password = GenerateBootstrapPassword();
+        var result = _runner.Run(
             "/usr/sbin/sysadminctl",
             ["-resetPasswordFor", username, "-newPassword", "-"],
-            standardInput: GenerateBootstrapPassword(),
+            standardInput: password,
             sensitive: true);
 
-        if (File.Exists("/usr/sbin/createhomedir"))
-            _runner.RunChecked("/usr/sbin/createhomedir", ["-c", "-u", username]);
-
-        SetAdmin(username, admin);
-        SetHidden(username, hidden);
+        // sysadminctl prints its errors and still exits 0, so check the
+        // account itself: this attribute appears once a password is set.
+        if (!result.Succeeded
+            || string.IsNullOrWhiteSpace(ReadSingleAttribute(username, "AuthenticationAuthority")))
+        {
+            throw new CommandExecutionException(
+                $"Could not create {username}: macOS did not set a password and reported "
+                + $"\"{SysadminctlText(result).Replace(password, "***", StringComparison.Ordinal)}\". "
+                + "The agent will try again on the next poll.");
+        }
     }
 
     public void DeleteUser(string username)
     {
         PrivilegeGuard.DemandRoot("local macOS account deletion");
-        _runner.RunChecked("/usr/sbin/sysadminctl", ["-deleteUser", username, "-keepHome"]);
+        var result = _runner.Run("/usr/sbin/sysadminctl", ["-deleteUser", username, "-keepHome"]);
+
+        // sysadminctl also exits 0 when it refused, for example for the
+        // last administrator.
+        if (!result.Succeeded || UserExists(username))
+        {
+            throw new CommandExecutionException(
+                $"Could not delete {username}: macOS reported \"{SysadminctlText(result)}\". "
+                + "The agent will try again on the next poll.");
+        }
     }
+
+    // "2026-12-30 17:11:00.123 sysadminctl[123:456] text" -> "text"
+    private static string SysadminctlText(CommandResult result)
+    {
+        var output = string.IsNullOrWhiteSpace(result.StandardError)
+            ? result.StandardOutput
+            : result.StandardError;
+        var lines = output
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(line => SysadminctlPrefix().Replace(line, string.Empty));
+        var text = string.Join(' ', lines);
+        return text.Length > 0 ? text : $"no message (exit code {result.ExitCode})";
+    }
+
+    [GeneratedRegex(@"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+ sysadminctl\[[^\]]*\]\s*")]
+    private static partial Regex SysadminctlPrefix();
 
     public void DisableUser(string username)
     {
@@ -170,25 +244,26 @@ public sealed class HostMacAccountOperations : IMacAccountOperations
 
     public bool IsEnabled(string username)
     {
-        var result = _runner.Run("/usr/bin/pwpolicy", ["-u", username, "-authentication-allowed"]);
-        if (!result.Succeeded)
-            return false;
-
+        string[] arguments = ["-u", username, "-authentication-allowed"];
+        var result = _runner.Run("/usr/bin/pwpolicy", arguments);
         var output = $"{result.StandardOutput}\n{result.StandardError}";
-        if (output.Contains("does not allow", StringComparison.OrdinalIgnoreCase))
+        // Current macOS: "User <alice> is not allowed to authenticate: ..."
+        if (output.Contains("does not allow", StringComparison.OrdinalIgnoreCase)
+            || output.Contains("not allowed to authenticate", StringComparison.OrdinalIgnoreCase))
             return false;
-        if (output.Contains("allows", StringComparison.OrdinalIgnoreCase))
-            return true;
-        return result.Succeeded;
+        // "Cannot tell" is not "disabled": DDS would report an account as
+        // disabled that can still sign in.
+        if (!result.Succeeded)
+        {
+            throw new CommandExecutionException(
+                CommandRunnerExtensions.BuildFailureMessage("/usr/bin/pwpolicy", arguments, result));
+        }
+        return true;
     }
 
     public bool IsAdmin(string username)
     {
-        var result = _runner.Run("/usr/bin/id", ["-Gn", username]);
-        if (!result.Succeeded)
-            return false;
-
-        return result.StandardOutput
+        return _runner.RunChecked("/usr/bin/id", ["-Gn", username]).StandardOutput
             .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Contains("admin", StringComparer.OrdinalIgnoreCase);
     }
@@ -198,6 +273,15 @@ public sealed class HostMacAccountOperations : IMacAccountOperations
 
     public string? GetShell(string username)
         => ReadSingleAttribute(username, "UserShell");
+
+    public string? GetFullName(string username)
+        => ReadSingleAttribute(username, "RealName");
+
+    public void SetFullName(string username, string fullName)
+    {
+        PrivilegeGuard.DemandRoot("local macOS full name mutation");
+        RunDscl("-create", UserPath(username), "RealName", fullName);
+    }
 
     public void SetAdmin(string username, bool isAdmin)
     {
@@ -240,10 +324,10 @@ public sealed class HostMacAccountOperations : IMacAccountOperations
 
     public bool IsInGroup(string username, string group)
     {
-        var result = _runner.Run("/usr/bin/dscl", [".", "-read", $"/Groups/{group}", "GroupMembership"]);
-        if (!result.Succeeded)
-            return false;
-        return result.StandardOutput
+        // A group that cannot be read is not "not a member": the clean-up
+        // would then count a membership as removed that is still there.
+        var members = ReadRecord([".", "-read", $"/Groups/{group}", "GroupMembership"]);
+        return members is not null && members
             .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Contains(username, StringComparer.OrdinalIgnoreCase);
     }
@@ -297,18 +381,44 @@ public sealed class HostMacAccountOperations : IMacAccountOperations
         return DirectoryBindingState.Unknown;
     }
 
+    /// <summary>
+    /// Runs a dscl read. Null means the record does not exist; every
+    /// other error is thrown.
+    /// </summary>
+    private string? ReadRecord(string[] arguments)
+    {
+        var result = _runner.Run("/usr/bin/dscl", arguments);
+        if (result.Succeeded)
+            return result.StandardOutput;
+        if (result.ExitCode == DsclRecordNotFoundExitCode
+            || result.StandardError.Contains("eDSRecordNotFound", StringComparison.Ordinal)
+            || result.StandardOutput.Contains("eDSRecordNotFound", StringComparison.Ordinal))
+            return null;
+        throw new CommandExecutionException(
+            CommandRunnerExtensions.BuildFailureMessage("/usr/bin/dscl", arguments, result));
+    }
+
     private string? ReadSingleAttribute(string username, string attribute)
     {
         var result = _runner.Run("/usr/bin/dscl", [".", "-read", UserPath(username), attribute]);
         if (!result.Succeeded)
             return null;
 
-        foreach (var rawLine in result.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        // dscl prints "UserShell: /bin/zsh" on one line, but a value with
+        // spaces on the next line, indented by one space:
+        //   RealName:
+        //    Alice Example
+        var lines = result.StandardOutput.Split('\n');
+        for (var i = 0; i < lines.Length; i++)
         {
-            var line = rawLine.Trim();
-            if (!line.StartsWith($"{attribute}:", StringComparison.OrdinalIgnoreCase))
+            if (!lines[i].StartsWith($"{attribute}:", StringComparison.OrdinalIgnoreCase))
                 continue;
-            return line[(attribute.Length + 1)..].Trim();
+            var value = lines[i][(attribute.Length + 1)..].Trim();
+            if (value.Length > 0)
+                return value;
+            return string.Join('\n', lines.Skip(i + 1)
+                .TakeWhile(line => line.StartsWith(' '))
+                .Select(line => line.Trim()));
         }
 
         return null;
@@ -372,6 +482,7 @@ public sealed class MacAccountEnforcer : IEnforcer
     public Task<EnforcementOutcome> ApplyAsync(
         JsonElement directive,
         EnforcementMode mode,
+        IManagedInventory inventory,
         CancellationToken ct = default)
     {
         if (directive.ValueKind != JsonValueKind.Array)
@@ -393,44 +504,61 @@ public sealed class MacAccountEnforcer : IEnforcer
                 // agent.
                 _log.LogError(
                     "host_state_probe_failed: directory-binding state could not be determined; refusing account changes (fail-closed)");
+                // Failed, so that the next poll asks again.
                 return Task.FromResult(new EnforcementOutcome(
-                    EnforcementStatus.Skipped,
-                    "host directory-binding state could not be determined; refusing account changes (fail-closed)"));
+                    EnforcementStatus.Failed,
+                    "No account was changed: it could not be determined whether this Mac is bound to a directory "
+                    + "service. The agent tries again on the next poll."));
         }
 
-        var changes = new List<string>();
-        string? firstError = null;
-        var overallStatus = EnforcementStatus.Ok;
+        var section = new SectionResult();
+        var switched = AccountsSwitchedOnOrOff(directive);
 
         foreach (var item in directive.EnumerateArray())
         {
             try
             {
-                changes.Add(ApplyOne(item, mode));
+                section.Applied(ApplyOne(item, mode, inventory, switched));
+            }
+            catch (DirectiveRefusedException ex)
+            {
+                var desc = DescribeDirective(item);
+                _log.LogWarning("Account: {Directive} not carried out: {Reason}", desc, ex.Message);
+                section.Refused(desc, ex.Message);
             }
             catch (Exception ex)
             {
                 var desc = DescribeDirective(item);
                 _log.LogError(ex, "Account enforcer failed on {Directive}", desc);
-                changes.Add($"FAILED: {desc} — {ex.Message}");
-                firstError ??= ex.Message;
-                overallStatus = EnforcementStatus.Failed;
+                section.Failed(desc, ex.Message);
             }
         }
 
-        return Task.FromResult(new EnforcementOutcome(overallStatus, firstError, changes));
+        return Task.FromResult(section.ToOutcome());
     }
 
-    private string ApplyOne(JsonElement item, EnforcementMode mode)
+    /// <summary>
+    /// The accounts this policy enables or disables with an entry of their
+    /// own. dds-account writes "Create, then Enable" for one account.
+    /// </summary>
+    private static HashSet<string> AccountsSwitchedOnOrOff(JsonElement directive)
+        => directive.EnumerateArray()
+            .Where(item => item.ValueKind == JsonValueKind.Object
+                && item.TryGetProperty("action", out var action)
+                && (action.ValueEquals("Enable") || action.ValueEquals("Disable"))
+                && item.TryGetProperty("username", out var name)
+                && name.ValueKind == JsonValueKind.String)
+            .Select(item => item.GetProperty("username").GetString()!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    private string ApplyOne(
+        JsonElement item, EnforcementMode mode, IManagedInventory inventory, HashSet<string> switched)
     {
         var username = item.GetProperty("username").GetString() ?? throw new InvalidOperationException("missing username");
         var action = item.GetProperty("action").GetString() ?? throw new InvalidOperationException("missing action");
 
-        if (!IsValidUsername(username))
-        {
-            _log.LogWarning("Account enforcer: unsafe username '{U}'; skipping", username);
-            return $"[SKIPPED] {action} '{username}' — invalid username";
-        }
+        if (RefusalReason(username) is { } reason)
+            throw new DirectiveRefusedException(reason);
 
         var desc = $"{action} '{username}'";
 
@@ -442,16 +570,17 @@ public sealed class MacAccountEnforcer : IEnforcer
 
         return action switch
         {
-            "Create" => ApplyCreate(item, username),
-            "Delete" => ApplyDelete(username),
-            "Disable" => ApplyDisable(username),
-            "Enable" => ApplyEnable(username),
-            "Modify" => ApplyModify(item, username),
+            "Create" => ApplyCreate(item, username, inventory, switched),
+            "Delete" => ApplyDelete(username, inventory),
+            "Disable" => ApplyDisable(username, inventory),
+            "Enable" => ApplyEnable(username, inventory),
+            "Modify" => ApplyModify(item, username, inventory, switched),
             _ => throw new InvalidOperationException($"unknown account action: {action}"),
         };
     }
 
-    private string ApplyCreate(JsonElement item, string username)
+    private string ApplyCreate(
+        JsonElement item, string username, IManagedInventory inventory, HashSet<string> switched)
     {
         var fullName = GetOptionalString(item, "full_name");
         var shell = GetOptionalString(item, "shell");
@@ -460,35 +589,93 @@ public sealed class MacAccountEnforcer : IEnforcer
 
         if (shell is not null && !IsSafeShellPath(shell))
         {
-            _log.LogWarning("Account enforcer: unsafe shell '{S}' for '{U}'; skipping", shell, username);
-            return $"[SKIPPED] Create '{username}' — unsafe shell path";
+            throw new DirectiveRefusedException(
+                "unsafe shell path: use a full path without spaces, for example /bin/zsh");
         }
 
         if (_ops.UserExists(username))
-            return ApplyModify(item, username);
+        {
+            var change = ApplyModify(item, username, inventory, switched);
+            if (!inventory.IsManaged(ManagedCategory.Accounts, username))
+            {
+                change += $". {username} already exists on this machine; DDS applied the settings "
+                    + "but will not disable or delete this account";
+            }
+            return change;
+        }
 
         _ops.CreateUser(username, fullName, shell, admin, hidden);
+        ForgetAccount(username, inventory);
+        inventory.AddManagedItem(ManagedCategory.Accounts, username);
+
         var changes = new List<string>();
-        ApplyGroupsInternal(username, item, changes);
+        ApplyGroupsInternal(username, item, changes, inventory);
         _log.LogInformation("Account: created '{User}'", username);
         return changes.Count > 0
             ? $"Create '{username}' ({string.Join(", ", changes)})"
             : $"Create '{username}'";
     }
 
-    private string ApplyDelete(string username)
+    private static bool WasCreatedByDds(string username, IManagedInventory inventory)
+        => inventory.IsManaged(ManagedCategory.Accounts, username)
+            || inventory.IsManaged(ManagedCategory.AccountsDisabled, username)
+            || inventory.IsManaged(ManagedCategory.AccountsWithdrawn, username);
+
+    /// <summary>
+    /// Every directive except Delete wants the account to stay. When DDS
+    /// created it, its policy no longer counts as withdrawn.
+    /// </summary>
+    private static void KeepManaged(string username, IManagedInventory inventory)
+    {
+        if (!WasCreatedByDds(username, inventory))
+            return;
+        inventory.AddManagedItem(ManagedCategory.Accounts, username);
+        inventory.RemoveManagedItem(ManagedCategory.AccountsDisabled, username);
+        inventory.RemoveManagedItem(ManagedCategory.AccountsWithdrawn, username);
+    }
+
+    private static void ForgetAccount(string username, IManagedInventory inventory)
+    {
+        inventory.RemoveManagedItem(ManagedCategory.Accounts, username);
+        inventory.RemoveManagedItem(ManagedCategory.AccountsDisabled, username);
+        inventory.RemoveManagedItem(ManagedCategory.AccountsWithdrawn, username);
+    }
+
+    private string ApplyDelete(string username, IManagedInventory inventory)
     {
         if (!_ops.UserExists(username))
+        {
+            ForgetAccount(username, inventory);
             return $"[NO-OP] Delete '{username}' (not found)";
+        }
+
+        if (!WasCreatedByDds(username, inventory))
+        {
+            throw new DirectiveRefusedException(
+                $"{username} was not created by DDS on this machine, so it was not deleted. "
+                + "To block sign-in, publish a Disable directive; to remove the account, delete it by hand.");
+        }
+
         _ops.DeleteUser(username);
+        ForgetAccount(username, inventory);
         _log.LogInformation("Account: deleted '{User}'", username);
         return $"Delete '{username}'";
     }
 
-    private string ApplyDisable(string username)
+    private string ApplyDisable(string username, IManagedInventory inventory)
     {
         if (!_ops.UserExists(username))
-            return $"[NO-OP] Disable '{username}' (not found)";
+        {
+            // Somebody deleted it. An account made by hand later under this
+            // name is not one that DDS created.
+            ForgetAccount(username, inventory);
+            throw new DirectiveRefusedException(
+                $"There is no account {username} on this machine, so there was nothing to disable.");
+        }
+
+        // From now on the account is disabled because the policy says so,
+        // so a later Create does not turn it back on.
+        KeepManaged(username, inventory);
         if (!_ops.IsEnabled(username))
             return $"[NO-OP] Disable '{username}' (already disabled)";
         _ops.DisableUser(username);
@@ -496,23 +683,52 @@ public sealed class MacAccountEnforcer : IEnforcer
         return $"Disable '{username}'";
     }
 
-    private string ApplyEnable(string username)
+    // Not a success: the admin would believe the person can work now. It is
+    // tried again until the account is there.
+    private static InvalidOperationException NoSuchAccount(string verb, string username)
+        => new($"Could not {verb} the account {username}: there is no such account on this machine. "
+            + "Use the action Create if DDS should make it.");
+
+    private string ApplyEnable(string username, IManagedInventory inventory)
     {
         if (!_ops.UserExists(username))
-            return $"[NO-OP] Enable '{username}' (not found)";
-        if (_ops.IsEnabled(username))
+            throw NoSuchAccount("enable", username);
+
+        var enabled = _ops.IsEnabled(username);
+        if (!enabled)
+            _ops.EnableUser(username);
+
+        KeepManaged(username, inventory);
+
+        if (enabled)
             return $"[NO-OP] Enable '{username}' (already enabled)";
-        _ops.EnableUser(username);
         _log.LogInformation("Account: enabled '{User}'", username);
         return $"Enable '{username}'";
     }
 
-    private string ApplyModify(JsonElement item, string username)
+    private string ApplyModify(
+        JsonElement item, string username, IManagedInventory inventory, HashSet<string> switched)
     {
         if (!_ops.UserExists(username))
-            throw new InvalidOperationException($"user '{username}' does not exist");
+            throw NoSuchAccount("change", username);
+
+        var disabledByReconcile = inventory.IsManaged(ManagedCategory.AccountsDisabled, username);
+        if (disabledByReconcile)
+        {
+            _ops.EnableUser(username);
+            _log.LogInformation("Account: enabled '{User}' again", username);
+        }
+        KeepManaged(username, inventory);
 
         var changes = new List<string>();
+
+        var fullName = GetOptionalString(item, "full_name");
+        if (!string.IsNullOrWhiteSpace(fullName)
+            && !string.Equals(_ops.GetFullName(username), fullName, StringComparison.Ordinal))
+        {
+            _ops.SetFullName(username, fullName);
+            changes.Add($"full_name={fullName}");
+        }
 
         var shell = GetOptionalString(item, "shell");
         if (shell is not null)
@@ -520,6 +736,7 @@ public sealed class MacAccountEnforcer : IEnforcer
             if (!IsSafeShellPath(shell))
             {
                 _log.LogWarning("Account enforcer: unsafe shell '{S}' for '{U}'; ignoring shell change", shell, username);
+                changes.Add("shell not changed: use a full path without spaces, for example /bin/zsh");
             }
             else if (_ops.GetShell(username) != shell)
             {
@@ -542,16 +759,28 @@ public sealed class MacAccountEnforcer : IEnforcer
             changes.Add($"hidden={hidden.Value}");
         }
 
-        ApplyGroupsInternal(username, item, changes);
+        ApplyGroupsInternal(username, item, changes, inventory);
+
+        var note = string.Empty;
+        if (disabledByReconcile)
+        {
+            note = $". Enabled {username} again: the account was disabled when its policy was withdrawn";
+        }
+        else if (!switched.Contains(username) && !_ops.IsEnabled(username))
+        {
+            // The settings are in place, but the person still cannot sign in.
+            note = $". {username} exists but is disabled. Publish an Enable directive to turn it back on";
+        }
 
         if (changes.Count == 0)
-            return $"[NO-OP] Modify '{username}'";
+            return $"[NO-OP] Modify '{username}'{note}";
 
         _log.LogInformation("Account: modified '{User}' ({Changes})", username, string.Join(", ", changes));
-        return $"Modify '{username}' ({string.Join(", ", changes)})";
+        return $"Modify '{username}' ({string.Join(", ", changes)}){note}";
     }
 
-    private void ApplyGroupsInternal(string username, JsonElement item, List<string> changes)
+    private void ApplyGroupsInternal(
+        string username, JsonElement item, List<string> changes, IManagedInventory inventory)
     {
         if (!item.TryGetProperty("groups", out var groups) || groups.ValueKind != JsonValueKind.Array)
             return;
@@ -564,11 +793,14 @@ public sealed class MacAccountEnforcer : IEnforcer
             if (!IsValidGroupName(group))
             {
                 _log.LogWarning("Account enforcer: unsafe group name '{G}' for '{U}'; skipping", group, username);
+                changes.Add($"group not added: '{group}' is not a valid group name");
                 continue;
             }
             if (!_ops.IsInGroup(username, group))
             {
                 _ops.AddToGroup(username, group);
+                // Only memberships DDS added are taken away again later.
+                inventory.AddManagedItem(ManagedCategory.AccountGroups, $"{username}:{group}");
                 changes.Add($"group+={group}");
             }
         }
@@ -583,6 +815,22 @@ public sealed class MacAccountEnforcer : IEnforcer
         => item.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null
             ? value.GetBoolean()
             : null;
+
+    /// <summary>
+    /// Why DDS does not touch this account at all, or null when it may.
+    /// Disabling or deleting root or one of the macOS service accounts
+    /// would break the machine.
+    /// </summary>
+    internal static string? RefusalReason(string username)
+    {
+        if (!IsValidUsername(username))
+            return "invalid username: use letters, digits, '.', '_' or '-', for example jsmith";
+        if (username.Equals("root", StringComparison.OrdinalIgnoreCase))
+            return "The root account cannot be managed by DDS.";
+        if (username.StartsWith('_'))
+            return $"{username} is a macOS system account (its name starts with '_') and cannot be managed by DDS.";
+        return null;
+    }
 
     /// <summary>
     /// Validates a macOS local account short name (POSIX username).
@@ -632,13 +880,14 @@ public sealed class MacAccountEnforcer : IEnforcer
     }
 
     /// <summary>
-    /// Extract the managed-item key (username) for a Create directive.
-    /// Returns null for non-Create actions.
+    /// The username this directive still wants on the machine, or null.
+    /// Every action except Delete wants the account to stay, so replacing
+    /// Create by Modify must not make reconciliation disable it.
     /// </summary>
-    public static string? ExtractManagedKey(JsonElement item)
+    public static string? ExtractDesiredKey(JsonElement item)
     {
         var action = item.TryGetProperty("action", out var a) ? a.GetString() : null;
-        if (action != "Create") return null;
+        if (action is not ("Create" or "Modify" or "Enable" or "Disable")) return null;
         return item.TryGetProperty("username", out var u) ? u.GetString() : null;
     }
 
@@ -667,14 +916,21 @@ public sealed class MacAccountEnforcer : IEnforcer
     /// longer present in the current policy. Disables rather than
     /// deletes to avoid data loss.
     /// </summary>
-    public List<string> ReconcileStaleAccounts(IReadOnlySet<string> staleKeys, EnforcementMode mode)
+    /// <param name="failedKeys">
+    /// Receives the accounts that could not be disabled; the caller keeps
+    /// them in the inventory so the next poll tries again.
+    /// </param>
+    /// <param name="inventory">Remembers which accounts were disabled here.</param>
+    public List<string> ReconcileStaleAccounts(
+        IReadOnlySet<string> staleKeys, EnforcementMode mode,
+        ICollection<string>? failedKeys = null, IManagedInventory? inventory = null)
     {
         var changes = new List<string>();
         foreach (var username in staleKeys)
         {
-            if (!IsValidUsername(username))
+            if (RefusalReason(username) is { } reason)
             {
-                _log.LogWarning("Reconcile: username '{User}' from stale key is invalid, skipping", username);
+                _log.LogWarning("Reconcile: '{User}' is left alone: {Reason}", username, reason);
                 continue;
             }
 
@@ -693,9 +949,14 @@ public sealed class MacAccountEnforcer : IEnforcer
                     continue;
 
                 if (!_ops.IsEnabled(username))
+                {
+                    if (inventory?.IsManaged(ManagedCategory.AccountsDisabled, username) == false)
+                        inventory.AddManagedItem(ManagedCategory.AccountsWithdrawn, username);
                     continue;
+                }
 
                 _ops.DisableUser(username);
+                inventory?.AddManagedItem(ManagedCategory.AccountsDisabled, username);
                 _log.LogInformation("Account reconcile: disabled stale user '{User}'", username);
                 changes.Add(desc);
             }
@@ -703,6 +964,7 @@ public sealed class MacAccountEnforcer : IEnforcer
             {
                 _log.LogError(ex, "Account reconcile failed for '{User}'", username);
                 changes.Add($"FAILED: Reconcile-Disable '{username}' — {ex.Message}");
+                failedKeys?.Add(username);
             }
         }
         return changes;
@@ -712,7 +974,8 @@ public sealed class MacAccountEnforcer : IEnforcer
     /// Remove group memberships that were previously managed by DDS
     /// but are no longer present in the current policy.
     /// </summary>
-    public List<string> ReconcileStaleGroups(IReadOnlySet<string> staleKeys, EnforcementMode mode)
+    public List<string> ReconcileStaleGroups(
+        IReadOnlySet<string> staleKeys, EnforcementMode mode, ICollection<string>? failedKeys = null)
     {
         var changes = new List<string>();
         foreach (var managedKey in staleKeys)
@@ -750,7 +1013,8 @@ public sealed class MacAccountEnforcer : IEnforcer
                     continue;
                 }
 
-                if (!_ops.IsInGroup(username, group))
+                // The membership went away together with the account.
+                if (!_ops.UserExists(username) || !_ops.IsInGroup(username, group))
                     continue;
 
                 _ops.RemoveFromGroup(username, group);
@@ -761,6 +1025,7 @@ public sealed class MacAccountEnforcer : IEnforcer
             {
                 _log.LogError(ex, "Account group reconcile failed for '{Key}'", managedKey);
                 changes.Add($"FAILED: Reconcile-RemoveGroup {managedKey} — {ex.Message}");
+                failedKeys?.Add(managedKey);
             }
         }
         return changes;

@@ -67,6 +67,13 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
             "DDS",
             "software-cache");
 
+    /// <summary>
+    /// How long a download may send nothing. The time limit of HttpClient
+    /// ends with the headers; without this one, a server that goes quiet
+    /// would stop the whole agent for good.
+    /// </summary>
+    internal TimeSpan DownloadIdleTimeout { get; init; } = TimeSpan.FromMinutes(2);
+
     public WindowsSoftwareOperations(HttpClient? httpClient = null)
         : this(httpClient, DefaultMaxPackageBytes, null) { }
 
@@ -164,19 +171,23 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
         var args = $"/i \"{msiPath}\" /qn /norestart ALLUSERS=1";
         if (!string.IsNullOrEmpty(extraArgs))
             args += " " + extraArgs;
-        return RunProcess("msiexec.exe", args);
+        return RunMsiexec(args);
     }
 
     public int UninstallMsi(string productCode)
     {
         var args = $"/x {productCode} /qn /norestart";
-        return RunProcess("msiexec.exe", args);
+        return RunMsiexec(args);
     }
 
     public int InstallExe(string exePath, string silentArgs)
     {
         VerifyStagedFileBeforeLaunch(exePath);
-        return RunProcess(exePath, silentArgs);
+        return RunProcess(exePath, silentArgs, InstallTimeout, stopOnTimeout: true)
+            ?? throw new TimeoutException(
+                $"The installer did not finish within {InstallTimeout.TotalMinutes:0} minutes and was stopped. "
+                + "It may be waiting for an answer in a window nobody can see. Use an installer that "
+                + "runs without questions.");
     }
 
     /// <summary>
@@ -229,36 +240,56 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
         }
     }
 
+    public InstalledProduct? FindProduct(string packageId, string? displayName = null)
+        => InstalledProduct.Find(
+            ReadUninstallEntries().Select(e => e.Product), packageId, displayName);
+
     public bool IsInstalled(string packageId)
     {
-        return FindUninstallEntry(packageId) is not null;
+        return FindProduct(packageId) is not null;
     }
 
     public string? GetUninstallString(string packageId)
     {
-        var entry = FindUninstallEntry(packageId);
-        return entry?.UninstallString;
+        var product = FindProduct(packageId);
+        return ReadUninstallEntries().FirstOrDefault(e => e.Product == product).UninstallString;
     }
 
     // ----------------------------------------------------------------
     // Internals
     // ----------------------------------------------------------------
 
-    private static int RunProcess(string fileName, string arguments)
+    private static readonly TimeSpan InstallTimeout = TimeSpan.FromMinutes(5);
+
+    // Windows Installer is left running on a timeout: stopping it halfway
+    // could leave a half-installed product. A second start meanwhile only
+    // gets "another installation is running".
+    private static int RunMsiexec(string arguments)
+        => RunProcess("msiexec.exe", arguments, InstallTimeout, stopOnTimeout: false)
+            ?? throw new TimeoutException(
+                $"Windows Installer is still busy after {InstallTimeout.TotalMinutes:0} minutes. "
+                + "It was not stopped; the agent checks the result on the next poll.");
+
+    /// <summary>Returns the exit code, or null when the time ran out.</summary>
+    internal static int? RunProcess(
+        string fileName, string arguments, TimeSpan timeout, bool stopOnTimeout)
     {
         var psi = new ProcessStartInfo
         {
             FileName = fileName,
             Arguments = arguments,
+            // The output is not redirected: nobody reads it, and an
+            // installer that prints a lot would wait forever on a full pipe.
             UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
             CreateNoWindow = true,
         };
 
         using var proc = Process.Start(psi)!;
-        proc.WaitForExit(300_000); // 5 min max
-        return proc.ExitCode;
+        if (proc.WaitForExit(timeout))
+            return proc.ExitCode;
+        if (stopOnTimeout)
+            proc.Kill(entireProcessTree: true);
+        return null;
     }
 
     /// <summary>
@@ -272,7 +303,7 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
     /// (the disposal of <paramref name="output"/> still flushes
     /// what was written, so leaving it behind would leak disk).
     /// </summary>
-    private static async Task<string> CopyAndHashWithCapAsync(
+    private async Task<string> CopyAndHashWithCapAsync(
         Stream input,
         Stream output,
         long maxBytes,
@@ -281,10 +312,11 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[64 * 1024];
         long total = 0;
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
         while (true)
         {
-            ct.ThrowIfCancellationRequested();
-            var read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
+            idle.CancelAfter(DownloadIdleTimeout);
+            var read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), idle.Token);
             if (read == 0) break;
 
             total += read;
@@ -384,9 +416,7 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
         }
     }
 
-    private record UninstallEntry(string DisplayName, string? ProductCode, string? UninstallString);
-
-    private static UninstallEntry? FindUninstallEntry(string packageId)
+    private static List<(InstalledProduct Product, string? UninstallString)> ReadUninstallEntries()
     {
         // Search both 64-bit and 32-bit uninstall registry
         string[] roots =
@@ -395,6 +425,7 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
             @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
         ];
 
+        var entries = new List<(InstalledProduct, string?)>();
         foreach (var root in roots)
         {
             using var baseKey = Registry.LocalMachine.OpenSubKey(root);
@@ -405,20 +436,16 @@ public sealed class WindowsSoftwareOperations : ISoftwareOperations
                 using var sub = baseKey.OpenSubKey(subKeyName);
                 if (sub is null) continue;
 
-                var displayName = sub.GetValue("DisplayName") as string;
-                var productCode = subKeyName; // Often the GUID
-
-                // Match by subkey name (product code) or display name
-                if (string.Equals(subKeyName, packageId, StringComparison.OrdinalIgnoreCase)
-                    || (displayName is not null &&
-                        displayName.Contains(packageId, StringComparison.OrdinalIgnoreCase)))
-                {
-                    var uninstall = sub.GetValue("UninstallString") as string;
-                    return new UninstallEntry(displayName ?? subKeyName, productCode, uninstall);
-                }
+                // Windows Installer marks its own entries with this value;
+                // only for those the key name is a product code.
+                var isMsi = sub.GetValue("WindowsInstaller") is 1 && Guid.TryParse(subKeyName, out _);
+                var displayName = sub.GetValue("DisplayName") as string ?? subKeyName;
+                entries.Add((
+                    new InstalledProduct(subKeyName, displayName, isMsi),
+                    sub.GetValue("UninstallString") as string));
             }
         }
 
-        return null;
+        return entries;
     }
 }

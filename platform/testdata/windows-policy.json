@@ -1,0 +1,204 @@
+{
+  "display_name": "Every Windows setting",
+  "enforcement": "Enforce",
+  "policy_id": "testdata/windows",
+  "published_at": 1798600000,
+  "scope": {
+    "device_tags": [
+      "lab",
+      "joined-node"
+    ],
+    "identity_urns": [
+      "urn:vouchsafe:pc-1.examplehash"
+    ],
+    "org_units": [
+      "engineering"
+    ]
+  },
+  "settings": [
+    {
+      "key": "example.bool",
+      "value": {
+        "Bool": true
+      }
+    },
+    {
+      "key": "example.int",
+      "value": {
+        "Int": -5
+      }
+    },
+    {
+      "key": "example.str",
+      "value": {
+        "Str": "text"
+      }
+    },
+    {
+      "key": "example.list",
+      "value": {
+        "List": [
+          "a",
+          "b"
+        ]
+      }
+    }
+  ],
+  "version": 7,
+  "windows": {
+    "local_accounts": [
+      {
+        "action": "Create",
+        "claim_subject_urn": "urn:vouchsafe:alice.examplehash",
+        "description": "Created by DDS",
+        "full_name": "Alice Example",
+        "groups": [
+          "Users",
+          "Remote Desktop Users"
+        ],
+        "password_never_expires": true,
+        "username": "alice"
+      },
+      {
+        "action": "Delete",
+        "username": "bob"
+      },
+      {
+        "action": "Disable",
+        "username": "carol"
+      },
+      {
+        "action": "Enable",
+        "username": "dave"
+      }
+    ],
+    "password_policy": {
+      "complexity_required": true,
+      "history_size": 5,
+      "lockout_duration_minutes": 15,
+      "lockout_threshold": 10,
+      "max_age_days": 90,
+      "min_age_days": 0,
+      "min_length": 12
+    },
+    "registry": [
+      {
+        "action": "Set",
+        "hive": "LocalMachine",
+        "key": "SOFTWARE\\Policies\\DDS\\Example",
+        "name": "String",
+        "value": {
+          "String": "text"
+        }
+      },
+      {
+        "action": "Set",
+        "hive": "CurrentUser",
+        "key": "SOFTWARE\\Policies\\DDS\\Example",
+        "name": "ExpandString",
+        "value": {
+          "ExpandString": "%SystemRoot%"
+        }
+      },
+      {
+        "action": "Set",
+        "hive": "Users",
+        "key": "SOFTWARE\\Policies\\DDS\\Example",
+        "name": "Dword",
+        "value": {
+          "Dword": 4294967295
+        }
+      },
+      {
+        "action": "Set",
+        "hive": "ClassesRoot",
+        "key": "SOFTWARE\\Policies\\DDS\\Example",
+        "name": "Qword",
+        "value": {
+          "Qword": 1099511627776
+        }
+      },
+      {
+        "action": "Set",
+        "hive": "LocalMachine",
+        "key": "SOFTWARE\\Policies\\DDS\\Example",
+        "name": "MultiString",
+        "value": {
+          "MultiString": [
+            "a",
+            "b"
+          ]
+        }
+      },
+      {
+        "action": "Set",
+        "hive": "LocalMachine",
+        "key": "SOFTWARE\\Policies\\DDS\\Example",
+        "name": "Binary",
+        "value": {
+          "Binary": [
+            0,
+            1,
+            255
+          ]
+        }
+      },
+      {
+        "action": "Set",
+        "hive": "LocalMachine",
+        "key": "SOFTWARE\\Policies\\DDS\\Example",
+        "value": {
+          "String": "default"
+        }
+      },
+      {
+        "action": "Delete",
+        "hive": "LocalMachine",
+        "key": "SOFTWARE\\Policies\\DDS\\Example",
+        "name": "Old"
+      }
+    ],
+    "services": [
+      {
+        "action": "Configure",
+        "display_name": "Example Service",
+        "name": "ExampleSvc",
+        "start_type": "Boot"
+      },
+      {
+        "action": "Configure",
+        "display_name": "Example Service",
+        "name": "ExampleSvc",
+        "start_type": "System"
+      },
+      {
+        "action": "Configure",
+        "display_name": "Example Service",
+        "name": "ExampleSvc",
+        "start_type": "Automatic"
+      },
+      {
+        "action": "Configure",
+        "display_name": "Example Service",
+        "name": "ExampleSvc",
+        "start_type": "Manual"
+      },
+      {
+        "action": "Configure",
+        "display_name": "Example Service",
+        "name": "ExampleSvc",
+        "start_type": "Disabled"
+      },
+      {
+        "action": "Start",
+        "display_name": "Example Service",
+        "name": "ExampleSvc"
+      },
+      {
+        "action": "Stop",
+        "display_name": "Example Service",
+        "name": "ExampleSvc"
+      }
+    ]
+  }
+}

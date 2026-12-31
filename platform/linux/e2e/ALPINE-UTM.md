@@ -1,40 +1,37 @@
-# Alpine UTM L-1 Smoke
+# Alpine (OpenRC) Smoke
 
-This runbook validates the current Linux L-1 target on an Alpine VM in UTM:
+Runs DDS on an Alpine VM, for example in UTM, with OpenRC instead of systemd.
+The operator commands work the same way as on Debian and Ubuntu.
 
-- `dds-node` starts under OpenRC
-- node identity persists across restart
-- the local API socket appears at `/var/lib/dds/dds.sock`
-- the VM can act as a DDS anchor peer
-- the no-op Linux policy agent can run under OpenRC
-
-It does not validate host policy enforcement.
+There is no Alpine package. `install-files.sh` puts the files in place.
 
 ## VM Setup
 
-Install Alpine with OpenSSH enabled, then install baseline tools:
-
 ```sh
 apk update
-apk add ca-certificates curl jq openssh bash tar
-update-ca-certificates
+apk add bash curl python3 ca-certificates tar
 ```
 
-For a build-inside-VM smoke, add the compiler toolchain:
+To build inside the VM, add:
 
 ```sh
-apk add build-base rust cargo git pkgconf openssl-dev
+apk add build-base rust cargo git pkgconf openssl-dev eudev-dev linux-headers
 ```
 
-If building artifacts on the host and copying them in, use `uname -m` in the VM
-to pick the target:
+Rust has to be 1.85 or newer (`rustc --version`).
 
-- `aarch64` -> `linux-musl-arm64`
-- `x86_64` -> `linux-musl-x64`
+## Build
 
-## Publish Artifacts
+On Alpine, from the repository root:
 
-From the repository root on a machine with the .NET SDK:
+```sh
+cargo build --release -p dds-node -p dds-cli -p dds-fido2-cli \
+  --features dds-node/fido2
+target/release/dds-node --version     # must say: security keys: yes
+```
+
+The policy agent, on a machine with the .NET 9 SDK. Use `linux-musl-x64` when
+`uname -m` in the VM says `x86_64`:
 
 ```sh
 dotnet publish platform/linux/DdsPolicyAgent/DdsPolicyAgent.Linux.csproj \
@@ -42,146 +39,72 @@ dotnet publish platform/linux/DdsPolicyAgent/DdsPolicyAgent.Linux.csproj \
   -r linux-musl-arm64 \
   --self-contained true \
   /p:UseAppHost=true \
-  -o ./artifacts/linux-musl-arm64/DdsPolicyAgent.Linux
+  -o artifacts/linux-musl-arm64/DdsPolicyAgent.Linux
 ```
 
-Use `linux-musl-x64` instead when the VM is `x86_64`.
+The self-contained agent needs `apk add libstdc++ libgcc` in the VM.
 
-For `dds-node`, either build inside Alpine:
+## Install
+
+As root in the VM:
 
 ```sh
-cargo build -p dds-node -p dds-cli --release
+sh platform/linux/packaging/install-files.sh \
+  --node target/release/dds-node \
+  --cli target/release/dds \
+  --fido2 target/release/dds-fido2 \
+  --agent-dir artifacts/linux-musl-arm64/DdsPolicyAgent.Linux
 ```
 
-or cross-compile/copy a Linux musl build from the host.
-
-## Install Files
-
-On the Alpine VM:
-
-```sh
-install -d -m 0755 /etc/dds
-install -d -m 0700 /var/lib/dds/node
-install -d -m 0700 /var/lib/dds/policy-agent
-install -d -m 0750 /var/log/dds
-install -d -m 0755 /usr/local/lib/dds/DdsPolicyAgent.Linux
-```
-
-Install the node binary:
-
-```sh
-install -m 0755 target/release/dds-node /usr/local/bin/dds-node
-install -m 0755 target/release/dds-cli /usr/local/bin/dds-cli
-```
-
-Install the policy agent payload:
-
-```sh
-cp -R artifacts/linux-musl-arm64/DdsPolicyAgent.Linux/* \
-  /usr/local/lib/dds/DdsPolicyAgent.Linux/
-chmod 0755 /usr/local/lib/dds/DdsPolicyAgent.Linux/DdsPolicyAgent.Linux
-```
-
-Install OpenRC scripts:
-
-```sh
-install -m 0755 platform/linux/packaging/openrc/dds-node /etc/init.d/dds-node
-install -m 0755 platform/linux/packaging/openrc/dds-policy-agent /etc/init.d/dds-policy-agent
-install -d -m 0755 /etc/conf.d
-install -m 0644 platform/linux/packaging/openrc/conf.d/dds-node /etc/conf.d/dds-node
-install -m 0644 platform/linux/packaging/openrc/conf.d/dds-policy-agent /etc/conf.d/dds-policy-agent
-```
-
-If using the self-contained policy-agent publish, edit
-`/etc/conf.d/dds-policy-agent`:
-
-```sh
-DDS_POLICY_AGENT_COMMAND="/usr/local/lib/dds/DdsPolicyAgent.Linux/DdsPolicyAgent.Linux"
-DDS_POLICY_AGENT_ARGS=""
-```
-
-## Configure Anchor Node
-
-Copy the anchor template:
-
-```sh
-cp platform/linux/packaging/config/node.anchor.toml /var/lib/dds/dds.toml
-```
-
-Replace the `__...__` placeholders with real bootstrap/domain values and place
-the admission certificate at:
-
-```text
-/var/lib/dds/node/admission.cbor
-```
-
-The L-1 identity check depends on `/var/lib/dds/node/node_key.bin` surviving
-restart. Do not delete it during repair; deleting it creates a different peer.
-
-## Start Services
-
-```sh
-rc-update add dds-node default
-rc-service dds-node start
-rc-service dds-node status
-```
-
-Check the socket and logs:
-
-```sh
-ls -l /var/lib/dds/dds.sock
-tail -n 100 /var/log/dds/dds-node.log
-tail -n 100 /var/log/dds/dds-node.err
-```
-
-Confirm readiness through the Unix socket:
-
-```sh
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/readyz
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/status | jq
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/node/info | jq
-```
-
-Record the peer ID and advertised `/ip4/.../tcp/4001/p2p/...` multiaddr from the
-status output or logs. Use that as `bootstrap_peers` for a second node.
-
-## Start No-Op Policy Agent
-
-Write `/etc/dds/policy-agent.json` from
-`platform/linux/packaging/config/policy-agent.json`, replacing:
-
-- `__DEVICE_URN__`
-- `__NODE_PUBKEY_B64__` from `/v1/node/info`
-
-Then start the agent:
-
-```sh
-rc-update add dds-policy-agent default
-rc-service dds-policy-agent start
-rc-service dds-policy-agent status
-tail -n 100 /var/log/dds/dds-policy-agent.log
-```
-
-Expected L-1 result:
-
-- no host mutation
-- `/var/lib/dds/policy-agent/applied-state.json` is created after a policy is
-  available
-- logs show poll attempts against `unix:/var/lib/dds/dds.sock`
-
-## Restart Identity Check
-
-Capture the peer ID:
-
-```sh
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/status | jq '.peer_id'
-```
-
-Restart and compare:
+Run the same command again to update. Settings in `/etc/conf.d` are kept. After
+an update restart the services:
 
 ```sh
 rc-service dds-node restart
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/status | jq '.peer_id'
+rc-service dds-policy-agent restart
 ```
 
-The value must remain unchanged.
+## Set up
+
+Start a new domain, or join one. As root:
+
+```sh
+dds-bootstrap-domain
+# or
+dds-node provision /path/to/provision.dds
+```
+
+`dds-bootstrap-domain` adds both services to the `default` runlevel and the
+watchdog to root's crontab.
+
+## Checks
+
+```sh
+dds-status                      # node=active, policy-agent=active, READY
+dds-verify-replication          # Replication: OK
+rc-service dds-node status
+tail -n 20 /var/log/dds/dds-node.log /var/log/dds/dds-node.err
+crontab -l | grep dds-watchdog
+```
+
+A node that ends by an error comes back within a few seconds. Kill it, look at
+once and again after ten seconds:
+
+```sh
+kill -9 "$(pgrep -f 'dds-node run' | tail -n 1)"
+dds-status                      # node=restarting
+sleep 10; dds-status            # node=active
+```
+
+The policy agent does not start for ever when its settings are wrong: put a
+wrong value for `PinnedNodePubkeyB64` into `/etc/dds/policy-agent.json`, run
+`rc-service dds-policy-agent restart`, and after a minute
+`rc-service dds-policy-agent status` says that it stopped. Put the old value back
+and restart it.
+
+After an update from DDS 1.8.4 or older, `rc-service dds-node restart` stops the
+old program and starts it under supervision.
+
+Restart the node and compare the peer id in `dds-status`. It stays the same as
+long as `/var/lib/dds/node/node_key.bin` exists. Do not delete that file during
+repair; without it the machine is a different one for the domain.

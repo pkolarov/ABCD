@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <process.h>
 #include <functional>
+#include <memory>
 #include <stdio.h>
 #include <shlobj.h>
 #include <sddl.h>
@@ -95,95 +96,148 @@ void CPLog(const char* fmt, ...)
 #define VERSION "Version " DDS_CREDENTIAL_PROVIDER_VERSION
 
 // ============================================================================
-// DDS user entry — simplified replacement for SmartcardCredentialStruct
+// People to show tiles for
 // ============================================================================
-#define MAX_DDS_STRING_LENGTH 256
-// MAX_DDS_USERS lives in CDdsProvider.h so MAX_CREDENTIALS can be derived from
-// it — see the tile-capacity comment there.
 
-struct DdsUserEntry {
-    wchar_t subjectUrn[MAX_DDS_STRING_LENGTH];
-    wchar_t displayName[MAX_DDS_STRING_LENGTH];
-    wchar_t credentialId[MAX_DDS_STRING_LENGTH];
-};
+// The bridge's last answer. The poll thread and LogonUI's own thread both use
+// it, so it is only touched through the functions below.
+static SRWLOCK           g_userListLock = SRWLOCK_INIT;
+static DdsBridgeUserList g_userList;
+static ULONGLONG         g_userListPolledAt = 0; // last answer from the poll thread, 0 if none
 
-struct DdsUserStorage {
-    DdsUserEntry users[MAX_DDS_USERS];
-    int count;
-};
+static DdsBridgeUserList CurrentUserList()
+{
+    AcquireSRWLockShared(&g_userListLock);
+    DdsBridgeUserList copy = g_userList;
+    ReleaseSRWLockShared(&g_userListLock);
+    return copy;
+}
 
-static DdsUserStorage g_ddsUsers = { 0 };
+static UINT32 CurrentUserCount()
+{
+    AcquireSRWLockShared(&g_userListLock);
+    const UINT32 count = static_cast<UINT32>(g_userList.users.size());
+    ReleaseSRWLockShared(&g_userListLock);
+    return count;
+}
+
+static void StoreUserList(DdsBridgeUserList list, bool fromPollThread)
+{
+    if (list.users.size() > MAX_DDS_USERS)
+        list.users.resize(MAX_DDS_USERS);
+
+    AcquireSRWLockExclusive(&g_userListLock);
+    if (!dds::KeepListedPeople(static_cast<UINT32>(g_userList.users.size()),
+                               static_cast<UINT32>(list.users.size()),
+                               list.bridgeUp, list.statusCode))
+    {
+        g_userList = std::move(list);
+    }
+    if (fromPollThread)
+        g_userListPolledAt = GetTickCount64();
+    ReleaseSRWLockExclusive(&g_userListLock);
+}
+
+static void ClearUserList()
+{
+    AcquireSRWLockExclusive(&g_userListLock);
+    g_userList = DdsBridgeUserList{};
+    g_userListPolledAt = 0;
+    ReleaseSRWLockExclusive(&g_userListLock);
+}
+
+// True when the poll thread asked the bridge a moment ago, so LogonUI's thread
+// need not wait for the same answer again.
+static bool UserListJustPolled()
+{
+    AcquireSRWLockShared(&g_userListLock);
+    const ULONGLONG at = g_userListPolledAt;
+    ReleaseSRWLockShared(&g_userListLock);
+    return at != 0 && GetTickCount64() - at < 2000;
+}
+
+static void LogUserList(const char* who, const DdsBridgeUserList& list)
+{
+    char urnA[80]{};
+    if (!list.users.empty())
+    {
+        // First subject URN (truncated) for diagnostics.
+        wchar_t urnHead[80]{};
+        wcsncpy_s(urnHead, list.users[0].subjectUrn.c_str(), 79);
+        WideCharToMultiByte(CP_UTF8, 0, urnHead, -1, urnA, sizeof(urnA), nullptr, nullptr);
+    }
+    CPLog("%s: %zu user(s), bridgeUp=%d statusCode=%u, first urn='%s'",
+          who, list.users.size(), list.bridgeUp ? 1 : 0, list.statusCode, urnA);
+}
 
 // ============================================================================
 // Bridge Service integration
 // ============================================================================
+
+// Used by LogonUI's thread only. The poll thread has its own connection, so a
+// slow answer there never holds up LogonUI.
 static CDdsBridgeClient g_provider_bridge;
-
-static bool TryLoadDdsUsers()
-{
-    std::vector<DdsBridgeUser> users = g_provider_bridge.ListDdsUsers(L"");
-    CPLog("TryLoadDdsUsers: g_provider_bridge.ListDdsUsers() returned %zu users",
-          users.size());
-    if (users.empty()) {
-        CPLog("TryLoadDdsUsers: FAILED — empty list (pipe down or no enrolled users?)");
-        return false;
-    }
-
-    memset(&g_ddsUsers, 0, sizeof(g_ddsUsers));
-    int count = 0;
-    for (auto& u : users)
-    {
-        if (count >= MAX_DDS_USERS) break;
-        DdsUserEntry& entry = g_ddsUsers.users[count];
-        wcscpy_s(entry.subjectUrn,   u.subjectUrn.c_str());
-        wcscpy_s(entry.displayName,  u.displayName.c_str());
-        wcscpy_s(entry.credentialId, u.credentialId.c_str());
-        count++;
-    }
-    g_ddsUsers.count = count;
-
-    // Log the first subject URN (truncated) for diagnostics
-    wchar_t urnHead[80]{};
-    wcsncpy_s(urnHead, g_ddsUsers.users[0].subjectUrn, 79);
-    char urnA[80]{};
-    WideCharToMultiByte(CP_UTF8, 0, urnHead, -1, urnA, sizeof(urnA), nullptr, nullptr);
-    CPLog("TryLoadDdsUsers: OK — loaded %d user(s), first urn='%s'", count, urnA);
-    return true;
-}
 
 // ============================================================================
 // Bridge Service status poll thread — polls bridge for device connect/disconnect
 // ============================================================================
 
+// State of one poll thread. The thread keeps its own reference: if it is still
+// busy when the provider goes away, it ends by itself and never touches the
+// state of the next provider.
+struct BridgePoll
+{
+    CDdsBridgeClient bridge;
+    // Signalled by CleanupBridgePoll to wake the poll thread quickly.
+    HANDLE hAbort = CreateEventW(NULL,  // default security
+                                 TRUE,  // manual-reset
+                                 FALSE, // initially non-signalled
+                                 NULL); // unnamed
+
+    BridgePoll() = default;
+    ~BridgePoll() { if (hAbort) CloseHandle(hAbort); }
+    BridgePoll(const BridgePoll&) = delete;
+    BridgePoll& operator=(const BridgePoll&) = delete;
+
+    // Waits; true when the thread must end.
+    bool WaitAbort(DWORD ms) const
+    {
+        return hAbort == NULL || WaitForSingleObject(hAbort, ms) != WAIT_TIMEOUT;
+    }
+};
+
 static HANDLE g_BridgePollThread         = NULL;
+static std::shared_ptr<BridgePoll> g_BridgePoll;
 static volatile bool g_BridgePollActive  = false;
-static volatile bool g_BridgePollKill    = false;
-static bool g_DeviceConnectedLast        = false;
-// Abort event: signalled by CleanupBridgePoll to wake the poll thread quickly.
-static HANDLE g_BridgePollAbortEvent     = NULL;
+static volatile bool g_DeviceConnectedLast = false;
+// The last change was a key being plugged in. Only that starts a sign-in by
+// itself; a tile that appears because the bridge came up late must not take
+// over from someone who is typing a password.
+static volatile bool g_KeyJustPluggedIn  = false;
+
+static bool ReloadUsers(CDdsBridgeClient& bridge)
+{
+    DdsBridgeUserList list = bridge.ListDdsUsers(L"", 500, IPC_PIPE::PIPE_LIST_MS);
+    const bool any = !list.users.empty();
+    // This runs every few seconds while nobody is listed: log changes only.
+    const DdsBridgeUserList before = CurrentUserList();
+    if (any || list.bridgeUp != before.bridgeUp || list.statusCode != before.statusCode)
+        LogUserList("BridgePoll", list);
+    StoreUserList(std::move(list), true);
+    return any;
+}
 
 unsigned __stdcall BridgePollThreadFunction(void* param)
 {
-    UNREFERENCED_PARAMETER(param);
+    std::unique_ptr<std::shared_ptr<BridgePoll>> ref(
+        static_cast<std::shared_ptr<BridgePoll>*>(param));
+    const std::shared_ptr<BridgePoll> poll = *ref;
+    ULONGLONG lastTry = 0;
 
-    while (!g_BridgePollKill)
+    // Poll interval: 100 ms when no device is connected (react fast to
+    // connect for auto-logon UX), 500 ms while connected (heartbeat).
+    while (!poll->WaitAbort(g_DeviceConnectedLast ? 500 : 100))
     {
-        // Poll interval: 100 ms when no device is connected (react fast to
-        // connect for auto-logon UX), 500 ms while connected (heartbeat).
-        DWORD pollWaitMs = g_DeviceConnectedLast ? 500 : 100;
-
-        // ---- Wait pollWaitMs, but wake immediately on abort ----
-        if (g_BridgePollAbortEvent)
-        {
-            DWORD w = WaitForSingleObject(g_BridgePollAbortEvent, pollWaitMs);
-            if (w == WAIT_OBJECT_0) break;   // abort signalled
-        }
-        else
-        {
-            Sleep(pollWaitMs);
-        }
-
-        if (g_BridgePollKill) break;
         if (!g_BridgePollActive) continue;
 
         // ---- Poll FIDO HID device presence directly ----
@@ -193,31 +247,36 @@ unsigned __stdcall BridgePollThreadFunction(void* param)
         // path we look at HID device presence ourselves — we already
         // run inside LogonUI with SetupAPI access. This is what wakes
         // the "key just got plugged in → auto-logon" nudge.
-        bool connected = (CDdsBridgeClient::AnyFidoHidDevicePresent() == TRUE);
+        const bool connected    = (CDdsBridgeClient::AnyFidoHidDevicePresent() == TRUE);
+        const bool wasConnected = g_DeviceConnectedLast;
+        bool notify             = connected != wasConnected;
 
-        if (connected != g_DeviceConnectedLast)
+        g_DeviceConnectedLast = connected;
+        if (dds::ShouldReload(connected, wasConnected, CurrentUserCount(),
+                              GetTickCount64() - lastTry))
         {
-            g_DeviceConnectedLast = connected;
-            if (connected)
+            bool any = ReloadUsers(poll->bridge);
+            // The bridge may be just starting when the key is plugged in.
+            for (int attempt = 1; !any && !wasConnected && attempt <= 3 &&
+                                  !poll->WaitAbort(250); ++attempt)
             {
-                CPLog("BridgePoll: FIDO HID device connected — calling TryLoadDdsUsers");
-                bool ok = TryLoadDdsUsers();
-                for (int attempt = 1; !ok && attempt <= 3 && !g_BridgePollKill; ++attempt)
-                {
-                    Sleep(250);
-                    CPLog("BridgePoll: TryLoadDdsUsers retry %d/3", attempt);
-                    ok = TryLoadDdsUsers();
-                }
-                CPLog("BridgePoll: TryLoadDdsUsers final result=%d  g_ddsUsers.count=%d",
-                      (int)ok, g_ddsUsers.count);
+                any = ReloadUsers(poll->bridge);
             }
-            else
-            {
-                CPLog("BridgePoll: FIDO HID device disconnected — clearing g_ddsUsers");
-                memset(&g_ddsUsers, 0, sizeof(g_ddsUsers));
-            }
+            lastTry = GetTickCount64();
+            if (any)
+                notify = true;
+        }
+        else if (!connected && wasConnected)
+        {
+            CPLog("BridgePoll: FIDO HID device disconnected — clearing the user list");
+            ClearUserList();
+        }
 
-            if (!g_BridgePollKill && onDdsStatusChangeCallback)
+        if (poll->WaitAbort(0)) break;
+        if (notify)
+        {
+            g_KeyJustPluggedIn = connected && !wasConnected;
+            if (onDdsStatusChangeCallback)
                 onDdsStatusChangeCallback();
         }
     }
@@ -227,14 +286,15 @@ unsigned __stdcall BridgePollThreadFunction(void* param)
 void InitializeBridgePoll()
 {
     g_BridgePollActive     = false;
-    g_BridgePollKill       = false;
     g_DeviceConnectedLast  = false;
-    g_BridgePollAbortEvent = CreateEventW(NULL,  // default security
-                                          TRUE,  // manual-reset
-                                          FALSE, // initially non-signalled
-                                          NULL); // unnamed
+    g_KeyJustPluggedIn     = false;
+    g_BridgePoll           = std::make_shared<BridgePoll>();
+
+    auto* ref = new std::shared_ptr<BridgePoll>(g_BridgePoll);
     g_BridgePollThread = (HANDLE)_beginthreadex(
-        NULL, 0, BridgePollThreadFunction, NULL, 0, NULL);
+        NULL, 0, BridgePollThreadFunction, ref, 0, NULL);
+    if (g_BridgePollThread == NULL)
+        delete ref;
 }
 
 void CleanupBridgePoll()
@@ -245,13 +305,14 @@ void CleanupBridgePoll()
     // after we start tearing down.
     onDdsStatusChangeCallback = nullptr;
 
-    // Step 2: Tell the thread to stop
+    // Step 2: Tell the thread to stop, and wake it wherever it waits.
     g_BridgePollActive = false;
-    g_BridgePollKill   = true;
-
-    // Signal the abort event so the thread wakes immediately.
-    if (g_BridgePollAbortEvent)
-        SetEvent(g_BridgePollAbortEvent);
+    if (g_BridgePoll)
+    {
+        if (g_BridgePoll->hAbort)
+            SetEvent(g_BridgePoll->hAbort);
+        g_BridgePoll->bridge.Abort();
+    }
 
     // Step 3: Wait for the thread to exit
     if (g_BridgePollThread)
@@ -262,12 +323,8 @@ void CleanupBridgePoll()
         g_BridgePollThread = NULL;
     }
 
-    // Step 4: Close the abort event
-    if (g_BridgePollAbortEvent)
-    {
-        CloseHandle(g_BridgePollAbortEvent);
-        g_BridgePollAbortEvent = NULL;
-    }
+    // Step 4: Drop our reference; a thread that is still busy keeps its own.
+    g_BridgePoll.reset();
 
     CPLog("CleanupBridgePoll: done");
 }
@@ -346,13 +403,14 @@ void CDdsProvider::OnConnectStatusChanged()
     // Mark credentials as stale (main thread will re-enumerate in GetCredentialCount).
     InterlockedExchange(&_bNeedsReEnumeration, 1L);
 
-    // If the transition was device-CONNECTED and at least one user was
-    // loaded, arm one-shot auto-logon.
-    if (g_DeviceConnectedLast && g_ddsUsers.count > 0)
+    // If a key was just plugged in and at least one user was loaded, arm
+    // one-shot auto-logon.
+    const UINT32 userCount = CurrentUserCount();
+    if (g_KeyJustPluggedIn && userCount > 0)
     {
         InterlockedExchange(&_bPendingAutoLogon, 1L);
-        CPLog("OnConnectStatusChanged: device connected + %d user(s) — arming auto-logon",
-              g_ddsUsers.count);
+        CPLog("OnConnectStatusChanged: device connected + %u user(s) — arming auto-logon",
+              userCount);
     }
     else
     {
@@ -561,7 +619,7 @@ HRESULT CDdsProvider::GetFieldDescriptorCount(
     OutputDebugString(L"GetFieldDescriptorCount()\n");
     // Show all fields (including submit button) when DDS users are loaded,
     // even if no physical BLE device is connected.
-    *pdwCount = (g_DeviceConnectedLast || g_ddsUsers.count > 0)
+    *pdwCount = (g_DeviceConnectedLast || CurrentUserCount() > 0)
                     ? SFI_NUM_FIELDS : SFI_NUM_FIELDS_NO_USER;
 
     return S_OK;
@@ -611,8 +669,9 @@ HRESULT CDdsProvider::GetCredentialCount(
     }
 
     *pdwCount = (_dwNumCreds > 0) ? (DWORD)_dwNumCreds : 0;
-    CPLog("GetCredentialCount: pdwCount=%lu _dwNumCreds=%lu ddsUserCount=%d",
-          (unsigned long)*pdwCount, (unsigned long)_dwNumCreds, g_ddsUsers.count);
+    const UINT32 userCount = CurrentUserCount();
+    CPLog("GetCredentialCount: pdwCount=%lu _dwNumCreds=%lu ddsUserCount=%u",
+          (unsigned long)*pdwCount, (unsigned long)_dwNumCreds, userCount);
     if (*pdwCount > 0)
     {
         // Default tile: the SetSerialization tile when one is pending
@@ -640,12 +699,12 @@ HRESULT CDdsProvider::GetCredentialCount(
         // DDS *user* tile, no pending SetSerialization). With several
         // enrolled users the tile choice belongs to the human; their
         // click still auto-starts that tile's ceremony via SetSelected.
-        // HasSubjectUrn() excludes the "connect authenticator"
-        // placeholder that _EnumerateCredentials creates when every
-        // enrolled user was admin-filtered — auto-firing it would greet
-        // a just-inserted key with "authenticator not connected".
+        // HasSubjectUrn() excludes the placeholder that
+        // _EnumerateCredentials creates when every enrolled user was
+        // admin-filtered — auto-firing it would greet a just-inserted key
+        // with an error.
         LONG armed = InterlockedExchange(&_bPendingAutoLogon, 0L);
-        bool soleDdsTile = (g_ddsUsers.count > 0) && (_dwNumCreds == 1) &&
+        bool soleDdsTile = (userCount > 0) && (_dwNumCreds == 1) &&
                            (_dwSetSerializationCred == CREDENTIAL_PROVIDER_NO_DEFAULT) &&
                            (_rgpCredentials[0] != NULL) &&
                            _rgpCredentials[0]->HasSubjectUrn();
@@ -770,8 +829,8 @@ HRESULT CDdsProvider::_EnumerateOneCredential(
 HRESULT CDdsProvider::_EnumerateCredentials()
 {
     OutputDebugString(L"_EnumerateCredentials()\n");
-    CPLog("_EnumerateCredentials: start ddsUserCount=%d numCreds=%lu",
-          g_ddsUsers.count, (unsigned long)_dwNumCreds);
+    CPLog("_EnumerateCredentials: start ddsUserCount=%u numCreds=%lu",
+          CurrentUserCount(), (unsigned long)_dwNumCreds);
 
     for (size_t i = 0; i < _dwNumCreds; i++)
     {
@@ -795,87 +854,53 @@ HRESULT CDdsProvider::_EnumerateCredentials()
     // tile that now occupies the stale slot.
     _dwSetSerializationCred = CREDENTIAL_PROVIDER_NO_DEFAULT;
 
-    // If g_ddsUsers is empty, attempt an inline load from the bridge.
-    if (g_ddsUsers.count == 0)
+    // If nobody is listed, attempt an inline load from the bridge.
+    DdsBridgeUserList list = CurrentUserList();
+    if (list.users.empty() && !UserListJustPolled())
     {
-        const DWORD kLoadTimeoutMs = 1500;
-        DWORD t0 = GetTickCount();
-        std::vector<DdsBridgeUser> users = g_provider_bridge.ListDdsUsersTimeout(L"", kLoadTimeoutMs);
-        DWORD dt = GetTickCount() - t0;
-        CPLog("_EnumerateCredentials: ListDdsUsersTimeout(%lu) took %lu ms, got %zu users",
-              kLoadTimeoutMs, dt, users.size());
-
-        if (!users.empty())
-        {
-            memset(&g_ddsUsers, 0, sizeof(g_ddsUsers));
-            int count = 0;
-            for (auto& u : users)
-            {
-                if (count >= MAX_DDS_USERS) break;
-                DdsUserEntry& entry = g_ddsUsers.users[count];
-                wcscpy_s(entry.subjectUrn,   u.subjectUrn.c_str());
-                wcscpy_s(entry.displayName,  u.displayName.c_str());
-                wcscpy_s(entry.credentialId, u.credentialId.c_str());
-                count++;
-            }
-            g_ddsUsers.count = count;
-            char urnA[80]{};
-            WideCharToMultiByte(CP_UTF8, 0,
-                g_ddsUsers.users[0].subjectUrn, -1,
-                urnA, sizeof(urnA), nullptr, nullptr);
-            CPLog("_EnumerateCredentials: inline load OK — %d user(s), first urn='%s'",
-                  count, urnA);
-        }
-        else
-        {
-            CPLog("_EnumerateCredentials: inline load returned empty — "
-                  "will fall back to placeholder tile");
-        }
+        const DWORD kConnectTimeoutMs = 1500;
+        const ULONGLONG t0 = GetTickCount64();
+        StoreUserList(g_provider_bridge.ListDdsUsers(
+                          L"", kConnectTimeoutMs, IPC_PIPE::PIPE_STATUS_MS), false);
+        list = CurrentUserList();
+        CPLog("_EnumerateCredentials: inline load took %lu ms",
+              (unsigned long)(GetTickCount64() - t0));
+        LogUserList("_EnumerateCredentials", list);
     }
 
     HRESULT hr = 0;
-    if (g_ddsUsers.count > 0) {
-        DWORD credIdx = 0;
-        for (int i = 0; i < g_ddsUsers.count; i++) {
-            // AUDIT-2026-06-11 #7 / AUDIT-2026-06-12 R1 follow-up:
-            // never write past _rgpCredentials. MAX_CREDENTIALS is now derived
-            // from MAX_DDS_USERS (+1 for the SetSerialization tile), so a full
-            // user cache always fits and this guard no longer silently drops
-            // enrolled users the way the old 3-slot array did — it stays as the
-            // structural backstop. The bound is _dwNumCreds (the dense append
-            // cursor _EnumerateOneCredential actually writes at), not credIdx —
-            // the two diverge when an Initialize fails, and credIdx is only a
-            // log label.
-            if (_dwNumCreds >= MAX_CREDENTIALS)
-                break;
-            // Skip admin accounts — they don't log into Windows
-            std::wstring urn(g_ddsUsers.users[i].subjectUrn);
-            if (urn.find(L"urn:vouchsafe:admin.") == 0)
-                continue;
-            hr = _EnumerateOneCredential(credIdx++,
-                g_ddsUsers.users[i].displayName,
-                L"DDS Passwordless Login",
-                g_ddsUsers.users[i].subjectUrn,
-                g_ddsUsers.users[i].credentialId
-            );
-        }
-        // If all users were filtered out (only admins), show placeholder
-        if (credIdx == 0)
-            hr = _EnumerateOneCredential(0, L"Connect DDS authenticator", L"No enrolled users", L"", L"");
+    DWORD credIdx = 0;
+    for (const DdsBridgeUser& user : list.users) {
+        // AUDIT-2026-06-11 #7 / AUDIT-2026-06-12 R1 follow-up:
+        // never write past _rgpCredentials. MAX_CREDENTIALS is now derived
+        // from MAX_DDS_USERS (+1 for the SetSerialization tile), so a full
+        // user cache always fits and this guard no longer silently drops
+        // enrolled users the way the old 3-slot array did — it stays as the
+        // structural backstop. The bound is _dwNumCreds (the dense append
+        // cursor _EnumerateOneCredential actually writes at), not credIdx —
+        // the two diverge when an Initialize fails, and credIdx is only a
+        // log label.
+        if (_dwNumCreds >= MAX_CREDENTIALS)
+            break;
+        // Skip admin accounts — they don't log into Windows
+        if (user.subjectUrn.find(L"urn:vouchsafe:admin.") == 0)
+            continue;
+        hr = _EnumerateOneCredential(credIdx++,
+            user.displayName.c_str(),
+            L"DDS Passwordless Login",
+            user.subjectUrn.c_str(),
+            user.credentialId.c_str()
+        );
     }
-    else
+    if (credIdx == 0)
     {
-        const char* narrowTimestamp = VERSION;
-        size_t len = strlen(narrowTimestamp) + 1;
-
-        size_t wideTimestampSize = 0;
-        mbstowcs_s(&wideTimestampSize, nullptr, 0, narrowTimestamp, 0);
-
-        wchar_t* wideTimestamp = new wchar_t[wideTimestampSize];
-
-        mbstowcs_s(nullptr, wideTimestamp, wideTimestampSize, narrowTimestamp, len);
-
-        hr = _EnumerateOneCredential(0, L"Connect DDS authenticator", wideTimestamp, L"", L"");
+        // Nobody to list. The second line says why, and CDdsCredential shows
+        // the same reason when the tile is clicked.
+        const std::wstring reason = dds::PlaceholderText(
+            list.bridgeUp, list.statusCode, list.statusText,
+            g_DeviceConnectedLast || !list.users.empty());
+        CPLog("_EnumerateCredentials: placeholder tile (" VERSION ")");
+        hr = _EnumerateOneCredential(0, L"DDS security key", reason.c_str(), L"", L"");
     }
     return hr;
 }

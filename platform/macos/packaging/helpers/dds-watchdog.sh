@@ -33,158 +33,88 @@ REQUIRED_CONSECUTIVE="${DDS_WATCHDOG_REQUIRED_CONSECUTIVE:-3}"
 MAX_RESTARTS_24H="${DDS_WATCHDOG_MAX_RESTARTS_24H:-3}"
 RESTART_CMD=(launchctl kickstart -k system/com.dds.node)
 
-# Poll the node. Any failure to read well-formed status with both
-# admission fields leaves CONNECTED/ADMITTED empty => UNKNOWN.
-CONNECTED=""
-ADMITTED=""
+log() { logger -t dds-watchdog -p "$1" -- "$2"; }
+
 STATUS_JSON="$(curl -sf --max-time 10 --unix-socket "${API_SOCK}" "http://localhost/v1/status" 2>/dev/null)" || STATUS_JSON=""
-if [[ -n "${STATUS_JSON}" ]]; then
-  PARSED="$(printf '%s' "${STATUS_JSON}" | python3 -c '
-import sys, json
-try:
-    s = json.load(sys.stdin)
-    c = s.get("connected_peers")
-    a = s.get("admitted_peers")
-    if isinstance(c, int) and isinstance(a, int):
-        print(f"{c} {a}")
-except Exception:
-    pass
-' 2>/dev/null)" || PARSED=""
-  if [[ -n "${PARSED}" ]]; then
-    CONNECTED="${PARSED%% *}"
-    ADMITTED="${PARSED##* }"
-  fi
+PRIOR_JSON=""
+[[ -r "${STATE_FILE}" ]] && PRIOR_JSON="$(<"${STATE_FILE}")"
+
+# Pure decision (port of Get-WatchdogDecision): args are the node's
+# answer, the previous state, and the two limits. Prints the action, the
+# reason and the new state, one per line. JavaScript through osascript,
+# because a Mac has no python3 of its own.
+if ! DECISION="$(osascript -l JavaScript -e '
+function run(args) {
+  const load = s => { try { return JSON.parse(s) || {}; } catch (e) { return {}; } };
+  const node = load(args[0]), prior = load(args[1]);
+  const required = Number(args[2]), cap = Number(args[3]);
+  const now = new Date();
+
+  // Any missing/corrupt state degrades to safe defaults.
+  const num = v => typeof v === "number" && isFinite(v) ? Math.trunc(v) : null;
+  const priorConsecutive = num(prior.consecutive_mismatches) || 0;
+  const priorAdmitted = num(prior.prev_admitted);
+  // Prune the rolling-24h restart history first (always, every branch).
+  // An unparseable entry cannot be proven recent, so it is dropped.
+  const history = (Array.isArray(prior.restart_timestamps_utc) ? prior.restart_timestamps_utc : [])
+    .filter(t => new Date(String(t)).getTime() > now.getTime() - 24 * 3600 * 1000);
+
+  const emit = (action, consecutive, restarts, admitted, reason) => [action, reason, JSON.stringify({
+    consecutive_mismatches: consecutive, restart_timestamps_utc: restarts,
+    prev_admitted: admitted, last_checked_utc: now.toISOString() })].join("\n");
+
+  const connected = num(node.connected_peers), admitted = num(node.admitted_peers);
+  // UNKNOWN: reset streak, preserve pruned history + admitted baseline.
+  if (connected === null || admitted === null)
+    return emit("none", 0, history, priorAdmitted, "status unknown (node unreachable or admission fields absent); counter reset, restart history preserved");
+
+  // Mismatch only when connected exceeds admitted AND admitted is not
+  // growing (first poll: baseline +inf so a real stuck mismatch counts).
+  const baseline = priorAdmitted === null ? Infinity : priorAdmitted;
+  const what = "connected (" + connected + ") > admitted (" + admitted + ")";
+  if (connected <= admitted)
+    return emit("none", 0, history, admitted, "connected (" + connected + ") <= admitted (" + admitted + "); no mismatch, counter reset");
+  if (admitted > baseline)
+    return emit("none", 0, history, admitted, what + " but admitted rose past prior baseline (" + baseline + ") -- progress, counter reset");
+
+  const consecutive = priorConsecutive + 1;
+  if (consecutive < required)
+    return emit("none", consecutive, history, admitted, what + "; consecutive mismatch " + consecutive + " of " + required);
+  // Cap hit: restarts evidently are not curing it. Keep the counter
+  // unchanged (no reset so we keep re-evaluating, no climb so it does not
+  // grow unbounded); escalate to the operator.
+  if (history.length >= cap)
+    return emit("capped", priorConsecutive, history, admitted, what + " for " + consecutive + " consecutive polls, but " + history.length +
+      " restart(s) already occurred within the last 24h (max " + cap + "); giving up after repeated restarts -- operator intervention required");
+  const restarts = history.concat([now.toISOString()]);
+  return emit("restart", 0, restarts, admitted, what + " for " + consecutive + " consecutive polls; restarting the service (restart " +
+    restarts.length + " within the last 24h)");
+}' -- "${STATUS_JSON}" "${PRIOR_JSON}" "${REQUIRED_CONSECUTIVE}" "${MAX_RESTARTS_24H}" 2>&1)"; then
+  # Silence here would mean a watchdog that never acts and never says so.
+  log user.err "the watchdog could not check the node: ${DECISION}"
+  exit 1
 fi
 
-# Pure decision + state persistence (port of Get-WatchdogDecision).
-# Prints "<action>\t<reason>" and writes the new state file; the shell
-# below only dispatches the action.
-DECISION_TMP="$(mktemp /tmp/dds-watchdog-decision.XXXXXX)"
-trap 'rm -f "${DECISION_TMP}"' EXIT
-STATE_FILE="${STATE_FILE}" \
-CONNECTED="${CONNECTED}" \
-ADMITTED="${ADMITTED}" \
-REQUIRED_CONSECUTIVE="${REQUIRED_CONSECUTIVE}" \
-MAX_RESTARTS_24H="${MAX_RESTARTS_24H}" \
-python3 > "${DECISION_TMP}" <<'PYEOF'
-import json, os, sys
-from datetime import datetime, timedelta, timezone
-
-state_file = os.environ["STATE_FILE"]
-required = int(os.environ["REQUIRED_CONSECUTIVE"])
-cap = int(os.environ["MAX_RESTARTS_24H"])
-connected_raw = os.environ.get("CONNECTED", "")
-admitted_raw = os.environ.get("ADMITTED", "")
-
-now = datetime.now(timezone.utc)
-
-# Load prior state; any missing/corrupt file degrades to safe defaults.
-prior = {}
-try:
-    with open(state_file) as f:
-        prior = json.load(f)
-    if not isinstance(prior, dict):
-        prior = {}
-except Exception:
-    prior = {}
-
-prior_consecutive = prior.get("consecutive_mismatches")
-prior_consecutive = int(prior_consecutive) if isinstance(prior_consecutive, (int, float)) else 0
-prior_history = prior.get("restart_timestamps_utc")
-prior_history = prior_history if isinstance(prior_history, list) else []
-prior_prev_admitted = prior.get("prev_admitted")
-prior_prev_admitted = int(prior_prev_admitted) if isinstance(prior_prev_admitted, (int, float)) else None
-
-# Prune the rolling-24h restart history first (always, every branch).
-cutoff = now - timedelta(hours=24)
-pruned = []
-for entry in prior_history:
-    try:
-        dt = datetime.fromisoformat(str(entry).replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        if dt > cutoff:
-            pruned.append(dt.astimezone(timezone.utc).isoformat())
-    except Exception:
-        continue  # unparseable: cannot prove recent, drop
-
-def emit(action, consecutive, history, prev_admitted, reason):
-    state = {
-        "consecutive_mismatches": consecutive,
-        "restart_timestamps_utc": history,
-        "prev_admitted": prev_admitted,
-        "last_checked_utc": now.isoformat(),
-    }
-    tmp = state_file + ".tmp"
-    os.makedirs(os.path.dirname(state_file), exist_ok=True)
-    with open(tmp, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp, state_file)
-    sys.stdout.write(f"{action}\t{reason}\n")
-    sys.exit(0)
-
-# UNKNOWN: reset streak, preserve pruned history + admitted baseline.
-if not connected_raw or not admitted_raw:
-    emit("none", 0, pruned, prior_prev_admitted,
-         "status unknown (node unreachable or admission fields absent); "
-         "counter reset, restart history preserved")
-
-connected = int(connected_raw)
-admitted = int(admitted_raw)
-
-# Mismatch only when connected exceeds admitted AND admitted is not
-# growing (first poll: baseline +inf so a real stuck mismatch counts).
-prev_for_compare = prior_prev_admitted if prior_prev_admitted is not None else float("inf")
-is_mismatch = connected > admitted and admitted <= prev_for_compare
-
-if not is_mismatch:
-    if connected <= admitted:
-        reason = f"connected ({connected}) <= admitted ({admitted}); no mismatch, counter reset"
-    else:
-        reason = (f"connected ({connected}) > admitted ({admitted}) but admitted rose past "
-                  f"prior baseline ({prev_for_compare}) -- progress, counter reset")
-    emit("none", 0, pruned, admitted, reason)
-
-consecutive = prior_consecutive + 1
-
-if consecutive < required:
-    emit("none", consecutive, pruned, admitted,
-         f"connected ({connected}) > admitted ({admitted}); "
-         f"consecutive mismatch {consecutive} of {required}")
-
-if len(pruned) >= cap:
-    # Cap hit: restarts evidently aren't curing it. Keep the counter
-    # unchanged (no reset so we keep re-evaluating, no climb so it
-    # doesn't grow unbounded); escalate to the operator.
-    emit("capped", prior_consecutive, pruned, admitted,
-         f"connected ({connected}) > admitted ({admitted}) for {consecutive} consecutive "
-         f"polls, but {len(pruned)} restart(s) already occurred within the last 24h "
-         f"(max {cap}); giving up after repeated restarts -- operator intervention required")
-
-new_history = pruned + [now.isoformat()]
-emit("restart", 0, new_history, admitted,
-     f"connected ({connected}) > admitted ({admitted}) for {consecutive} consecutive "
-     f"polls; restarting the service (restart {len(new_history)} within the last 24h)")
-PYEOF
-
-DECISION="$(cat "${DECISION_TMP}")"
-ACTION="${DECISION%%	*}"
-REASON="${DECISION#*	}"
+lines=("${(@f)DECISION}")
+ACTION="${lines[1]}"
+REASON="${lines[2]}"
+if ! { print -r -- "${lines[3]}" > "${STATE_FILE}.tmp" && mv -f "${STATE_FILE}.tmp" "${STATE_FILE}"; }; then
+  # Without the state the 24h cap would not hold, so do not restart.
+  log user.err "the watchdog could not save ${STATE_FILE}; the node was not restarted"
+  exit 1
+fi
 
 case "${ACTION}" in
   restart)
     if "${RESTART_CMD[@]}" 2>/dev/null; then
-      logger -t dds-watchdog -p user.warning "${REASON}"
+      log user.warning "${REASON}"
     else
-      logger -t dds-watchdog -p user.err "${REASON} -- restart command failed"
+      log user.err "${REASON} -- restart command failed"
     fi
     ;;
   capped)
-    logger -t dds-watchdog -p user.err "${REASON}"
+    log user.err "${REASON}"
     ;;
-  *)
-    # 'none' (or empty on an internal error) — nothing beyond the state
-    # already persisted.
-    ;;
+  *) ;; # 'none' — nothing beyond the state already persisted.
 esac
 exit 0

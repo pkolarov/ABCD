@@ -108,6 +108,7 @@ fn spawn_node(domain_key: &DomainKey, capabilities: Vec<String>) -> (DdsNode, te
         },
         trusted_roots: Vec::new(),
         bootstrap_admin_urn: None,
+        promoted_roots: Vec::new(),
         identity_path: None,
         expiry_scan_interval_secs: 60,
         unanchored_identity_ttl_days: 0,

@@ -36,6 +36,10 @@
 .PARAMETER DataRoot
     DDS data dir. Defaults to "C:\ProgramData\DDS".
 
+.OUTPUTS
+    Exit code 0 = domain created, 1 = failed, 3 = cancelled by the person
+    before anything was changed. DdsConsole.ps1 relies on 3.
+
 .EXAMPLE
     .\Bootstrap-DdsDomain.ps1 -Name acme.corp -OrgHash acme
 
@@ -55,16 +59,19 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+. (Join-Path $PSScriptRoot "DdsSetup.Logic.ps1")
+
 # ── Self-elevate ─────────────────────────────────────────────────
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal $identity
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
-    if ($Name)    { $argList += @("-Name", "`"$Name`"") }
-    if ($OrgHash) { $argList += @("-OrgHash", "`"$OrgHash`"") }
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    $argList += @("-InstallRoot", $InstallRoot, "-DataRoot", $DataRoot)
+    if ($Name)    { $argList += @("-Name", $Name) }
+    if ($OrgHash) { $argList += @("-OrgHash", $OrgHash) }
     if ($NoFido2) { $argList += "-NoFido2" }
     if ($Force)   { $argList += "-Force" }
-    Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
+    Start-Process powershell.exe -Verb RunAs -ArgumentList (Join-ProcessArguments $argList)
     exit
 }
 
@@ -126,6 +133,7 @@ try { Start-Transcript -Path $logPath -Force | Out-Null } catch { }
 # Always pause before exiting (success or failure), so a Start-menu-launched
 # PowerShell window stays open long enough for the operator to read the result.
 trap {
+    Remove-Item Env:\DDS_DOMAIN_PASSPHRASE, Env:\DDS_NODE_PASSPHRASE -ErrorAction SilentlyContinue
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Red
     Write-Host "  Bootstrap FAILED" -ForegroundColor Red
@@ -155,50 +163,14 @@ if (-not (Test-Path $NodeBin)) {
     exit 1
 }
 
-# Idempotently append $Sid to [network.api_auth].windows_admin_sids in
-# a TOML file. Handles three cases: key already exists with $Sid (no-op),
-# key exists without $Sid (append), key absent (insert). Creates the
-# [network.api_auth] section if it does not exist either. Mirrors the
-# helper in Enroll-DdsDevice.ps1.
-function Add-WindowsAdminSid {
-    param([Parameter(Mandatory)][string]$TomlPath, [Parameter(Mandatory)][string]$Sid)
-    $lines = Get-Content -LiteralPath $TomlPath
-    $out = New-Object 'System.Collections.Generic.List[string]'
-    $inSection = $false
-    $stamped   = $false
-    foreach ($line in $lines) {
-        if ($line -match '^\s*\[([^\]]+)\]') {
-            if ($inSection -and -not $stamped) {
-                $out.Add("windows_admin_sids = [`"$Sid`"]")
-                $stamped = $true
-            }
-            $inSection = ($matches[1] -eq 'network.api_auth')
-            $out.Add($line)
-            continue
-        }
-        if ($inSection -and $line -match '^\s*windows_admin_sids\s*=\s*\[([^\]]*)\]') {
-            $current = $matches[1]
-            if ($current -match [Regex]::Escape($Sid)) {
-                $out.Add($line)
-            } else {
-                $appended = if ($current.Trim()) { "$current, `"$Sid`"" } else { "`"$Sid`"" }
-                $out.Add($line -replace 'windows_admin_sids\s*=\s*\[[^\]]*\]', "windows_admin_sids = [$appended]")
-            }
-            $stamped = $true
-            continue
-        }
-        $out.Add($line)
-    }
-    if ($inSection -and -not $stamped) {
-        $out.Add("windows_admin_sids = [`"$Sid`"]")
-        $stamped = $true
-    }
-    if (-not $stamped) {
-        $out.Add("")
-        $out.Add("[network.api_auth]")
-        $out.Add("windows_admin_sids = [`"$Sid`"]")
-    }
-    Set-Content -LiteralPath $TomlPath -Value $out -Encoding UTF8
+# Asked for here and not further down, so that nothing is wiped for a name
+# that cannot be used.
+if (-not $Name)    { $Name    = Read-Host "Domain name (e.g. acme.corp)" }
+if (-not $OrgHash) { $OrgHash = Read-Host "Organization hash (short ID, e.g. acme)" }
+if (-not $Name)    { Write-Error "Domain name is required."; exit 1 }
+if (-not $OrgHash) { Write-Error "Organization hash is required."; exit 1 }
+foreach ($problem in @((Test-DomainText $Name 'The domain name'), (Test-DomainText $OrgHash 'The org tag'))) {
+    if ($problem) { throw $problem }
 }
 
 # ── Check service registration first ──────────────────────────────
@@ -210,47 +182,57 @@ foreach ($svc in @("DdsNode","DdsAuthBridge","DdsPolicyAgent")) {
 }
 
 # ── Detect existing bootstrap state ──────────────────────────────
-$existing = @()
-if (Test-Path (Join-Path $NodeData "domain.toml"))      { $existing += "node-data\domain.toml" }
-if (Test-Path (Join-Path $NodeData "domain_key.bin"))   { $existing += "node-data\domain_key.bin (FIDO2-bound)" }
-if (Test-Path (Join-Path $NodeData "p2p_key.bin"))      { $existing += "node-data\p2p_key.bin" }
-if (Test-Path (Join-Path $NodeData "admission.cbor"))   { $existing += "node-data\admission.cbor" }
-if (Test-Path (Join-Path $DataRoot "node_key.bin"))     { $existing += "node_key.bin (Vouchsafe identity)" }
-if (Test-Path $NodeToml)                                { $existing += "config\node.toml" }
+$existing = @(Get-ExistingDdsState -InstallRoot $InstallRoot -DataRoot $DataRoot)
 
 if ($existing.Count -gt 0) {
+    $hasDomainKey = Test-Path (Join-Path $NodeData "domain_key.bin")
+    $oldDomain    = Get-TomlString -Path (Join-Path $NodeData "domain.toml") -Key 'name'
     Write-Host ""
-    Write-Host "Existing DDS state detected:" -ForegroundColor Yellow
+    Write-Host "This PC already has DDS data:" -ForegroundColor Yellow
     foreach ($f in $existing) { Write-Host "  - $f" }
     Write-Host ""
-    Write-Host "Bootstrapping a new domain will WIPE all of the above." -ForegroundColor Yellow
-    Write-Host "  - You'll need to touch your FIDO2 key again."
-    Write-Host "  - Any previously-enrolled users in this domain will be unreachable."
-    Write-Host "  - The provision bundle for sibling nodes will be regenerated (old bundles invalid)."
+    Write-Host "Creating a new domain will WIPE all of the above." -ForegroundColor Yellow
+    Write-Host "  - You will need to touch your security key again."
+    Write-Host "  - People and PCs of the old domain will no longer work with this PC."
+    Write-Host "  - Provision bundles made here before can no longer be used."
+    if ($hasDomainKey) {
+        Write-Host ""
+        Write-Host (Get-DomainKeyWarning -DomainName $oldDomain) -ForegroundColor Red
+        Write-Host "A copy of the key is saved first, in the folder $env:ProgramData\DDS-domain-key-..."
+    }
     Write-Host ""
     if ($Force) {
         Write-Host "  -Force given, wiping without confirmation." -ForegroundColor Yellow
     } else {
-        $resp = Read-Host "Wipe and re-bootstrap? Type 'WIPE' to confirm, anything else to cancel"
+        $resp = Read-Host "Wipe and create a new domain? Type 'WIPE' to confirm, anything else to cancel"
         if ($resp -ne 'WIPE') {
-            Write-Host "Aborted. Existing state preserved." -ForegroundColor Cyan
-            Read-Host "Press Enter to exit"
-            exit 0
+            Write-Host "Cancelled. Nothing on this PC was changed." -ForegroundColor Cyan
+            Read-Host "Press Enter to close"
+            exit 3
         }
     }
 
-    Write-Host ""
-    Write-Host "Stopping services and removing existing state..." -ForegroundColor Yellow
-    foreach ($svc in @("DdsPolicyAgent","DdsAuthBridge","DdsNode")) {
-        $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
-        if ($s -and $s.Status -ne 'Stopped') {
-            Write-Host "  Stopping $svc..."
-            Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
-        }
+    if ($hasDomainKey) {
+        $keyBackup = Backup-DomainKey -DataRoot $DataRoot
+        Write-Host "  The old domain signing key was saved to $keyBackup" -ForegroundColor Green
     }
-    if (Test-Path $NodeData) { Remove-Item -Recurse -Force $NodeData }
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $DataRoot "node_key.bin")
-    Remove-Item -Force -ErrorAction SilentlyContinue $NodeToml
+
+    Write-Host ""
+    Write-Host "Stopping services and removing the old data..." -ForegroundColor Yellow
+    $stillRunning = @(Stop-DdsServices)
+    if ($stillRunning.Count -gt 0) {
+        throw "These services did not stop: $($stillRunning -join ', '). Nothing was wiped. Restart Windows and try again."
+    }
+    $left = @(Remove-DdsState -Paths (Get-DdsStatePaths -InstallRoot $InstallRoot -DataRoot $DataRoot))
+    $left += @(Remove-DdsRegistryState)
+    # Without a node.toml the service cannot start, so a bootstrap that fails
+    # further down would leave this PC unable to join a domain either.
+    if (-not (Restore-NodeTomlTemplate -InstallRoot $InstallRoot)) {
+        Write-Host "  The node.toml template is missing. Reinstall DDS if this setup does not finish." -ForegroundColor Yellow
+    }
+    if ($left.Count -gt 0) {
+        throw "The old data could not be removed completely: $($left -join ', '). Close the DDS tray agent, restart Windows and try again."
+    }
     Write-Host "  Wiped." -ForegroundColor Green
 }
 
@@ -264,22 +246,34 @@ foreach ($svc in @("DdsPolicyAgent","DdsAuthBridge","DdsNode")) {
 }
 
 # ── Collect inputs ─────────────────────────────────────────────────
-if (-not $Name)    { $Name    = Read-Host "Domain name (e.g. acme.corp)" }
-if (-not $OrgHash) { $OrgHash = Read-Host "Organization hash (short ID, e.g. acme)" }
-if (-not $Name)    { Write-Error "Domain name is required."; exit 1 }
-if (-not $OrgHash) { Write-Error "Organization hash is required."; exit 1 }
+function Read-PlainText {
+    param([string]$Prompt)
+    $secure = Read-Host $Prompt -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try     { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
 
 $useFido2 = -not $NoFido2
 $fido2Args = @()
 if ($useFido2) {
     $fido2Args = @("--fido2")
     Write-Host "  Domain key will be protected by your FIDO2 hardware key."
+    Write-Host "  If that key is lost, the domain cannot be managed any more. There is no spare key." -ForegroundColor Yellow
     Write-Host "  You will need to touch the key during creation."
 } else {
-    $passphrase = Read-Host "Domain key passphrase" -AsSecureString
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($passphrase)
-    $env:DDS_DOMAIN_PASSPHRASE = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    Write-Host ""
+    Write-Host "Choose a passphrase that protects the domain key." -ForegroundColor Yellow
+    Write-Host "Write it down and keep it safe. Every PC you add needs it, and it cannot be recovered."
+    while ($true) {
+        $first  = Read-PlainText "Domain passphrase (at least 12 characters)"
+        $second = Read-PlainText "Type the same passphrase again"
+        $problem = Test-DomainPassphrase -First $first -Second $second
+        if (-not $problem) { break }
+        Write-Host $problem -ForegroundColor Yellow
+    }
+    $env:DDS_DOMAIN_PASSPHRASE = $first
+    $first = $second = $null
 }
 
 # ── 1. init-domain ─────────────────────────────────────────────────
@@ -288,11 +282,15 @@ Write-Host "[1/9] Creating domain '$Name'..." -ForegroundColor Green
 Write-DdsStep 1 "init-domain"
 Write-BootstrapMarker 1 "init-domain"
 New-Item -ItemType Directory -Force -Path $NodeData | Out-Null
+# Passphrase mode: never let an empty passphrase end in an unprotected key.
+if (-not $useFido2) { $env:DDS_REQUIRE_ENCRYPTED_KEYS = '1' }
 & $NodeBin init-domain --name $Name --dir $NodeData @fido2Args
-if ($LASTEXITCODE -ne 0) { throw "init-domain failed" }
+$initExit = $LASTEXITCODE
+if (-not $useFido2) { Remove-Item Env:\DDS_REQUIRE_ENCRYPTED_KEYS -ErrorAction SilentlyContinue }
+if ($initExit -ne 0) { throw "The domain could not be created. $(Get-ScreenError)" }
 
 # Parse domain.toml for id + pubkey (used to populate node.toml)
-$domainToml = Get-Content (Join-Path $NodeData "domain.toml") -Raw
+$domainToml = [IO.File]::ReadAllText((Join-Path $NodeData "domain.toml"))
 $domainId     = if ($domainToml -match '(?m)^id\s*=\s*"([^"]+)"')     { $Matches[1] } else { $null }
 $domainPubkey = if ($domainToml -match '(?m)^pubkey\s*=\s*"([^"]+)"') { $Matches[1] } else { $null }
 if (-not $domainId -or -not $domainPubkey) {
@@ -324,7 +322,7 @@ Write-Host "[2/9] Creating provision bundle for sibling nodes..." -ForegroundCol
 Write-DdsStep 2 "create-provision-bundle"
 Write-BootstrapMarker 2 "create-provision-bundle"
 & $NodeBin create-provision-bundle --dir $NodeData --org $OrgHash --out $ProvisionBundle
-if ($LASTEXITCODE -ne 0) { throw "create-provision-bundle failed" }
+if ($LASTEXITCODE -ne 0) { throw "The provision bundle could not be created. $(Get-ScreenError)" }
 Write-Host "  Bundle: $ProvisionBundle"
 
 # ── 2b. Seal node passphrase (DPAPI machine scope) ─────────────────
@@ -338,7 +336,7 @@ Write-Host ""
 Write-Host "[2b/9] Sealing node passphrase..." -ForegroundColor Green
 $SealedBlobPath = Join-Path $DataRoot "node-passphrase.dpapi"
 $env:DDS_NODE_PASSPHRASE = & $NodeBin seal-passphrase --out $SealedBlobPath
-if ($LASTEXITCODE -ne 0) { throw "seal-passphrase failed" }
+if ($LASTEXITCODE -ne 0) { throw "The node passphrase could not be sealed. $(Get-ScreenError)" }
 Write-Host "  Sealed blob: $SealedBlobPath"
 Write-Host "  Node identity will be encrypted at rest."
 
@@ -351,14 +349,15 @@ Write-BootstrapMarker 3 "gen-node-key"
 # script: under $ErrorActionPreference='Stop', `native 2>&1` wraps each
 # stderr line as a NativeCommandError terminating error even when the
 # exe exits 0. Drop to 'Continue' for just this call, then gate on the
-# real exit code.
+# real exit code. "$_" makes plain text of the error records, so that
+# Get-ScreenError finds the "Error:" line.
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
-$genOut = & $NodeBin gen-node-key --data-dir $NodeData 2>&1
+$genOut = & $NodeBin gen-node-key --data-dir $NodeData 2>&1 | ForEach-Object { "$_" }
 $genExit = $LASTEXITCODE
 $ErrorActionPreference = $prevEap
 $genOut | Tee-Object -FilePath (Join-Path $NodeData "gen-node-key.out")
-if ($genExit -ne 0) { throw "gen-node-key failed (exit $genExit)" }
+if ($genExit -ne 0) { throw "The identity of this PC could not be created. $(Get-ScreenError)" }
 # StrictMode-safe parse: resolve the match to $null before touching
 # .Matches so a missing peer_id line yields the friendly throw below,
 # not a PropertyNotFound.
@@ -391,7 +390,7 @@ $admitArgs = @(
 )
 if ($kemHex) { $admitArgs += @('--kem-pubkey', $kemHex) }
 & $NodeBin @admitArgs
-if ($LASTEXITCODE -ne 0) { throw "admit failed" }
+if ($LASTEXITCODE -ne 0) { throw "This PC could not be admitted to the domain. $(Get-ScreenError)" }
 
 # ── 5. node.toml ───────────────────────────────────────────────────
 Write-Host ""
@@ -457,26 +456,10 @@ $callerSid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
 Add-WindowsAdminSid -TomlPath $NodeToml -Sid $callerSid
 Write-Host "  Allowlisted SID $callerSid in node.toml windows_admin_sids."
 
-# Stop first if already running so the freshly written node.toml
-# is loaded; see the same pattern in Enroll-DdsDevice.ps1. The MSI
-# auto-starts DdsNode at install time with a stub config that has
-# no [domain] / admission_path; a plain Start-Service is a no-op
-# in that state and leaves the API pipe closed.
-$svc = Get-Service -Name DdsNode
-if ($svc.Status -ne 'Stopped') {
-    Stop-Service -Name DdsNode -Force
-    $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
-}
-Start-Service -Name DdsNode
-
-$pipePath = "\\.\pipe\dds-api"
-$ready = $false
-for ($i = 0; $i -lt 30; $i++) {
-    if (Test-Path $pipePath) { $ready = $true; break }
-    Start-Sleep -Milliseconds 500
-}
-if (-not $ready) { throw "DdsNode pipe $pipePath did not appear within 15s" }
-Write-Host "  Pipe ready: $pipePath"
+# The MSI starts DdsNode at install time with a stub config that has no
+# [domain], so this has to be a restart.
+Restart-DdsNodeService -DataRoot $DataRoot
+Write-Host "  DdsNode is ready."
 
 # ── 7. enroll device + read node pubkey via named-pipe HTTP ────────
 function Invoke-DdsNodePipe {
@@ -511,7 +494,7 @@ function Invoke-DdsNodePipe {
         $payload = $raw.Substring($sep + 4)
         $statusLine = ($head -split "`r`n")[0]
         if ($statusLine -notmatch '\s2\d\d\s') {
-            throw "API $Method $Path failed: $statusLine`n$payload"
+            throw (Get-ApiFailureText -What "The DDS service on this PC refused a setup step ($Path)." -StatusLine $statusLine -Body $payload)
         }
         return $payload
     } finally {
@@ -642,14 +625,14 @@ Write-Host "  Domain:     $Name"
 Write-Host "  Domain ID:  $domainId"
 Write-Host "  Device URN: $deviceUrn"
 Write-Host "  Peer ID:    $peerId"
+Write-Host "              Write it down: it is needed to block this PC if it is lost."
 Write-Host ""
-Write-Host "  Domain key: $NodeData\domain_key.bin (KEEP SAFE)"
+Write-Host "  $(Get-DomainBackupText -NodeData $NodeData -SecurityKey $useFido2)" -ForegroundColor Yellow
 Write-Host "  Sealed passphrase: $SealedBlobPath"
 Write-Host "  Node identity: encrypted at rest (DPAPI machine scope)"
 Write-Host "  Config:     $NodeToml"
 Write-Host ""
 Write-Host "  Provision bundle: $ProvisionBundle"
-Write-Host "  (Copy to a USB stick to add a sibling node.)"
 # **C-4** — this bundle was created (step 2, above) before any admin
 # exists, so it permanently seeds joining nodes with an empty trust
 # anchor (trusted_roots = []) unless re-created once an admin is
@@ -664,27 +647,25 @@ Write-Host "  (Copy to a USB stick to add a sibling node.)"
 # bootstrap_admin_urn back out of node.toml), so the previously-required
 # manual --bootstrap-admin-urn <urn> copy/paste is no longer needed
 # either way.
-$nodeTomlContent = Get-Content $NodeToml -Raw
+$nodeTomlContent = [IO.File]::ReadAllText($NodeToml)
 if ($nodeTomlContent -match '(?m)^\s*bootstrap_admin_urn\s*=\s*"[^"]+"') {
     Write-Host "  Admin already established -- regenerating bundle with the trust-anchor seed..." -ForegroundColor Green
     & $NodeBin create-provision-bundle --dir $NodeData --org $OrgHash --out $ProvisionBundle --config $NodeToml
-    if ($LASTEXITCODE -ne 0) { throw "create-provision-bundle (re-seed) failed" }
+    if ($LASTEXITCODE -ne 0) { throw "The provision bundle could not be renewed. $(Get-ScreenError)" }
     Write-Host "  Bundle re-created with the admin seed: $ProvisionBundle"
 } else {
-    Write-Host "  NOTE: this bundle was created before an admin exists, so nodes"
-    Write-Host "        provisioned from it will start with an empty trust anchor"
-    Write-Host "        (trusted_roots) and won't resolve 'vouched' for the admin"
-    Write-Host "        you're about to set up. Once Admin Setup has run, re-create"
-    Write-Host "        it so nodes onboarded afterward get a working trust anchor"
-    Write-Host "        (one line -- a trailing backslash is NOT a line"
-    Write-Host "        continuation in PowerShell or cmd.exe):"
-    Write-Host "          dds-node create-provision-bundle --dir `"$NodeData`" --org `"$OrgHash`" --out `"$ProvisionBundle`" --config `"$NodeToml`""
+    Write-Host "  Do not use this bundle yet: PCs joined with it would not trust your"
+    Write-Host "  administrator. Register the administrator first, then save the bundle"
+    Write-Host "  with 'Save provision bundle...' in the DDS Console, which renews it."
+    Write-Host "  Without the console, renew it with this one line:"
+    Write-Host "    dds-node create-provision-bundle --dir `"$NodeData`" --org `"$OrgHash`" --out `"$ProvisionBundle`" --config `"$NodeToml`""
 }
+Remove-Item Env:\DDS_DOMAIN_PASSPHRASE -ErrorAction SilentlyContinue
 Write-Host ""
 Write-Host "  Service status:"
 Get-Service Dds* | Format-Table Name, Status, StartType -AutoSize | Out-String | Write-Host
-Write-Host "  Next: launch DDS Tray Agent from Start menu, then Admin Setup"
-Write-Host "        to register the first admin, then enroll users."
+Write-Host "  Next: close this window and go back to the DDS Console. It registers"
+Write-Host "        the first administrator. (Or: DDS tray icon > Admin Setup.)"
 Write-Host ""
 try { Stop-Transcript | Out-Null } catch { }
 Read-Host "Press Enter to close"

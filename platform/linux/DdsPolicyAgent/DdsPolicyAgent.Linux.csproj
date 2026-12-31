@@ -7,6 +7,8 @@
     <RootNamespace>DDS.PolicyAgent.Linux</RootNamespace>
     <OutputType>Exe</OutputType>
     <UseAppHost>false</UseAppHost>
+    <!-- Without this, .NET stops at the start on a server that has no ICU library. -->
+    <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 
   <ItemGroup>

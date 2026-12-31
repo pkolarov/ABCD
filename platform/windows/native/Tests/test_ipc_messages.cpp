@@ -252,6 +252,29 @@ DDS_TEST(ad_coexistence_error_code_constants)
 }
 
 // AD-14 — pinned message-type values and request-side bit semantics.
+DDS_TEST(host_state_unknown_error_code)
+{
+    DDS_ASSERT(IPC_ERROR::HOST_STATE_UNKNOWN == 22,
+               "HOST_STATE_UNKNOWN must be 22 (docs/windows-ad-coexistence-spec.md 4.4)");
+}
+
+// The credential provider DLL and the bridge are replaced at different moments
+// of an upgrade, so each side must accept the other's older messages.
+DDS_TEST(new_fields_are_at_the_end)
+{
+    DDS_ASSERT(offsetof(IPC_REQ_DDS_LIST_USERS, max_response_bytes) + sizeof(UINT32)
+               == sizeof(IPC_REQ_DDS_LIST_USERS), "an older bridge reads the same request");
+    DDS_ASSERT(offsetof(IPC_RESP_DDS_AUTH_COMPLETE, credential_id) == DDS_AUTH_COMPLETE_MIN_SIZE,
+               "an older credential provider reads the same reply");
+}
+
+DDS_TEST(full_user_list_fits_in_one_reply)
+{
+    const size_t full = sizeof(IPC_MESSAGE_HEADER) + sizeof(IPC_RESP_DDS_USER_LIST)
+                      + IPC_MAX_USERS * sizeof(IPC_DDS_USER_ENTRY);
+    DDS_ASSERT(full <= IPC_PIPE::RESPONSE_BUFFER_SIZE, "16 people must fit");
+}
+
 DDS_TEST(dds_report_logon_result_message_type)
 {
     DDS_ASSERT(IPC_MSG::DDS_REPORT_LOGON_RESULT == 0x0064,
@@ -395,6 +418,25 @@ DDS_TEST(ipc_deserialize_rejects_truncated_payload)
 
     DDS_ASSERT(ok == FALSE,
                "Deserialization must reject payload length exceeding buffer");
+}
+
+DDS_TEST(ipc_deserialize_rejects_lengths_that_wrap_around)
+{
+    // Added to the header size these lengths come out small again.
+    const UINT32 lengths[] = { 11, 0x7FFFFFFF, 0x80000000, 0xFFFFFFF5, 0xFFFFFFF6, 0xFFFFFFFF };
+    for (UINT32 length : lengths)
+    {
+        BYTE buf[20] = {0};
+        IPC_MESSAGE_HEADER fake = {};
+        fake.msgType = IPC_MSG::DDS_AUTH_RESPONSE;
+        fake.length  = length;
+        memcpy(buf, &fake, sizeof(fake));
+
+        IPC_MESSAGE_HEADER hdr;
+        const BYTE* payload = nullptr;
+        DDS_ASSERT(IpcDeserializeHeader(buf, sizeof(buf), &hdr, &payload) == FALSE && payload == nullptr,
+                   "a length beyond the buffer must be refused");
+    }
 }
 
 #endif // _WIN32

@@ -5,9 +5,8 @@ After=dds-node.service
 
 [Service]
 Type=simple
-# L-1 does not mutate host state. This runs as root only to match the
-# upcoming L-2 enforcer shape; privilege separation must be revisited
-# before real Linux host mutation lands.
+# Root is needed: the agent manages accounts, packages, services and files
+# under /etc.
 User=root
 Group=root
 StateDirectory=dds/policy-agent
@@ -15,6 +14,9 @@ StateDirectoryMode=0700
 ExecStart=/usr/bin/dotnet /usr/local/lib/dds/DdsPolicyAgent.Linux/DdsPolicyAgent.Linux.dll
 Restart=on-failure
 RestartSec=5s
+# 78: the configuration is missing or wrong. Starting again cannot help until
+# somebody edits the file; the reason is in "systemctl status" and the journal.
+RestartPreventExitStatus=78
 Environment=DOTNET_ENVIRONMENT=Production
 Environment=DDS_POLICY_AGENT_CONFIG=/etc/dds/policy-agent.json
 

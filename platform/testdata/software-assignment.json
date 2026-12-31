@@ -1,0 +1,32 @@
+{
+  "action": "Install",
+  "display_name": "Example Editor",
+  "enforcement": "Enforce",
+  "package_id": "com.example.editor",
+  "post_install_script": "echo after",
+  "pre_install_script": "echo before",
+  "published_at": 1798600000,
+  "publisher_identity": {
+    "Authenticode": {
+      "root_thumbprint": "abababababababababababababababababababab",
+      "subject": "CN=Example Ltd"
+    }
+  },
+  "scope": {
+    "device_tags": [
+      "lab",
+      "joined-node"
+    ],
+    "identity_urns": [
+      "urn:vouchsafe:pc-1.examplehash"
+    ],
+    "org_units": [
+      "engineering"
+    ]
+  },
+  "sha256": "1553cc62ff246044c683a61e203e65541990e7fcd4af9443d22b9557ecc9ac54",
+  "silent": true,
+  "source": "https://downloads.example.com/editor-5.2.1.msi",
+  "uninstall_script": "echo remove",
+  "version": "5.2.1"
+}

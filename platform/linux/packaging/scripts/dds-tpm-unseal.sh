@@ -13,6 +13,9 @@
 # This is by design — the service unit treats the helper as optional
 # so unsealed hosts (no TPM, or operator opted out) still boot.
 #
+# When there ARE seal blobs but the TPM does not open them, it says so,
+# exits 1 and writes no file: an empty passphrase must never be passed on.
+#
 # Usage:
 #   dds-tpm-unseal [SEAL_DIR]
 #   dds-tpm-unseal --env-file PATH [SEAL_DIR]
@@ -31,26 +34,45 @@ if [ "${1:-}" = "--env-file" ]; then
     shift 2
 fi
 SEAL_DIR="${1:-/var/lib/dds/node}"
+TPM_DEV="/dev/tpm"
 
-if [ ! -e /dev/tpm0 ] && [ ! -e /dev/tpmrm0 ]; then exit 1; fi
+# A file from an earlier start must not outlive a failed unseal.
+[ -z "$ENVFILE" ] || rm -f "$ENVFILE"
+
+if [ ! -e "${TPM_DEV}0" ] && [ ! -e "${TPM_DEV}rm0" ]; then exit 1; fi
 if ! command -v tpm2_unseal >/dev/null 2>&1; then exit 1; fi
 if [ ! -f "$SEAL_DIR/seal.priv" ] || [ ! -f "$SEAL_DIR/seal.pub" ]; then exit 1; fi
 
-# Ephemeral context files in tmpfs — cleaned up on exit.
+# Ephemeral files in tmpfs — cleaned up on exit.
+umask 077
 PRIMARY_CTX="$(mktemp -p /run dds-primary.ctx.XXXXXX 2>/dev/null || mktemp)"
 CTX="$(mktemp -p /run dds-seal.ctx.XXXXXX 2>/dev/null || mktemp)"
-trap 'rm -f "$PRIMARY_CTX" "$CTX"' EXIT INT TERM
+PASS_BIN="$(mktemp -p /dev/shm dds-pass.XXXXXX 2>/dev/null || mktemp)"
+cleanup() {
+    rm -f "$PRIMARY_CTX" "$CTX"
+    shred -u "$PASS_BIN" 2>/dev/null || rm -f "$PASS_BIN"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+cannot_unlock() {
+    echo "dds-tpm-unseal: the TPM could not unlock the node passphrase. Was the TPM cleared, or was the disk moved to another machine? See SEALED-PASSPHRASE.md." >&2
+    exit 1
+}
 
 # Re-derive the owner-hierarchy primary key with the same algorithm
 # used at seal time. TPM2 primary keys are deterministic — same
 # hierarchy + same template = same key — so this produces an identical
 # parent to load the sealed object against.
-tpm2_createprimary -Q -C o -c "$PRIMARY_CTX" -G ecc
+tpm2_createprimary -Q -C o -c "$PRIMARY_CTX" -G ecc || cannot_unlock
 
 tpm2_load -Q -C "$PRIMARY_CTX" \
-    -u "$SEAL_DIR/seal.pub" -r "$SEAL_DIR/seal.priv" -c "$CTX"
+    -u "$SEAL_DIR/seal.pub" -r "$SEAL_DIR/seal.priv" -c "$CTX" || cannot_unlock
 
-PASS="$(tpm2_unseal -Q -c "$CTX" | base64 | tr -d '\n')"
+# Not through a pipe: that would hide a failed unseal.
+tpm2_unseal -Q -c "$CTX" > "$PASS_BIN" || cannot_unlock
+[ "$(wc -c < "$PASS_BIN" | tr -d ' ')" = 32 ] || cannot_unlock
+PASS="$(base64 < "$PASS_BIN" | tr -d '\n')"
 
 if [ -n "$ENVFILE" ]; then
     install -m 0600 /dev/null "$ENVFILE"

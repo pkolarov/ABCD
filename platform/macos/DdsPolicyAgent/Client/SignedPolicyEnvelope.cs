@@ -92,18 +92,21 @@ public sealed class EnvelopeVerifier
             throw new EnvelopeVerificationException("envelope kind mismatch");
 
         if (!string.Equals(env.DeviceUrn, _expectedDeviceUrn, StringComparison.Ordinal))
-            throw new EnvelopeVerificationException("envelope device_urn mismatch");
+            throw new EnvelopeVerificationException(
+                "envelope device_urn mismatch", EnvelopeFailure.OtherDevice, env.DeviceUrn);
 
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var skew = Math.Abs(now - (long)env.IssuedAt);
         if (skew > (long)_maxClockSkew.TotalSeconds)
-            throw new EnvelopeVerificationException("envelope issued_at outside clock-skew window");
+            throw new EnvelopeVerificationException(
+                "envelope issued_at outside clock-skew window", EnvelopeFailure.ClockSkew);
 
         byte[] serverPubkey;
         try { serverPubkey = Convert.FromBase64String(env.NodePubkeyB64); }
         catch (FormatException) { throw new EnvelopeVerificationException("node_pubkey_b64 malformed"); }
         if (serverPubkey.Length != 32 || !CryptographicEquals(serverPubkey, _pinnedPubkey))
-            throw new EnvelopeVerificationException("server-claimed pubkey differs from pinned pubkey");
+            throw new EnvelopeVerificationException(
+                "server-claimed pubkey differs from pinned pubkey", EnvelopeFailure.OtherNodeKey);
 
         byte[] payload;
         try { payload = Convert.FromBase64String(env.PayloadB64); }
@@ -193,7 +196,29 @@ public sealed class EnvelopeVerifier
     }
 }
 
+/// <summary>Which check failed, so the log can say what to do about it.</summary>
+public enum EnvelopeFailure
+{
+    Other,
+    OtherNodeKey,
+    OtherDevice,
+    ClockSkew,
+}
+
 public sealed class EnvelopeVerificationException : Exception
 {
-    public EnvelopeVerificationException(string message) : base(message) { }
+    public EnvelopeFailure Failure { get; }
+
+    /// <summary>The device the answer was made for, when it was not this one.</summary>
+    public string? AnsweredDeviceUrn { get; }
+
+    public EnvelopeVerificationException(
+        string message,
+        EnvelopeFailure failure = EnvelopeFailure.Other,
+        string? answeredDeviceUrn = null)
+        : base(message)
+    {
+        Failure = failure;
+        AnsweredDeviceUrn = answeredDeviceUrn;
+    }
 }

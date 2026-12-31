@@ -3,6 +3,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using DDS.PolicyAgent.MacOS.Client;
 using DDS.PolicyAgent.MacOS.Config;
 using DDS.PolicyAgent.MacOS.Enforcers;
@@ -17,7 +18,7 @@ namespace DDS.PolicyAgent.MacOS;
 /// the local enforcers, and reports the applied outcome back to the
 /// node.
 /// </summary>
-public sealed class Worker : BackgroundService
+public sealed partial class Worker : BackgroundService
 {
     private readonly IDdsNodeClient _client;
     private readonly IAppliedStateStore _stateStore;
@@ -28,6 +29,28 @@ public sealed class Worker : BackgroundService
     private readonly LaunchdEnforcer _launchdEnforcer;
     private readonly ProfileEnforcer _profileEnforcer;
     private readonly SoftwareInstaller _softwareInstaller;
+    private string? _lastPollError;
+
+    // The last report of each target that the node accepted. The node keeps
+    // every report for good in its audit log, so a policy that fails for a
+    // week must not send one every minute.
+    private readonly Dictionary<string, (string Content, DateTimeOffset At)> _reported = new(StringComparer.Ordinal);
+    internal TimeSpan RepeatReportsAfter { get; init; } = TimeSpan.FromHours(1);
+
+    // A policy with a failing directive is tried again on every poll. This
+    // remembers which launchd jobs earlier attempts already started, so a
+    // job is not stopped and started every minute until somebody corrects
+    // the other directive.
+    private readonly Dictionary<string, StartedJobs> _startedJobs = new(StringComparer.Ordinal);
+
+    /// <param name="FailedBefore">
+    /// What had failed by the time the jobs were started. When less fails
+    /// now, the jobs have not seen the settings that work since then.
+    /// </param>
+    private sealed record StartedJobs(string ContentHash, int FailedBefore)
+    {
+        public HashSet<string> Labels { get; } = new(StringComparer.Ordinal);
+    }
 
     // Accept concrete enforcer types so the DI container resolves them
     // directly and we can call reconciliation methods.
@@ -75,15 +98,11 @@ public sealed class Worker : BackgroundService
         {
             try
             {
-                await PollAndApplyAsync(stoppingToken).ConfigureAwait(false);
+                await RunPollCycleAsync(stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
-            }
-            catch (Exception ex)
-            {
-                _log.LogWarning(ex, "Poll cycle failed — will retry next interval");
             }
 
             await Task.Delay(
@@ -94,15 +113,37 @@ public sealed class Worker : BackgroundService
         _log.LogInformation("DDS macOS Policy Agent stopping");
     }
 
+    /// <summary>
+    /// One poll. A failure is logged as one line that says what to do.
+    /// The same failure is logged once, not every minute.
+    /// </summary>
+    internal async Task RunPollCycleAsync(CancellationToken ct)
+    {
+        try
+        {
+            await PollAndApplyAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            var text = PollErrorText.Describe(ex, _config);
+            _log.LogDebug(ex, "Poll failed");
+            if (text != _lastPollError)
+                _log.LogWarning("{Problem}", text);
+            _lastPollError = text;
+            return;
+        }
+
+        if (_lastPollError is not null)
+        {
+            _log.LogInformation("Policies were read from dds-node again.");
+            _lastPollError = null;
+        }
+    }
+
     internal async Task PollAndApplyAsync(CancellationToken ct)
     {
         // Collect desired managed items across all policies for reconciliation.
-        var desiredPreferences = new HashSet<string>(StringComparer.Ordinal);
-        var desiredAccounts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var desiredGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var desiredLaunchd = new HashSet<string>(StringComparer.Ordinal);
-        var desiredProfiles = new HashSet<string>(StringComparer.Ordinal);
-        var desiredSoftware = new HashSet<string>(StringComparer.Ordinal);
+        var desired = new DesiredItems();
         var globalMode = EnforcementMode.Enforce;
 
         // --- policies ---
@@ -111,19 +152,15 @@ public sealed class Worker : BackgroundService
             .ConfigureAwait(false);
         _log.LogDebug("Received {Count} applicable macOS policies", policies.Count);
 
-        foreach (var p in policies)
+        var policyIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in policies.Where(p => !IsSwitchedOff(p.Document)))
         {
             var hash = ContentHash(p.Document);
-            var policyId = p.Document.TryGetProperty("policy_id", out var id)
-                ? id.GetString() ?? p.Jti
-                : p.Jti;
-            var version = p.Document.TryGetProperty("version", out var v)
-                ? v.ToString()
-                : "0";
+            var policyId = ReadText(p.Document, "policy_id") ?? p.Jti;
+            var version = ReadText(p.Document, "version") ?? "0";
+            policyIds.Add(policyId);
 
-            var enforcement = p.Document.TryGetProperty("enforcement", out var e)
-                ? ParseMode(e.GetString())
-                : EnforcementMode.Enforce;
+            var enforcement = ParseMode(ReadText(p.Document, "enforcement"));
             if (enforcement == EnforcementMode.Audit)
                 globalMode = EnforcementMode.Audit;
 
@@ -131,8 +168,13 @@ public sealed class Worker : BackgroundService
             if (p.Document.TryGetProperty("macos", out var mac)
                 && mac.ValueKind == JsonValueKind.Object)
             {
-                ExtractDesiredItems(mac, desiredPreferences, desiredAccounts, desiredGroups,
-                    desiredLaunchd, desiredProfiles);
+                foreach (var category in desired.AddFrom(mac))
+                {
+                    _log.LogWarning(
+                        "Policy {Id} v{V}: the {Category} section cannot be read. Nothing in that "
+                        + "category is cleaned up until the policy is corrected.",
+                        policyId, version, category);
+                }
             }
 
             if (!_stateStore.HasChanged(policyId, hash))
@@ -141,10 +183,17 @@ public sealed class Worker : BackgroundService
                 continue;
             }
 
-            var apply = await DispatchMacOsBundle(p.Document, enforcement, ct).ConfigureAwait(false);
+            var apply = await DispatchMacOsBundle(p.Document, policyId, hash, enforcement, ct)
+                .ConfigureAwait(false);
+            if (apply.Status != "failed")
+                _startedJobs.Remove(policyId);
             await ReportAsync(policyId, version, apply, AppliedKind.Policy, ct).ConfigureAwait(false);
-            _stateStore.RecordApplied(policyId, version, hash, apply.Status, isSoftware: false);
+            _stateStore.RecordApplied(
+                policyId, version, hash, StateStatus(apply, enforcement), isSoftware: false, apply.Error);
         }
+
+        foreach (var withdrawn in _startedJobs.Keys.Except(policyIds).ToList())
+            _startedJobs.Remove(withdrawn);
 
         // --- software ---
         var software = await _client
@@ -152,24 +201,18 @@ public sealed class Worker : BackgroundService
             .ConfigureAwait(false);
         _log.LogDebug("Received {Count} applicable software assignments", software.Count);
 
-        foreach (var s in software)
+        var packageIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var s in software.Where(s => !IsSwitchedOff(s.Document)))
         {
             var hash = ContentHash(s.Document);
-            var pkgId = s.Document.TryGetProperty("package_id", out var id)
-                ? id.GetString() ?? s.Jti
-                : s.Jti;
-            var version = s.Document.TryGetProperty("version", out var v)
-                ? v.GetString() ?? "0"
-                : "0";
+            var pkgId = ReadText(s.Document, "package_id") ?? s.Jti;
+            var version = ReadText(s.Document, "version") ?? "0";
+            packageIds.Add(pkgId);
 
             // Track desired software for reconciliation.
-            var managedKey = SoftwareInstaller.ExtractManagedKey(s.Document);
-            if (managedKey is not null)
-                desiredSoftware.Add(managedKey);
+            desired.For(ManagedCategory.Software).Add(pkgId);
 
-            var swEnforcement = s.Document.TryGetProperty("enforcement", out var swE)
-                ? ParseMode(swE.GetString())
-                : EnforcementMode.Enforce;
+            var swEnforcement = ParseMode(ReadText(s.Document, "enforcement"));
             if (swEnforcement == EnforcementMode.Audit)
                 globalMode = EnforcementMode.Audit;
 
@@ -179,183 +222,104 @@ public sealed class Worker : BackgroundService
                 continue;
             }
 
-            var outcome = await _softwareInstaller
-                .ApplyAsync(s.Document, swEnforcement, ct)
+            var outcome = await RunSectionAsync("software", () => _softwareInstaller
+                .ApplyAsync(s.Document, swEnforcement, _stateStore, ct))
                 .ConfigureAwait(false);
             var apply = ApplyBundleResult.FromOutcome(outcome);
 
             await ReportAsync(pkgId, version, apply, AppliedKind.Software, ct).ConfigureAwait(false);
-            _stateStore.RecordApplied(pkgId, version, hash, apply.Status, isSoftware: true);
+            _stateStore.RecordApplied(
+                pkgId, version, hash, StateStatus(apply, swEnforcement), isSoftware: true, apply.Error);
         }
 
         // --- reconciliation pass ---
-        await ReconcileAsync(
-            desiredPreferences, desiredAccounts, desiredGroups,
-            desiredLaunchd, desiredProfiles, desiredSoftware,
-            globalMode, ct).ConfigureAwait(false);
-    }
+        await ReconcileAsync(desired, globalMode, ct).ConfigureAwait(false);
 
-    /// <summary>
-    /// Extract desired managed-item keys from a macOS policy bundle
-    /// for reconciliation tracking.
-    /// </summary>
-    private static void ExtractDesiredItems(
-        JsonElement mac,
-        HashSet<string> preferences,
-        HashSet<string> accounts,
-        HashSet<string> groups,
-        HashSet<string> launchd,
-        HashSet<string> profiles)
-    {
-        if (mac.TryGetProperty("preferences", out var prefs) && prefs.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in prefs.EnumerateArray())
-            {
-                var key = PreferenceEnforcer.ExtractManagedKey(item);
-                if (key is not null) preferences.Add(key);
-            }
-        }
-
-        if (mac.TryGetProperty("local_accounts", out var acct) && acct.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in acct.EnumerateArray())
-            {
-                var action = item.TryGetProperty("action", out var a) ? a.GetString() : null;
-                var key = MacAccountEnforcer.ExtractManagedKey(item);
-                if (key is not null) accounts.Add(key);
-
-                // Delete directives must not contribute to desiredGroups — the user is being
-                // removed, so its group memberships are stale and must be cleaned up.
-                if (action != "Delete")
-                {
-                    foreach (var g in MacAccountEnforcer.ExtractManagedGroups(item))
-                        groups.Add(g);
-                }
-            }
-        }
-
-        if (mac.TryGetProperty("launchd", out var jobs) && jobs.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in jobs.EnumerateArray())
-            {
-                var key = LaunchdEnforcer.ExtractManagedKey(item);
-                if (key is not null) launchd.Add(key);
-            }
-        }
-
-        if (mac.TryGetProperty("profiles", out var prof) && prof.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in prof.EnumerateArray())
-            {
-                var key = ProfileEnforcer.ExtractManagedKey(item);
-                if (key is not null) profiles.Add(key);
-            }
-        }
+        _stateStore.ForgetMissing(policyIds, isSoftware: false);
+        _stateStore.ForgetMissing(packageIds, isSoftware: true);
+        ForgetReports(policyIds, packageIds);
     }
 
     /// <summary>
     /// Compare the current desired state with previously managed items.
     /// Remove stale items that are no longer in the policy.
     /// </summary>
-    private async Task ReconcileAsync(
-        HashSet<string> desiredPreferences,
-        HashSet<string> desiredAccounts,
-        HashSet<string> desiredGroups,
-        HashSet<string> desiredLaunchd,
-        HashSet<string> desiredProfiles,
-        HashSet<string> desiredSoftware,
-        EnforcementMode mode,
-        CancellationToken ct)
+    private async Task ReconcileAsync(DesiredItems desired, EnforcementMode mode, CancellationToken ct)
     {
-        var reconcileChanges = new List<string>();
+        var changes = new List<string>();
 
-        // Audit-mode reconcile is a dry run: the enforcers below already
-        // no-op and emit [AUDIT] directives, but the managed-item inventory
-        // must ALSO be left untouched. Rebuilding it from the desired set
-        // (SetManagedItems) while nothing was actually removed would drop the
-        // stale items from tracking — orphaning them (never cleaned up once
-        // the mode flips back to Enforce) and corrupting the safe-delete gate.
-        // The cost is that a standing [AUDIT] stale finding re-reports every
-        // cycle instead of once; that is the correct behavior for a dry run.
-        var audit = mode == EnforcementMode.Audit;
+        Reconcile(ManagedCategory.Preferences, desired, mode, changes,
+            "stale preference values to clean up", _preferenceEnforcer.ReconcileStaleItems);
+        Reconcile(ManagedCategory.Accounts, desired, mode, changes,
+            "stale accounts to disable",
+            (stale, m, failed) => _accountEnforcer.ReconcileStaleAccounts(stale, m, failed, _stateStore));
+        Reconcile(ManagedCategory.AccountGroups, desired, mode, changes,
+            "stale group memberships to remove", _accountEnforcer.ReconcileStaleGroups);
+        Reconcile(ManagedCategory.Launchd, desired, mode, changes,
+            "stale launchd jobs to unload", _launchdEnforcer.ReconcileStaleItems);
+        Reconcile(ManagedCategory.Profiles, desired, mode, changes,
+            "stale profiles to remove", _profileEnforcer.ReconcileStaleProfiles);
+        Reconcile(ManagedCategory.Software, desired, mode, changes,
+            "stale software packages (manual uninstall required)",
+            (stale, m, _) => _softwareInstaller.ReconcileStalePackages(stale, m));
 
-        // Preferences reconciliation
-        var prevPreferences = _stateStore.GetManagedItems("preferences");
-        var stalePreferences = new HashSet<string>(prevPreferences, StringComparer.Ordinal);
-        stalePreferences.ExceptWith(desiredPreferences);
-        if (stalePreferences.Count > 0)
+        if (changes.Count == 0)
         {
-            _log.LogInformation("Reconciliation: {Count} stale preference values to clean up", stalePreferences.Count);
-            reconcileChanges.AddRange(_preferenceEnforcer.ReconcileStaleItems(stalePreferences, mode));
+            _reported.Remove(ReportKey(AppliedKind.Reconciliation, "_reconciliation"));
+            return;
         }
-        if (!audit) _stateStore.SetManagedItems("preferences", desiredPreferences);
 
-        // Account reconciliation
-        var prevAccounts = _stateStore.GetManagedItems("accounts");
-        var staleAccounts = new HashSet<string>(prevAccounts, StringComparer.OrdinalIgnoreCase);
-        staleAccounts.ExceptWith(desiredAccounts);
-        if (staleAccounts.Count > 0)
-        {
-            _log.LogInformation("Reconciliation: {Count} stale accounts to disable", staleAccounts.Count);
-            reconcileChanges.AddRange(_accountEnforcer.ReconcileStaleAccounts(staleAccounts, mode));
-        }
-        if (!audit) _stateStore.SetManagedItems("accounts", desiredAccounts);
+        var firstFailure = changes.FirstOrDefault(
+            c => c.StartsWith("FAILED:", StringComparison.Ordinal));
+        _log.LogInformation("Reconciliation finished: {Count} entries", changes.Count);
+        await ReportAsync("_reconciliation", "1",
+            new ApplyBundleResult(firstFailure is null ? "ok" : "failed", changes, firstFailure),
+            AppliedKind.Reconciliation, ct).ConfigureAwait(false);
+    }
 
-        // Group membership reconciliation
-        var prevGroups = _stateStore.GetManagedItems("account_groups");
-        var staleGroups = new HashSet<string>(prevGroups, StringComparer.OrdinalIgnoreCase);
-        staleGroups.ExceptWith(desiredGroups);
-        if (staleGroups.Count > 0)
-        {
-            _log.LogInformation("Reconciliation: {Count} stale group memberships to remove", staleGroups.Count);
-            reconcileChanges.AddRange(_accountEnforcer.ReconcileStaleGroups(staleGroups, mode));
-        }
-        if (!audit) _stateStore.SetManagedItems("account_groups", desiredGroups);
+    private void Reconcile(
+        string category,
+        DesiredItems desired,
+        EnforcementMode mode,
+        List<string> changes,
+        string description,
+        Func<IReadOnlySet<string>, EnforcementMode, ICollection<string>?, List<string>> cleanUp)
+    {
+        // A policy whose entries cannot be read may still want any of
+        // these items, so nothing in this category counts as withdrawn.
+        if (desired.IsIncomplete(category))
+            return;
 
-        // Launchd reconciliation
-        var prevLaunchd = _stateStore.GetManagedItems("launchd");
-        var staleLaunchd = new HashSet<string>(prevLaunchd, StringComparer.Ordinal);
-        staleLaunchd.ExceptWith(desiredLaunchd);
-        if (staleLaunchd.Count > 0)
-        {
-            _log.LogInformation("Reconciliation: {Count} stale launchd jobs to unload", staleLaunchd.Count);
-            reconcileChanges.AddRange(_launchdEnforcer.ReconcileStaleItems(staleLaunchd, mode));
-        }
-        if (!audit) _stateStore.SetManagedItems("launchd", desiredLaunchd);
+        var managed = new HashSet<string>(
+            _stateStore.GetManagedItems(category), ManagedCategory.ComparerFor(category));
+        var stale = new HashSet<string>(managed, managed.Comparer);
+        stale.ExceptWith(desired.For(category));
 
-        // Profile reconciliation
-        var prevProfiles = _stateStore.GetManagedItems("profiles");
-        var staleProfiles = new HashSet<string>(prevProfiles, StringComparer.Ordinal);
-        staleProfiles.ExceptWith(desiredProfiles);
-        if (staleProfiles.Count > 0)
+        var failed = new HashSet<string>(managed.Comparer);
+        if (stale.Count > 0)
         {
-            _log.LogInformation("Reconciliation: {Count} stale profiles to remove", staleProfiles.Count);
-            reconcileChanges.AddRange(_profileEnforcer.ReconcileStaleProfiles(staleProfiles, mode));
+            _log.LogInformation("Reconciliation: {Count} {What}", stale.Count, description);
+            changes.AddRange(cleanUp(stale, mode, failed));
         }
-        if (!audit) _stateStore.SetManagedItems("profiles", desiredProfiles);
 
-        // Software reconciliation
-        var prevSoftware = _stateStore.GetManagedItems("software_managed");
-        var staleSoftware = new HashSet<string>(prevSoftware, StringComparer.Ordinal);
-        staleSoftware.ExceptWith(desiredSoftware);
-        if (staleSoftware.Count > 0)
-        {
-            _log.LogInformation("Reconciliation: {Count} stale software packages (manual uninstall required)", staleSoftware.Count);
-            reconcileChanges.AddRange(_softwareInstaller.ReconcileStalePackages(staleSoftware, mode));
-        }
-        if (!audit) _stateStore.SetManagedItems("software_managed", desiredSoftware);
+        // Audit-mode reconcile is a dry run: the enforcers already no-op
+        // and emit [AUDIT] directives, but the managed-item inventory must
+        // ALSO be left untouched. Dropping the stale items while nothing
+        // was actually removed would orphan them (never cleaned up once
+        // the mode flips back to Enforce) and corrupt the safe-delete gate.
+        // The cost is that a standing [AUDIT] stale finding is reported once an
+        // hour instead of once; that is the correct behavior for a dry run.
+        if (mode == EnforcementMode.Audit)
+            return;
 
-        if (reconcileChanges.Count > 0)
-        {
-            _log.LogInformation("Reconciliation complete: {Count} actions taken", reconcileChanges.Count);
-            await ReportAsync("_reconciliation", "1",
-                new ApplyBundleResult("ok", reconcileChanges, null),
-                AppliedKind.Reconciliation, ct).ConfigureAwait(false);
-        }
+        // An item leaves the inventory only after its cleanup succeeded.
+        stale.ExceptWith(failed);
+        managed.ExceptWith(stale);
+        _stateStore.SetManagedItems(category, managed);
     }
 
     private async Task<ApplyBundleResult> DispatchMacOsBundle(
-        JsonElement doc, EnforcementMode mode, CancellationToken ct)
+        JsonElement doc, string policyId, string hash, EnforcementMode mode, CancellationToken ct)
     {
         if (!doc.TryGetProperty("macos", out var mac)
             || mac.ValueKind != JsonValueKind.Object)
@@ -371,30 +335,94 @@ public sealed class Worker : BackgroundService
         if (mac.TryGetProperty("preferences", out var prefs)
             && prefs.ValueKind == JsonValueKind.Array)
         {
-            outcomes.Add(await _preferenceEnforcer.ApplyAsync(prefs, mode, ct).ConfigureAwait(false));
+            outcomes.Add(await RunSectionAsync("preferences",
+                () => _preferenceEnforcer.ApplyAsync(prefs, mode, _stateStore, ct)).ConfigureAwait(false));
         }
 
         if (mac.TryGetProperty("local_accounts", out var accounts)
             && accounts.ValueKind == JsonValueKind.Array)
         {
-            outcomes.Add(await _accountEnforcer.ApplyAsync(accounts, mode, ct).ConfigureAwait(false));
+            outcomes.Add(await RunSectionAsync("local_accounts",
+                () => _accountEnforcer.ApplyAsync(accounts, mode, _stateStore, ct)).ConfigureAwait(false));
         }
 
         if (mac.TryGetProperty("launchd", out var launchd)
             && launchd.ValueKind == JsonValueKind.Array)
         {
-            outcomes.Add(await _launchdEnforcer.ApplyAsync(launchd, mode, ct).ConfigureAwait(false));
+            var failedBefore = outcomes
+                .SelectMany(o => o.Changes ?? [])
+                .Count(c => c.StartsWith("FAILED:", StringComparison.Ordinal))
+                + outcomes.Count(o => o.Status == EnforcementStatus.Failed);
+            if (!_startedJobs.TryGetValue(policyId, out var started)
+                || started.ContentHash != hash
+                || failedBefore < started.FailedBefore)
+            {
+                _startedJobs[policyId] = started = new StartedJobs(hash, failedBefore);
+            }
+            outcomes.Add(await RunSectionAsync("launchd",
+                () => _launchdEnforcer.ApplyAsync(launchd, mode, _stateStore, started.Labels)).ConfigureAwait(false));
         }
 
         if (mac.TryGetProperty("profiles", out var profiles)
             && profiles.ValueKind == JsonValueKind.Array)
         {
-            outcomes.Add(await _profileEnforcer.ApplyAsync(profiles, mode, ct).ConfigureAwait(false));
+            outcomes.Add(await RunSectionAsync("profiles",
+                () => _profileEnforcer.ApplyAsync(profiles, mode, _stateStore, ct)).ConfigureAwait(false));
         }
 
         return ApplyBundleResult.Aggregate(outcomes);
     }
 
+    /// <summary>
+    /// Run one section of a policy. An error in it is reported as that
+    /// section's failure and does not stop the other sections or policies.
+    /// </summary>
+    private async Task<EnforcementOutcome> RunSectionAsync(
+        string section, Func<Task<EnforcementOutcome>> apply)
+    {
+        try
+        {
+            return await apply().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogError(ex, "Policy section {Section} failed", section);
+            return new EnforcementOutcome(
+                EnforcementStatus.Failed, ex.Message, [$"FAILED: {section} — {ex.Message}"]);
+        }
+    }
+
+    // The node only knows ok, failed and skipped. The local state file
+    // also tells "tried out in audit mode" apart from "applied".
+    private static string StateStatus(ApplyBundleResult apply, EnforcementMode mode)
+        => mode == EnforcementMode.Audit && apply.Status == "ok" ? "audit" : apply.Status;
+
+    private static string? ReadText(JsonElement doc, string name)
+        => doc.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null
+            ? value.ToString()
+            : null;
+
+    private static string ReportKey(string kind, string targetId) => $"{kind}:{targetId}";
+
+    // A target that is gone and comes back is reported again.
+    private void ForgetReports(IEnumerable<string> policyIds, IEnumerable<string> packageIds)
+    {
+        var current = policyIds.Select(id => ReportKey(AppliedKind.Policy, id))
+            .Concat(packageIds.Select(id => ReportKey(AppliedKind.Software, id)))
+            .Append(ReportKey(AppliedKind.Reconciliation, "_reconciliation"));
+        foreach (var gone in _reported.Keys.Except(current).ToList())
+            _reported.Remove(gone);
+    }
+
+    // The random part in the name of a temporary file. It is different each
+    // time, but the problem is the same.
+    [GeneratedRegex("(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")]
+    private static partial Regex RandomFileName();
+
+    /// <summary>
+    /// Tell the node the result. A report that says the same as the last one
+    /// is sent again only once an hour.
+    /// </summary>
     private async Task ReportAsync(
         string targetId,
         string version,
@@ -402,6 +430,15 @@ public sealed class Worker : BackgroundService
         string kind,
         CancellationToken ct)
     {
+        var key = ReportKey(kind, targetId);
+        var content = RandomFileName().Replace(
+            string.Join('\n', [version, apply.Status, apply.Error, .. apply.Directives]), string.Empty);
+        if (_reported.TryGetValue(key, out var last) && last.Content == content
+            && DateTimeOffset.UtcNow - last.At < RepeatReportsAfter)
+        {
+            return;
+        }
+
         try
         {
             await _client.ReportAppliedAsync(new AppliedReport
@@ -415,12 +452,22 @@ public sealed class Worker : BackgroundService
                 Error = apply.Error,
                 AppliedAt = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
             }, ct).ConfigureAwait(false);
+            _reported[key] = (content, DateTimeOffset.UtcNow);
         }
         catch (Exception ex)
         {
             _log.LogWarning(ex, "Failed to report applied status for {Target}", targetId);
         }
     }
+
+    /// <summary>
+    /// The enforcement value "Disabled" switches a document off. It is
+    /// treated as withdrawn: not applied, and what DDS set up because of it
+    /// is cleaned up. Current nodes no longer send such documents, older
+    /// ones do.
+    /// </summary>
+    private static bool IsSwitchedOff(JsonElement doc)
+        => ReadText(doc, "enforcement") == "Disabled";
 
     private static EnforcementMode ParseMode(string? s) => s switch
     {

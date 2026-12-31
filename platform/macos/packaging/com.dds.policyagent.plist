@@ -7,9 +7,7 @@
 
     <key>ProgramArguments</key>
     <array>
-      <string>/usr/local/lib/dds/DdsPolicyAgent.MacOS</string>
-      <string>--contentRoot</string>
-      <string>/Library/Application Support/DDS</string>
+      <string>/usr/local/sbin/dds-policyagent-wrapper</string>
     </array>
 
     <key>WorkingDirectory</key>

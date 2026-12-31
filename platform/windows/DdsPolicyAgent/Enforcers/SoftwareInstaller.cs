@@ -2,6 +2,7 @@
 
 using System.Text.Json;
 using DDS.PolicyAgent.Config;
+using DDS.PolicyAgent.State;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -16,15 +17,19 @@ namespace DDS.PolicyAgent.Enforcers;
 /// <code>
 /// {
 ///   "package_id": "com.example.editor",
+///   "display_name": "Example Editor",
 ///   "version": "2.1",
-///   "action": "Install" | "Uninstall",
-///   "installer_type": "msi" | "exe",
-///   "source_url": "https://...",
+///   "action": "Install" | "Update" | "Uninstall",
+///   "source": "https://.../editor-2.1.msi",
 ///   "sha256": "abcdef...",
-///   "silent_args": "/S",
+///   "silent": true,
 ///   "publisher_identity": {"Authenticode":{"subject":"Acme","root_thumbprint":null}}
 /// }
 /// </code>
+/// This is the node's <c>SoftwareAssignment</c>. The kind of installer
+/// follows from the file name in <c>source</c>. The names used by earlier
+/// agents (<c>source_url</c>, <c>installer_type</c>, <c>silent_args</c>)
+/// are still accepted.
 ///
 /// <b>SC-5 Phase B.2 (security review)</b>: between the SHA-256 verify
 /// and the launch, the installer routes the staged blob through
@@ -73,7 +78,8 @@ public sealed class SoftwareInstaller : IEnforcer
     }
 
     public async Task<EnforcementOutcome> ApplyAsync(
-        JsonElement directive, EnforcementMode mode, CancellationToken ct = default)
+        JsonElement directive, EnforcementMode mode, IManagedInventory inventory,
+        CancellationToken ct = default)
     {
         var pkgId = directive.TryGetProperty("package_id", out var id)
             ? id.GetString() ?? "unknown"
@@ -84,10 +90,6 @@ public sealed class SoftwareInstaller : IEnforcer
         var action = directive.TryGetProperty("action", out var a)
             ? a.GetString() ?? "Install"
             : "Install";
-        var installerType = directive.TryGetProperty("installer_type", out var t)
-            ? t.GetString()?.ToLowerInvariant() ?? "msi"
-            : "msi";
-
         var desc = $"{action} {pkgId} v{version}";
 
         if (mode == EnforcementMode.Audit)
@@ -102,10 +104,12 @@ public sealed class SoftwareInstaller : IEnforcer
             switch (action)
             {
                 case "Install":
-                    return await ApplyInstallAsync(directive, pkgId, version, installerType, desc, ct);
+                case "Update":
+                    return await ApplyInstallAsync(
+                        directive, pkgId, isUpdate: action == "Update", desc, inventory, ct);
 
                 case "Uninstall":
-                    return ApplyUninstall(pkgId, desc);
+                    return ApplyUninstall(directive, pkgId, desc, inventory);
 
                 default:
                     return new EnforcementOutcome(
@@ -113,6 +117,13 @@ public sealed class SoftwareInstaller : IEnforcer
                         $"Unknown software action: {action}",
                         [$"FAILED: {desc} — unknown action"]);
             }
+        }
+        catch (DirectiveRefusedException ex)
+        {
+            _log.LogWarning("Software: {Desc} not carried out: {Reason}", desc, ex.Message);
+            return new EnforcementOutcome(
+                EnforcementStatus.Skipped, ex.Message,
+                [$"[SKIPPED] {desc} — {ex.Message}"]);
         }
         catch (Exception ex)
         {
@@ -124,34 +135,37 @@ public sealed class SoftwareInstaller : IEnforcer
     }
 
     private async Task<EnforcementOutcome> ApplyInstallAsync(
-        JsonElement directive, string pkgId, string version,
-        string installerType, string desc, CancellationToken ct)
+        JsonElement directive, string pkgId, bool isUpdate, string desc,
+        IManagedInventory inventory, CancellationToken ct)
     {
-        // Already installed?
-        if (_ops.IsInstalled(pkgId))
+        var displayName = GetOptionalString(directive, "display_name");
+        var installed = FindInstalled(pkgId, displayName, inventory);
+        var wasInstalled = installed is not null;
+        // A package that was there before DDS is not DDS's to uninstall.
+        var isOurs = !wasInstalled || inventory.IsManaged(ManagedCategory.Software, pkgId);
+        var note = isOurs ? string.Empty : ". It was on this machine before DDS, so DDS will not uninstall it";
+
+        if (wasInstalled && !isUpdate)
         {
             _log.LogDebug("Software: {Pkg} already installed — skip", pkgId);
+            // An installation that took too long is finished by now; its
+            // product code is still missing.
+            if (isOurs)
+                inventory.AddManagedItem(ManagedCategory.Software, pkgId, installed!.Id);
             return new EnforcementOutcome(
                 EnforcementStatus.Ok, null,
-                [$"[NO-OP] {desc} (already installed)"]);
+                [$"[NO-OP] {desc} (already installed){note}"]);
         }
 
-        var sourceUrl = directive.TryGetProperty("source_url", out var u)
-            ? u.GetString() : null;
-        var sha256 = directive.TryGetProperty("sha256", out var h)
-            ? h.GetString() : null;
-
-        if (string.IsNullOrEmpty(sourceUrl))
-            return new EnforcementOutcome(
-                EnforcementStatus.Failed,
-                "source_url is required for Install",
-                [$"FAILED: {desc} — no source_url"]);
-
+        var (source, isMsi) = ReadSource(directive, pkgId);
+        var sha256 = NormalizeSha(GetOptionalString(directive, "sha256"));
         if (string.IsNullOrEmpty(sha256))
-            return new EnforcementOutcome(
-                EnforcementStatus.Failed,
-                "sha256 is required for Install",
-                [$"FAILED: {desc} — no sha256"]);
+            throw new InvalidOperationException(
+                $"Cannot install {pkgId}: the assignment has no sha256, the checksum of the package file.");
+
+        var installerArgs = isMsi
+            ? GetOptionalString(directive, "silent_args")
+            : ReadExeArguments(directive, pkgId);
 
         // Parse the optional publisher_identity pin once, before the
         // download so a malformed directive fails fast (no point burning
@@ -170,8 +184,8 @@ public sealed class SoftwareInstaller : IEnforcer
         }
 
         // Download + verify
-        _log.LogInformation("Software: downloading {Url}", sourceUrl);
-        var localPath = await _ops.DownloadAndVerifyAsync(sourceUrl, sha256, ct);
+        _log.LogInformation("Software: downloading {Url}", source);
+        var localPath = await DownloadAsync(source, sha256, pkgId, ct);
 
         // SC-5 Phase B.2: Authenticode gate. Runs whenever
         // RequirePackageSignature is on OR a publisher_identity pin is
@@ -196,41 +210,137 @@ public sealed class SoftwareInstaller : IEnforcer
 
         // Install
         int exitCode;
-        switch (installerType)
+        try
         {
-            case "msi":
-                var extraArgs = directive.TryGetProperty("silent_args", out var sa)
-                    ? sa.GetString() : null;
-                exitCode = _ops.InstallMsi(localPath, extraArgs);
-                break;
-            case "exe":
-                var silentArgs = directive.TryGetProperty("silent_args", out var ea)
-                    ? ea.GetString() ?? "/S" : "/S";
-                exitCode = _ops.InstallExe(localPath, silentArgs);
-                break;
-            default:
-                return new EnforcementOutcome(
-                    EnforcementStatus.Failed,
-                    $"Unknown installer_type: {installerType}",
-                    [$"FAILED: {desc} — unknown installer_type"]);
+            exitCode = isMsi
+                ? _ops.InstallMsi(localPath, installerArgs)
+                : _ops.InstallExe(localPath, installerArgs!);
+        }
+        catch (TimeoutException) when (isMsi)
+        {
+            // Windows Installer goes on and still needs the file. Once it
+            // is done the package is one that DDS installed.
+            if (isOurs)
+                inventory.AddManagedItem(ManagedCategory.Software, pkgId);
+            throw;
+        }
+        catch
+        {
+            TryDelete(localPath);
+            throw;
+        }
+        TryDelete(localPath);
+
+        if (!InstallerExitCode.IsSuccess(exitCode))
+            return ExitCodeFailure(desc, "The installer failed", exitCode);
+
+        if (isOurs)
+        {
+            // Windows needs the product code to uninstall the package, and
+            // by then the assignment with its display name is gone.
+            var product = _ops.FindProduct(pkgId, displayName);
+            inventory.AddManagedItem(ManagedCategory.Software, pkgId, product?.Id);
+            if (product is null)
+            {
+                note = $". Windows lists no app named \"{displayName ?? pkgId}\", so DDS cannot uninstall it "
+                    + "later. Set display_name to the name shown under Installed apps";
+            }
         }
 
-        // Clean up temp file
-        try { File.Delete(localPath); } catch { /* best-effort */ }
-
-        if (exitCode != 0)
-        {
-            var msg = $"Installer exited with code {exitCode}";
-            _log.LogError("Software: {Desc} — {Msg}", desc, msg);
-            return new EnforcementOutcome(
-                EnforcementStatus.Failed, msg,
-                [$"FAILED: {desc} — {msg}"]);
-        }
-
-        _log.LogInformation("Software: {Desc} — success", desc);
+        var change = desc + RestartNote(exitCode) + note;
+        _log.LogInformation("Software: {Desc} — success", change);
         return new EnforcementOutcome(
-            EnforcementStatus.Ok, null, [desc]);
+            EnforcementStatus.Ok, null, [change]);
     }
+
+    private async Task<string> DownloadAsync(
+        string source, string sha256, string pkgId, CancellationToken ct)
+    {
+        try
+        {
+            return await _ops.DownloadAndVerifyAsync(source, sha256, ct);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or HttpIOException)
+        {
+            // Only the host: the full address may hold an access token.
+            throw new InvalidOperationException(
+                $"Could not download {pkgId} from {new Uri(source).Host}: {ex.Message} "
+                + "The agent tries again on the next poll.", ex);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new InvalidOperationException(
+                $"Could not download {pkgId}: {new Uri(source).Host} did not answer in time. "
+                + "The agent tries again on the next poll.");
+        }
+    }
+
+    /// <summary>The download address, and whether the file is an .msi.</summary>
+    private static (string Source, bool IsMsi) ReadSource(JsonElement directive, string pkgId)
+    {
+        var source = GetOptionalString(directive, "source") ?? GetOptionalString(directive, "source_url");
+        if (string.IsNullOrWhiteSpace(source))
+            throw new InvalidOperationException(
+                $"Cannot install {pkgId}: the assignment has no source, the download address of the package.");
+
+        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http"))
+            throw new InvalidOperationException(
+                $"Cannot install {pkgId}: the source must be a full web address, "
+                + "for example https://packages.example.com/editor.msi.");
+
+        var fileName = Path.GetFileName(uri.LocalPath);
+        var type = GetOptionalString(directive, "installer_type")?.ToLowerInvariant()
+            ?? Path.GetExtension(fileName).TrimStart('.').ToLowerInvariant();
+        return type switch
+        {
+            "msi" => (source, true),
+            "exe" => (source, false),
+            _ => throw new InvalidOperationException(
+                $"Cannot install {pkgId}: the source must be an .msi or .exe file, "
+                + $"got {(fileName.Length == 0 ? "no file name" : fileName)}"),
+        };
+    }
+
+    private static string ReadExeArguments(JsonElement directive, string pkgId)
+    {
+        if (GetOptionalString(directive, "silent_args") is { } args)
+            return args;
+        if (directive.TryGetProperty("silent", out var silent) && silent.ValueKind == JsonValueKind.False)
+        {
+            throw new DirectiveRefusedException(
+                $"Cannot install {pkgId}: \"silent\" is false, but the agent has no screen on which somebody "
+                + "could answer the installer. Set \"silent\" to true.");
+        }
+        return "/quiet /norestart";
+    }
+
+    private static string? GetOptionalString(JsonElement directive, string name)
+        => directive.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null
+            ? value.GetString()
+            : null;
+
+    private static string? NormalizeSha(string? sha)
+        => sha is not null && sha.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+            ? sha["sha256:".Length..]
+            : sha;
+
+    private static string RestartNote(int exitCode)
+        => InstallerExitCode.NeedsRestart(exitCode) ? " (restart needed to finish)" : string.Empty;
+
+    private EnforcementOutcome ExitCodeFailure(string desc, string what, int exitCode)
+    {
+        var msg = InstallerExitCode.Describe(what, exitCode);
+        _log.LogError("Software: {Desc} — {Msg}", desc, msg);
+        return new EnforcementOutcome(
+            EnforcementStatus.Failed, msg,
+            [$"FAILED: {desc} — {msg}"]);
+    }
+
+    private InstalledProduct? FindInstalled(
+        string pkgId, string? displayName, IManagedInventory? inventory)
+        => inventory?.GetProductCode(pkgId) is { } code && _ops.FindProduct(code) is { } known
+            ? known
+            : _ops.FindProduct(pkgId, displayName);
 
     /// <summary>
     /// SC-5 Phase B.2: route the staged installer through
@@ -303,32 +413,44 @@ public sealed class SoftwareInstaller : IEnforcer
     }
 
     /// <summary>
-    /// Extract the managed-item key for a software directive.
-    /// Returns the package_id for Install actions.
+    /// The package this directive takes care of. Uninstall counts too:
+    /// it removes the package itself, so reconciliation must not do the
+    /// same a second time.
     /// </summary>
-    public static string? ExtractManagedKey(JsonElement directive)
-    {
-        var action = directive.TryGetProperty("action", out var a) ? a.GetString() : "Install";
-        if (action != "Install") return null;
-        return directive.TryGetProperty("package_id", out var id) ? id.GetString() : null;
-    }
+    public static string? ExtractDesiredKey(JsonElement directive)
+        => directive.TryGetProperty("package_id", out var id) ? id.GetString() : null;
 
     /// <summary>
     /// Reconcile stale software — uninstall packages that were
     /// previously managed by DDS but are no longer assigned.
     /// </summary>
+    /// <param name="failedKeys">
+    /// Receives the packages that could not be uninstalled; the caller
+    /// keeps them in the inventory so the next poll tries again.
+    /// </param>
+    /// <param name="inventory">Knows the product code of each package.</param>
     public List<string> ReconcileStalePackages(
-        IReadOnlySet<string> stalePackageIds, EnforcementMode mode)
+        IReadOnlySet<string> stalePackageIds, EnforcementMode mode,
+        ICollection<string>? failedKeys = null, IManagedInventory? inventory = null)
     {
         var changes = new List<string>();
         foreach (var pkgId in stalePackageIds)
         {
+            var desc = $"Reconcile-Uninstall {pkgId}";
             try
             {
-                if (!_ops.IsInstalled(pkgId))
+                if (FindInstalled(pkgId, displayName: null, inventory) is not { } product)
+                {
+                    // Without a product code this may also mean that Windows
+                    // lists the package under a name DDS does not know.
+                    if (inventory is not null && inventory.GetProductCode(pkgId) is null)
+                    {
+                        changes.Add(
+                            $"[MANUAL] {desc} — Windows lists no app with this name. "
+                            + "If it is still installed, uninstall it by hand.");
+                    }
                     continue;
-
-                var desc = $"Reconcile-Uninstall {pkgId}";
+                }
 
                 if (mode == EnforcementMode.Audit)
                 {
@@ -337,49 +459,66 @@ public sealed class SoftwareInstaller : IEnforcer
                     continue;
                 }
 
-                var exitCode = _ops.UninstallMsi(pkgId);
-                if (exitCode != 0)
+                if (!product.IsMsi)
                 {
-                    _log.LogError("Software reconcile: uninstall of '{Pkg}' failed with exit code {Code}", pkgId, exitCode);
-                    changes.Add($"FAILED: {desc} — exit code {exitCode}");
+                    _log.LogWarning(
+                        "Software reconcile: '{Pkg}' is no longer assigned. {Reason}", pkgId, NotAnMsi(product));
+                    changes.Add($"[MANUAL] {desc} — {NotAnMsi(product)}");
+                    continue;
+                }
+
+                var exitCode = _ops.UninstallMsi(product.Id);
+                if (!InstallerExitCode.IsSuccess(exitCode))
+                {
+                    var msg = InstallerExitCode.Describe("The uninstall failed", exitCode);
+                    _log.LogError("Software reconcile: {Desc} — {Msg}", desc, msg);
+                    changes.Add($"FAILED: {desc} — {msg}");
+                    failedKeys?.Add(pkgId);
                 }
                 else
                 {
                     _log.LogInformation("Software reconcile: uninstalled stale '{Pkg}'", pkgId);
-                    changes.Add(desc);
+                    changes.Add(desc + RestartNote(exitCode));
                 }
             }
             catch (Exception ex)
             {
                 _log.LogError(ex, "Software reconcile failed for '{Pkg}'", pkgId);
-                changes.Add($"FAILED: Reconcile-Uninstall {pkgId} — {ex.Message}");
+                changes.Add($"FAILED: {desc} — {ex.Message}");
+                failedKeys?.Add(pkgId);
             }
         }
         return changes;
     }
 
-    private EnforcementOutcome ApplyUninstall(string pkgId, string desc)
+    private EnforcementOutcome ApplyUninstall(
+        JsonElement directive, string pkgId, string desc, IManagedInventory inventory)
     {
-        if (!_ops.IsInstalled(pkgId))
+        var displayName = GetOptionalString(directive, "display_name");
+        if (FindInstalled(pkgId, displayName, inventory) is not { } product)
         {
+            inventory.RemoveManagedItem(ManagedCategory.Software, pkgId);
             _log.LogDebug("Software: {Pkg} not installed — skip uninstall", pkgId);
             return new EnforcementOutcome(
                 EnforcementStatus.Ok, null,
                 [$"[NO-OP] {desc} (not installed)"]);
         }
 
-        var exitCode = _ops.UninstallMsi(pkgId);
-        if (exitCode != 0)
-        {
-            var msg = $"Uninstall exited with code {exitCode}";
-            _log.LogError("Software: {Desc} — {Msg}", desc, msg);
-            return new EnforcementOutcome(
-                EnforcementStatus.Failed, msg,
-                [$"FAILED: {desc} — {msg}"]);
-        }
+        if (!product.IsMsi)
+            throw new DirectiveRefusedException(NotAnMsi(product));
 
-        _log.LogInformation("Software: {Desc} — success", desc);
+        var exitCode = _ops.UninstallMsi(product.Id);
+        if (!InstallerExitCode.IsSuccess(exitCode))
+            return ExitCodeFailure(desc, "The uninstall failed", exitCode);
+
+        inventory.RemoveManagedItem(ManagedCategory.Software, pkgId);
+        var change = desc + RestartNote(exitCode);
+        _log.LogInformation("Software: {Desc} — success", change);
         return new EnforcementOutcome(
-            EnforcementStatus.Ok, null, [desc]);
+            EnforcementStatus.Ok, null, [change]);
     }
+
+    private static string NotAnMsi(InstalledProduct product)
+        => $"{product.DisplayName} was not installed from an .msi file, and DDS can only uninstall those. "
+            + "Uninstall it by hand.";
 }

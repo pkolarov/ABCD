@@ -12,23 +12,26 @@
 //
 // Exit codes:
 //   0 — vault saved, enrollment posted to dds-node successfully
-//   1 — vault saved, but POST /v1/enroll/user failed (queue / retry later)
-//   2 — error before vault was saved (no enrollment to clean up)
+//   1 — POST /v1/enroll/user failed, and the vault entry could not be removed
+//       again (it cannot sign anybody in; retry the enrollment)
+//   2 — error; nothing was kept on this PC
 //   3 — user cancelled
 //
 // CLI:
 //   dds-enroll-user.exe --password-stdin   (only mode supported in v1)
 
 #include "EnrollmentFlow.h"
+#include "TrayCommon.h"
 #include "WebAuthnHelper.h"
-#include "DdsNodeHttpClient.h"
-#include "Configuration.h"
 #include "FileLog.h"
+#include "../DdsCommon/Base64Url.h"
+#include "../DdsCommon/EnrollArgs.h"
 
 #include <windows.h>
 #include <io.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <random>
 #include <string>
 #include <vector>
 #include <iostream>
@@ -111,57 +114,6 @@ static void EmitNdjson(const std::string& line)
 // already linked into this exe via WebAuthnHelper.cpp + DdsCommon).
 // ---------------------------------------------------------------------------
 
-static std::string VouchBase64UrlEncode(const uint8_t* data, size_t len)
-{
-    static const char table[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve((len * 4 + 2) / 3);
-    for (size_t i = 0; i < len; i += 3)
-    {
-        uint32_t n = static_cast<uint32_t>(data[i]) << 16;
-        if (i + 1 < len) n |= static_cast<uint32_t>(data[i + 1]) << 8;
-        if (i + 2 < len) n |= static_cast<uint32_t>(data[i + 2]);
-        out.push_back(table[(n >> 18) & 0x3F]);
-        out.push_back(table[(n >> 12) & 0x3F]);
-        if (i + 1 < len) out.push_back(table[(n >> 6) & 0x3F]);
-        if (i + 2 < len) out.push_back(table[n & 0x3F]);
-    }
-    for (auto& c : out) { if (c == '+') c = '-'; else if (c == '/') c = '_'; }
-    return out;
-}
-
-static std::vector<uint8_t> VouchBase64UrlDecode(const std::string& input)
-{
-    std::string b64 = input;
-    for (auto& c : b64) { if (c == '-') c = '+'; else if (c == '_') c = '/'; }
-    while (b64.size() % 4 != 0) b64.push_back('=');
-    static const int T[256] = {
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
-        52,53,54,55,56,57,58,59,60,61,-1,-1,-1, 0,-1,-1,
-        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
-        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
-        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
-        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-    };
-    std::vector<uint8_t> out;
-    out.reserve(b64.size() * 3 / 4);
-    for (size_t i = 0; i + 3 < b64.size(); i += 4)
-    {
-        int a = T[(unsigned char)b64[i]];
-        int b = T[(unsigned char)b64[i+1]];
-        int c = T[(unsigned char)b64[i+2]];
-        int d = T[(unsigned char)b64[i+3]];
-        if (a < 0 || b < 0) break;
-        out.push_back((uint8_t)((a << 2) | (b >> 4)));
-        if (c >= 0) out.push_back((uint8_t)(((b & 0xF) << 4) | (c >> 2)));
-        if (d >= 0) out.push_back((uint8_t)(((c & 3) << 6) | d));
-    }
-    return out;
-}
-
 // Save the admin credential id so later --vouch / --revoke-vouch calls
 // (and the tray agent's Approve Enrollments) can find it. Mirrors
 // SaveAdminCredentialIdToRegistry in DdsTrayAgent/AdminFlow.cpp — same
@@ -172,7 +124,7 @@ static bool SaveAdminCredentialIdToRegistry(const std::vector<uint8_t>& credId)
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\DDS\\AuthBridge", 0, NULL,
                         0, KEY_SET_VALUE, NULL, &hKey, NULL) != ERROR_SUCCESS)
         return false;
-    std::string b64 = VouchBase64UrlEncode(credId.data(), credId.size());
+    std::string b64 = dds::Base64UrlEncode(credId.data(), credId.size());
     LONG ret = RegSetValueExA(hKey, "AdminCredentialId", 0, REG_SZ,
         reinterpret_cast<const BYTE*>(b64.c_str()), (DWORD)(b64.size() + 1));
     RegCloseKey(hKey);
@@ -194,38 +146,90 @@ static bool LoadAdminCredentialIdFromRegistry(std::vector<uint8_t>& outCredId)
     RegCloseKey(hKey);
     if (ret != ERROR_SUCCESS || type != REG_SZ || bufLen == 0)
         return false;
-    outCredId = VouchBase64UrlDecode(std::string(buf));
+    outCredId = dds::Base64UrlDecode(std::string(buf));
     return !outCredId.empty();
 }
 
-static std::string VouchJsonEscape(const std::string& s)
+// Emits the error line of a failed step and returns the exit code for it.
+static int FailStep(const char* at, const std::string& message, bool cancelled = false)
 {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20) {
-                    char b[8]; sprintf_s(b, sizeof(b), "\\u%04x", c); out += b;
-                } else { out += c; }
-        }
-    }
-    return out;
+    FileLog::Writef("DdsEnrollUser: failed at %s: %s\n", at, message.c_str());
+    EmitNdjson(std::string("{\"phase\":\"error\",\"at\":\"") + at + "\",\"message\":\""
+        + dds::EscapeJson(message) + "\"}");
+    return cancelled ? 3 : 2;
 }
 
-static std::string WideToUtf8(const std::wstring& w)
+static int FailStep(const char* at, dds::UserMsg msg)
 {
-    if (w.empty()) return std::string();
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1) return std::string();
-    std::string s(static_cast<size_t>(n - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-    return s;
+    return FailStep(at, dds::NarrowUtf8(dds::UserText(msg)));
+}
+
+// The administrator of this PC touches their key for one decision. Fills
+// everything of `grant` that comes from the touch. Returns 0, or the exit code
+// after the error line.
+static int AdminTouch(HWND hwnd, CDdsConfiguration& config, CDdsNodeHttpClient& httpClient,
+                      const std::wstring& credentialIdW, dds::AdminGrantRequest& grant)
+{
+    std::vector<uint8_t> adminCredId;
+    if (!credentialIdW.empty())
+    {
+        adminCredId = dds::Base64UrlDecode(dds::NarrowUtf8(credentialIdW));
+        if (adminCredId.empty())
+            return FailStep("admin_cred", "The value of --credential-id is not a key id. "
+                                          "Leave it out to use the admin key of this PC.");
+    }
+    else if (!LoadAdminCredentialIdFromRegistry(adminCredId))
+    {
+        // No domain administrator at all needs a different next step.
+        const bool noAdminYet = httpClient.GetTrustedRootCount() == 0;
+        return FailStep("admin_cred", noAdminYet ? dds::UserMsg::NoAdminYet
+                                                 : dds::UserMsg::NoAdminKeyForTool);
+    }
+
+    DdsChallengeResult challenge = httpClient.GetAdminChallenge();
+    if (!challenge.success)
+        return FailStep("challenge", challenge.errorMessage);
+    EmitNdjson("{\"phase\":\"challenge\"}");
+
+    EmitNdjson("{\"phase\":\"touch_prompt\"}");
+    auto assertResult = CWebAuthnHelper::GetAssertionProof(
+        hwnd, config.RpId(), adminCredId, challenge.challengeB64url);
+    if (!assertResult.success)
+        return FailStep("assertion", assertResult.errorMessage,
+                        assertResult.outcome == dds::WebAuthnOutcome::Cancelled);
+    EmitNdjson("{\"phase\":\"asserted\"}");
+
+    grant.credentialId      = dds::Base64UrlEncode(adminCredId.data(), adminCredId.size());
+    grant.challengeId       = challenge.challengeId;
+    grant.authenticatorData = dds::Base64UrlEncode(assertResult.authenticatorData.data(), assertResult.authenticatorData.size());
+    grant.clientDataHash    = dds::Base64UrlEncode(assertResult.clientDataHash.data(), assertResult.clientDataHash.size());
+    grant.signature         = dds::Base64UrlEncode(assertResult.signature.data(), assertResult.signature.size());
+    return 0;
+}
+
+// Another year for the administrator whose key is on this PC.
+// NDJSON phases: start, challenge, touch_prompt, asserted,
+//   renewed{body} | error{at,message}. `body` is the answer of the node, which
+//   the console reads: the new end date and what another admin has to do.
+static int RunAdminRenewNdjson(HWND hwnd, const std::wstring& credentialIdW)
+{
+    FileLog::Write("DdsEnrollUser: admin-renew begin\n");
+    EmitNdjson("{\"phase\":\"start\"}");
+
+    CDdsConfiguration config;
+    config.Load();
+    CDdsNodeHttpClient httpClient;
+    ConnectToNode(config, httpClient);
+
+    dds::AdminGrantRequest grant;
+    if (const int rc = AdminTouch(hwnd, config, httpClient, credentialIdW, grant))
+        return rc;
+    DdsAdminRenewResult r = httpClient.PostAdminRenew(dds::AdminRenewJson(grant));
+    if (!r.success)
+        return FailStep("renew", r.errorMessage);
+    FileLog::Write("DdsEnrollUser: admin-renew OK\n");
+    EmitNdjson("{\"phase\":\"renewed\",\"body\":\"" + dds::EscapeJson(r.responseBody) + "\"}");
+    return 0;
 }
 
 // Admin-vouch a subject URN for a purpose, using the admin key on THIS
@@ -234,15 +238,15 @@ static std::string WideToUtf8(const std::wstring& w)
 // publish" button (subject = node URN, purpose = dds:policy-publisher-*).
 // NDJSON phases: start, challenge, touch_prompt, asserted,
 //   vouched{subject_urn,admin_urn,jti} | error{at,message}.
-// Returns 0 on success, 2 on error.
+// Returns 0 on success, 2 on error, 3 when the person cancelled.
 static int RunAdminVouchNdjson(HWND hwnd,
                                const std::wstring& subjectUrnW,
                                const std::wstring& purposeW,
                                const std::wstring& credentialIdW,
                                bool revoke)
 {
-    std::string subjectUrn = WideToUtf8(subjectUrnW);
-    std::string purpose    = WideToUtf8(purposeW);
+    std::string subjectUrn = dds::NarrowUtf8(subjectUrnW);
+    std::string purpose    = dds::NarrowUtf8(purposeW);
 
     FileLog::Writef("DdsEnrollUser: %s subject='%s' purpose='%s'\n",
                     revoke ? "revoke-vouch" : "vouch",
@@ -251,97 +255,38 @@ static int RunAdminVouchNdjson(HWND hwnd,
 
     CDdsConfiguration config;
     config.Load();
-    std::string rpId = config.RpId();
-
-    std::vector<uint8_t> adminCredId;
-    if (!credentialIdW.empty())
-        adminCredId = VouchBase64UrlDecode(WideToUtf8(credentialIdW));
-    else if (!LoadAdminCredentialIdFromRegistry(adminCredId))
-    {
-        EmitNdjson("{\"phase\":\"error\",\"at\":\"admin_cred\",\"message\":\"No admin key on this machine. Run Admin Setup here first, or authorize from the admin's PC.\"}");
-        return 2;
-    }
-    if (adminCredId.empty())
-    {
-        EmitNdjson("{\"phase\":\"error\",\"at\":\"admin_cred\",\"message\":\"Admin credential id is empty or invalid.\"}");
-        return 2;
-    }
-
     CDdsNodeHttpClient httpClient;
-    if (!config.ApiAddr().empty()) httpClient.SetBaseUrl(config.ApiAddr());
-    else                           httpClient.SetPort(config.DdsNodePort());
-    if (!config.HmacSecretPath().empty()) httpClient.LoadHmacSecret(config.HmacSecretPath());
+    ConnectToNode(config, httpClient);
 
-    DdsChallengeResult challenge = httpClient.GetAdminChallenge();
-    if (!challenge.success)
-    {
-        EmitNdjson("{\"phase\":\"error\",\"at\":\"challenge\",\"message\":\""
-            + VouchJsonEscape(challenge.errorMessage) + "\"}");
-        return 2;
-    }
-    EmitNdjson("{\"phase\":\"challenge\"}");
-
-    EmitNdjson("{\"phase\":\"touch_prompt\"}");
-    auto assertResult = CWebAuthnHelper::GetAssertionProof(
-        hwnd, rpId, adminCredId, challenge.challengeB64url);
-    if (!assertResult.success)
-    {
-        EmitNdjson("{\"phase\":\"error\",\"at\":\"assertion\",\"message\":\""
-            + VouchJsonEscape(assertResult.errorMessage) + "\"}");
-        return 2;
-    }
-    EmitNdjson("{\"phase\":\"asserted\"}");
-
-    std::string credIdB64   = VouchBase64UrlEncode(adminCredId.data(), adminCredId.size());
-    std::string authDataB64 = VouchBase64UrlEncode(assertResult.authenticatorData.data(), assertResult.authenticatorData.size());
-    std::string sigB64      = VouchBase64UrlEncode(assertResult.signature.data(), assertResult.signature.size());
-    std::string cdhB64      = VouchBase64UrlEncode(assertResult.clientDataHash.data(), assertResult.clientDataHash.size());
-
-    std::string vouchJson = "{";
-    vouchJson += "\"subject_urn\":\"" + VouchJsonEscape(subjectUrn) + "\",";
-    vouchJson += "\"credential_id\":\"" + credIdB64 + "\",";
-    vouchJson += "\"challenge_id\":\"" + VouchJsonEscape(challenge.challengeId) + "\",";
-    vouchJson += "\"authenticator_data\":\"" + authDataB64 + "\",";
-    vouchJson += "\"client_data_hash\":\"" + cdhB64 + "\",";
-    vouchJson += "\"signature\":\"" + sigB64 + "\",";
-    // For revoke, an empty purpose means "all vouches for the subject",
-    // encoded as JSON null so the server's Option<String> is None.
-    if (revoke && purpose.empty())
-        vouchJson += "\"purpose\":null";
-    else
-        vouchJson += "\"purpose\":\"" + VouchJsonEscape(purpose) + "\"";
-    vouchJson += "}";
+    dds::AdminGrantRequest grant;
+    grant.subjectUrn = subjectUrn;
+    grant.purpose    = purpose;
+    if (const int rc = AdminTouch(hwnd, config, httpClient, credentialIdW, grant))
+        return rc;
+    const std::string vouchJson = dds::AdminGrantJson(grant);
 
     if (revoke)
     {
         DdsAdminRevokeVouchResult r = httpClient.PostAdminRevokeVouch(vouchJson);
         if (!r.success)
-        {
-            EmitNdjson("{\"phase\":\"error\",\"at\":\"revoke\",\"message\":\""
-                + VouchJsonEscape(r.errorMessage) + "\"}");
-            return 2;
-        }
+            return FailStep("revoke", r.errorMessage);
         FileLog::Writef("DdsEnrollUser: revoke-vouch OK subject='%s'\n", subjectUrn.c_str());
         // Forward the raw response (revoked[], foreign[], demoted, published)
         // as an escaped string field the console re-parses with ConvertFrom-Json.
-        EmitNdjson("{\"phase\":\"revoked\",\"body\":\"" + VouchJsonEscape(r.responseBody) + "\"}");
+        EmitNdjson("{\"phase\":\"revoked\",\"body\":\"" + dds::EscapeJson(r.responseBody) + "\"}");
         return 0;
     }
 
     DdsAdminVouchResult vouchResult = httpClient.PostAdminVouch(vouchJson);
     if (!vouchResult.success)
-    {
-        EmitNdjson("{\"phase\":\"error\",\"at\":\"vouch\",\"message\":\""
-            + VouchJsonEscape(vouchResult.errorMessage) + "\"}");
-        return 2;
-    }
+        return FailStep("vouch", vouchResult.errorMessage);
 
     FileLog::Writef("DdsEnrollUser: vouch OK jti='%s' subject='%s' admin='%s'\n",
                     vouchResult.vouchJti.c_str(), vouchResult.subjectUrn.c_str(),
                     vouchResult.adminUrn.c_str());
-    EmitNdjson("{\"phase\":\"vouched\",\"subject_urn\":\"" + VouchJsonEscape(vouchResult.subjectUrn)
-        + "\",\"admin_urn\":\"" + VouchJsonEscape(vouchResult.adminUrn)
-        + "\",\"jti\":\"" + VouchJsonEscape(vouchResult.vouchJti) + "\"}");
+    EmitNdjson("{\"phase\":\"vouched\",\"subject_urn\":\"" + dds::EscapeJson(vouchResult.subjectUrn)
+        + "\",\"admin_urn\":\"" + dds::EscapeJson(vouchResult.adminUrn)
+        + "\",\"jti\":\"" + dds::EscapeJson(vouchResult.vouchJti) + "\"}");
     return 0;
 }
 
@@ -354,12 +299,20 @@ static int RunAdminVouchNdjson(HWND hwnd,
 // C-2 gate requires, so Admin Setup silently refused no matter how it was
 // invoked; the sentinel is now created as bootstrap's last step).
 // NDJSON phases: start, preflight_ok, touch_prompt, credential_created,
-//   admin_created{urn} | error{at,message}.
+//   admin_created{urn} | error{at,message}. When the key was accepted but could
+//   not be remembered on this PC, warning{at,message} comes before
+//   admin_created.
+// `label` is the administrator's name, for the lists people see. The label sent
+// to the node stays "admin": see IsAdminUrn.
 // Returns 0 on success, 2 on error (gate refused / MakeCredential failed /
-// POST failed).
-static int RunAdminSetupNdjson(HWND hwnd)
+// POST failed), 3 when the person cancelled.
+// `anotherAdmin` (--admin-request): the domain has an administrator already.
+// The key is kept here like the first one, but it gives no rights until that
+// administrator approves the ID.
+static int RunAdminSetupNdjson(HWND hwnd, const std::wstring& label, bool anotherAdmin)
 {
-    FileLog::Write("DdsEnrollUser: admin-setup begin\n");
+    const std::wstring displayName = dds::AdminDisplayName(label);
+    FileLog::Writef("DdsEnrollUser: admin-%s begin\n", anotherAdmin ? "request" : "setup");
     EmitNdjson("{\"phase\":\"start\"}");
 
     CDdsConfiguration config;
@@ -367,112 +320,82 @@ static int RunAdminSetupNdjson(HWND hwnd)
     std::string rpId = config.RpId();
 
     CDdsNodeHttpClient httpClient;
-    if (!config.ApiAddr().empty()) httpClient.SetBaseUrl(config.ApiAddr());
-    else                           httpClient.SetPort(config.DdsNodePort());
-    if (!config.HmacSecretPath().empty()) httpClient.LoadHmacSecret(config.HmacSecretPath());
+    ConnectToNode(config, httpClient);
 
     // Pre-flight, same as AdminFlow.cpp: refuse client-side rather than
     // burn a FIDO2 credential slot on a request guaranteed to be a 403.
-    auto info = httpClient.GetNodeInfo();
-    if (!info.success)
+    DdsNodeInfoResult info;
+    const std::wstring problem =
+        CheckNodeReady(httpClient, config, dds::UserMsg::ServiceNotRunning, info);
+    if (!problem.empty())
+        return FailStep("node_info", dds::NarrowUtf8(problem));
+    if (anotherAdmin)
     {
-        EmitNdjson("{\"phase\":\"error\",\"at\":\"node_info\",\"message\":\""
-            + VouchJsonEscape(info.errorMessage) + "\"}");
-        return 2;
+        // The node checks the rest; this spares a touch that leads nowhere.
+        if (httpClient.GetTrustedRootCount() == 0)
+            return FailStep("preflight", dds::UserMsg::NoAdminYet);
     }
-    if (!info.adminSetupAvailable)
+    else if (!info.adminSetupAvailable)
     {
-        EmitNdjson("{\"phase\":\"error\",\"at\":\"preflight\",\"message\":"
-            "\"Admin Setup is not available -- an admin already exists for "
-            "this domain, or the .bootstrap sentinel is absent.\"}");
-        return 2;
+        const dds::AdminState state =
+            dds::DetermineAdminState(false, false, httpClient.GetTrustedRootCount());
+        return FailStep("preflight", dds::NarrowUtf8(dds::AdminSetupBlockedText(state)));
     }
     EmitNdjson("{\"phase\":\"preflight_ok\"}");
 
     std::string adminLabel = "admin";
     std::vector<uint8_t> userId(adminLabel.begin(), adminLabel.end());
+    if (anotherAdmin)
+    {
+        // Its own user ID. With the one of the first administrator, the same
+        // security key or Windows Hello could replace that registration.
+        std::random_device random;
+        for (int i = 0; i < 16; ++i)
+            userId.push_back(static_cast<uint8_t>(random()));
+    }
 
     EmitNdjson("{\"phase\":\"touch_prompt\"}");
     // AUDIT-2026-06-11 #22a: register with UV=REQUIRED (mirrors
     // AdminFlow.cpp) so the admin-vouch assertion path can later succeed.
     auto makeResult = CWebAuthnHelper::MakeCredential(
-        hwnd, rpId, userId, L"DDS Administrator",
+        hwnd, rpId, userId, displayName,
         false /*no hmac-secret*/, true /*requireUserVerification*/);
     if (!makeResult.success)
-    {
-        EmitNdjson("{\"phase\":\"error\",\"at\":\"make_credential\",\"message\":\""
-            + VouchJsonEscape(makeResult.errorMessage) + "\"}");
-        return 2;
-    }
+        return FailStep("make_credential", makeResult.errorMessage,
+                        makeResult.outcome == dds::WebAuthnOutcome::Cancelled);
     EmitNdjson("{\"phase\":\"credential_created\"}");
 
-    std::string credIdB64 = VouchBase64UrlEncode(makeResult.credentialId.data(), makeResult.credentialId.size());
-    std::string attestB64 = VouchBase64UrlEncode(makeResult.attestationObject.data(), makeResult.attestationObject.size());
-    std::string cdhB64    = VouchBase64UrlEncode(makeResult.clientDataHash.data(), makeResult.clientDataHash.size());
+    std::string credIdB64 = dds::Base64UrlEncode(makeResult.credentialId.data(), makeResult.credentialId.size());
+    std::string attestB64 = dds::Base64UrlEncode(makeResult.attestationObject.data(), makeResult.attestationObject.size());
+    std::string cdhB64    = dds::Base64UrlEncode(makeResult.clientDataHash.data(), makeResult.clientDataHash.size());
 
     std::string setupJson = "{";
     setupJson += "\"label\":\"admin\",";
     setupJson += "\"credential_id\":\"" + credIdB64 + "\",";
     setupJson += "\"attestation_object_b64\":\"" + attestB64 + "\",";
     setupJson += "\"client_data_hash_b64\":\"" + cdhB64 + "\",";
-    setupJson += "\"rp_id\":\"" + VouchJsonEscape(rpId) + "\",";
-    setupJson += "\"display_name\":\"DDS Administrator\",";
+    setupJson += "\"rp_id\":\"" + dds::EscapeJson(rpId) + "\",";
+    setupJson += "\"display_name\":\"" + dds::EscapeJson(dds::NarrowUtf8(displayName)) + "\",";
     setupJson += "\"authenticator_type\":\"cross-platform\"";
     setupJson += "}";
 
-    DdsAdminSetupResult setupResult = httpClient.PostAdminSetup(setupJson);
+    DdsAdminSetupResult setupResult = httpClient.PostAdminSetup(setupJson, anotherAdmin);
     if (!setupResult.success)
-    {
-        EmitNdjson("{\"phase\":\"error\",\"at\":\"admin_setup\",\"message\":\""
-            + VouchJsonEscape(setupResult.errorMessage) + "\"}");
-        return 2;
-    }
+        return FailStep("admin_setup", setupResult.errorMessage);
 
     if (!SaveAdminCredentialIdToRegistry(makeResult.credentialId))
-        FileLog::Write("DdsEnrollUser: WARN failed to save AdminCredentialId to registry\n");
+    {
+        FileLog::Writef("DdsEnrollUser: the admin key could not be saved. To correct it, set "
+                        "HKLM\\SOFTWARE\\DDS\\AuthBridge\\AdminCredentialId (REG_SZ) to '%s'\n",
+                        dds::Base64UrlEncode(makeResult.credentialId.data(),
+                                             makeResult.credentialId.size()).c_str());
+        EmitNdjson("{\"phase\":\"warning\",\"at\":\"admin_key\",\"message\":\""
+            + dds::EscapeJson(dds::NarrowUtf8(dds::UserText(dds::UserMsg::AdminKeyNotRemembered))) + "\"}");
+    }
 
     FileLog::Writef("DdsEnrollUser: admin-setup OK adminUrn='%s'\n", setupResult.adminUrn.c_str());
-    EmitNdjson("{\"phase\":\"admin_created\",\"urn\":\"" + VouchJsonEscape(setupResult.adminUrn) + "\"}");
+    EmitNdjson("{\"phase\":\"admin_created\",\"urn\":\"" + dds::EscapeJson(setupResult.adminUrn) + "\"}");
     return 0;
-}
-
-// ---------------------------------------------------------------------------
-// Argument parsing
-// ---------------------------------------------------------------------------
-struct CliArgs
-{
-    bool         passwordStdin = false;
-    bool         newUser       = false;   // --new-user (bare enroll)
-    std::wstring label;                    // --label <username>
-    std::wstring displayName;              // --display-name "<Full Name>"
-    bool         vouch         = false;   // --vouch (admin vouch a subject+purpose)
-    bool         revokeVouch   = false;   // --revoke-vouch (admin offboard a subject)
-    bool         adminSetup    = false;   // --admin-setup (bootstrap the first admin)
-    std::wstring subjectUrn;               // --subject-urn <urn>
-    std::wstring purpose;                  // --purpose <dds:...>
-    std::wstring credentialId;             // --credential-id <b64url> (else registry)
-    bool         help          = false;
-};
-
-static CliArgs ParseArgs(int argc, wchar_t** argv)
-{
-    CliArgs args = {};
-    for (int i = 1; i < argc; ++i)
-    {
-        std::wstring a = argv[i];
-        if      (a == L"--password-stdin") args.passwordStdin = true;
-        else if (a == L"--new-user")       args.newUser = true;
-        else if (a == L"--vouch")          args.vouch = true;
-        else if (a == L"--revoke-vouch")   args.revokeVouch = true;
-        else if (a == L"--admin-setup")    args.adminSetup = true;
-        else if (a == L"--label" && i + 1 < argc)         args.label = argv[++i];
-        else if (a == L"--display-name" && i + 1 < argc)  args.displayName = argv[++i];
-        else if (a == L"--subject-urn" && i + 1 < argc)   args.subjectUrn = argv[++i];
-        else if (a == L"--purpose" && i + 1 < argc)       args.purpose = argv[++i];
-        else if (a == L"--credential-id" && i + 1 < argc) args.credentialId = argv[++i];
-        else if (a == L"--help" || a == L"-h" || a == L"/?") args.help = true;
-    }
-    return args;
 }
 
 static void PrintHelp()
@@ -510,24 +433,43 @@ static void PrintHelp()
         "      'revoked' NDJSON line whose 'body' field is the server's JSON\n"
         "      response (revoked[], foreign[], demoted, published).\n"
         "\n"
-        "  --admin-setup\n"
+        "  --admin-setup [--label <name>]\n"
         "      Bootstrap the very first admin for a freshly-created domain\n"
         "      (POST /v1/admin/setup, one touch, no existing admin needed).\n"
         "      Only succeeds once, and only while dds-node's C-2 sentinel\n"
         "      file is present; run this right after domain bootstrap.\n"
         "      Subsequent admins go through --vouch --purpose dds:admin.\n"
+        "      <name> is shown in the lists as \"<name> (DDS Administrator)\".\n"
+        "\n"
+        "  --admin-request [--label <name>]\n"
+        "      Another administrator, on a PC that has none (POST\n"
+        "      /v1/admin/request, one touch). Needs the sentinel file, like\n"
+        "      --admin-setup. It gives no rights until an administrator of the\n"
+        "      domain runs --vouch --purpose dds:admin for the ID printed here.\n"
+        "\n"
+        "  --admin-renew [--credential-id <b64url>]\n"
+        "      Another year for the administrator whose key is on this PC (POST\n"
+        "      /v1/admin/renew, one touch with PIN). Only before the registration\n"
+        "      ends. Emits a 'renewed' NDJSON line whose 'body' field is the\n"
+        "      server's JSON response.\n"
+        "\n"
+        "  An option that is not known or given twice stops the program before\n"
+        "  anything is done, and so does an ID with a quote or a control character.\n"
         "\n"
         "Usage:\n"
         "  dds-enroll-user.exe --password-stdin\n"
         "  dds-enroll-user.exe --new-user --label jsmith --display-name \"Jane Smith\"\n"
         "  dds-enroll-user.exe --vouch --subject-urn urn:vouchsafe:dds-node.abc --purpose dds:policy-publisher-windows\n"
         "  dds-enroll-user.exe --revoke-vouch --subject-urn urn:vouchsafe:jane.abc\n"
-        "  dds-enroll-user.exe --admin-setup\n"
+        "  dds-enroll-user.exe --admin-setup --label \"Jane Smith\"\n"
+        "  dds-enroll-user.exe --admin-request --label \"Sam Second\"\n"
+        "  dds-enroll-user.exe --admin-renew\n"
         "\n"
         "Exit codes:\n"
         "  0  success (enrollment posted / vouch accepted)\n"
-        "  1  (password-stdin only) vault saved, but POST failed (retry later)\n"
-        "  2  error\n"
+        "  1  (password-stdin only) the key was not registered, and its entry could\n"
+        "     not be removed from this PC again (run the enrollment again)\n"
+        "  2  error; nothing was changed\n"
         "  3  user cancelled\n";
 }
 
@@ -536,45 +478,23 @@ static void PrintHelp()
 // ---------------------------------------------------------------------------
 int wmain(int argc, wchar_t** argv)
 {
-    CliArgs args = ParseArgs(argc, argv);
-    if (args.help)
+    const dds::EnrollArgs args =
+        dds::ParseEnrollArgs(std::vector<std::wstring>(argv + (argc > 0 ? 1 : 0), argv + argc));
+    if (args.mode == dds::EnrollMode::Help)
     {
         PrintHelp();
         return 0;
     }
-    // Exactly one mode must be selected.
-    int modes = (args.passwordStdin ? 1 : 0) + (args.newUser ? 1 : 0)
-              + (args.vouch ? 1 : 0) + (args.revokeVouch ? 1 : 0)
-              + (args.adminSetup ? 1 : 0);
-    if (modes != 1)
-    {
-        std::cerr << "error: specify exactly one of --password-stdin, --new-user, --vouch, --revoke-vouch, or --admin-setup.\n\n";
-        PrintHelp();
-        return 2;
-    }
-    if (args.newUser && (args.label.empty() || args.displayName.empty()))
-    {
-        std::cerr << "error: --new-user requires --label and --display-name.\n\n";
-        PrintHelp();
-        return 2;
-    }
-    if (args.vouch && (args.subjectUrn.empty() || args.purpose.empty()))
-    {
-        std::cerr << "error: --vouch requires --subject-urn and --purpose.\n\n";
-        PrintHelp();
-        return 2;
-    }
-    // --revoke-vouch requires only a subject; an empty --purpose means
-    // "revoke every vouch this admin issued for the subject".
-    if (args.revokeVouch && args.subjectUrn.empty())
-    {
-        std::cerr << "error: --revoke-vouch requires --subject-urn.\n\n";
-        PrintHelp();
-        return 2;
-    }
 
     FileLog::Init();
     FileLog::Write("DdsEnrollUser: starting\n");
+
+    // On stdout too: the console shows what it reads there.
+    if (!args.error.empty())
+    {
+        std::cerr << "error: " << dds::NarrowUtf8(args.error) << " See --help.\n";
+        return FailStep("arguments", dds::NarrowUtf8(args.error));
+    }
 
     HWND hwnd = CreateHiddenOwner();
     // hwnd may be NULL on rare failures; the WebAuthn API handles NULL by
@@ -583,17 +503,25 @@ int wmain(int argc, wchar_t** argv)
     // Admin-vouch / revoke-vouch modes are self-contained (no
     // EnrollmentFlow machinery) — same FIDO2 UV ceremony, different
     // endpoint + response.
-    if (args.vouch || args.revokeVouch)
+    if (args.mode == dds::EnrollMode::Vouch || args.mode == dds::EnrollMode::RevokeVouch)
     {
         int rc = RunAdminVouchNdjson(hwnd, args.subjectUrn, args.purpose,
-                                     args.credentialId, args.revokeVouch);
+                                     args.credentialId, args.mode == dds::EnrollMode::RevokeVouch);
         if (hwnd) DestroyWindow(hwnd);
         return rc;
     }
 
-    if (args.adminSetup)
+    if (args.mode == dds::EnrollMode::AdminRenew)
     {
-        int rc = RunAdminSetupNdjson(hwnd);
+        int rc = RunAdminRenewNdjson(hwnd, args.credentialId);
+        if (hwnd) DestroyWindow(hwnd);
+        return rc;
+    }
+
+    if (args.mode == dds::EnrollMode::AdminSetup || args.mode == dds::EnrollMode::AdminRequest)
+    {
+        int rc = RunAdminSetupNdjson(hwnd, args.label,
+                                     args.mode == dds::EnrollMode::AdminRequest);
         if (hwnd) DestroyWindow(hwnd);
         return rc;
     }
@@ -603,7 +531,7 @@ int wmain(int argc, wchar_t** argv)
     opts.interactive = false;
     opts.onPhase     = [](const std::string& json) { EmitNdjson(json); };
 
-    if (args.newUser)
+    if (args.mode == dds::EnrollMode::NewUser)
     {
         // Bare enrollment: a brand-new person, no existing account/password.
         opts.bareEnroll          = true;
@@ -612,19 +540,10 @@ int wmain(int argc, wchar_t** argv)
     }
     else
     {
-        if (!ReadPasswordLineFromStdin(opts.presetPassword))
+        if (!ReadPasswordLineFromStdin(opts.presetPassword) || opts.presetPassword.empty())
         {
-            EmitNdjson("{\"phase\":\"error\",\"at\":\"password\","
-                       "\"message\":\"Failed to read password from stdin.\"}");
             if (hwnd) DestroyWindow(hwnd);
-            return 2;
-        }
-        if (opts.presetPassword.empty())
-        {
-            EmitNdjson("{\"phase\":\"error\",\"at\":\"password\","
-                       "\"message\":\"Empty password from stdin.\"}");
-            if (hwnd) DestroyWindow(hwnd);
-            return 2;
+            return FailStep("password", "No Windows password was given. Type your password and try again.");
         }
     }
 
@@ -638,8 +557,7 @@ int wmain(int argc, wchar_t** argv)
     if (hwnd) DestroyWindow(hwnd);
 
     if (r.success && r.serverPosted) return 0;
-    if (r.success)                   return 1; // vault OK, post failed (self-service)
-    if (r.errorPhase == "password" && r.errorMessage == "User cancelled.")
-        return 3;
+    if (r.success)                   return 1; // see EnrollmentFlowResult
+    if (r.cancelled)                 return 3;
     return 2;
 }

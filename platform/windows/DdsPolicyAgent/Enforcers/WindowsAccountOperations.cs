@@ -19,7 +19,14 @@ public sealed class WindowsAccountOperations : IAccountOperations
     {
         int result = NetUserGetInfo(null, username, 0, out var buffer);
         if (buffer != IntPtr.Zero) NetApiBufferFree(buffer);
-        return result == 0; // NERR_UserNotFound = 2221
+        // Any other error means "could not find out". Reading it as "gone"
+        // would make the agent forget an account it still has to disable.
+        return result switch
+        {
+            0 => true,
+            2221 => false, // NERR_UserNotFound
+            _ => throw new Win32Exception(result, $"NetUserGetInfo failed for '{username}'"),
+        };
     }
 
     public void CreateUser(string username, string? fullName, string? description)
@@ -54,8 +61,13 @@ public sealed class WindowsAccountOperations : IAccountOperations
             var fullNameInfo = new USER_INFO_1011 { usri1011_full_name = fullName };
             int r = NetUserSetInfo(null, username, 1011, ref fullNameInfo, out _);
             if (r != 0)
+            {
+                // A half-made account would look like one that was there
+                // before DDS on the next poll, so take it away again.
+                NetUserDel(null, username);
                 throw new Win32Exception(r,
                     $"NetUserSetInfo(1011) failed for '{username}'");
+            }
         }
     }
 

@@ -116,6 +116,7 @@ fn test_device_join_in_token() {
 #[test]
 fn test_windows_policy_roundtrip() {
     let doc = WindowsPolicyDocument {
+        published_at: None,
         policy_id: "security/password".into(),
         display_name: "Password Policy".into(),
         version: 3,
@@ -277,6 +278,7 @@ fn test_windows_policy_with_typed_bundle_roundtrip() {
     // populated. Both must survive a round-trip and the bundle must
     // come back exactly equal.
     let doc = WindowsPolicyDocument {
+        published_at: None,
         policy_id: "security/baseline".into(),
         display_name: "Workstation Baseline".into(),
         version: 7,
@@ -379,6 +381,7 @@ fn test_windows_policy_with_bundle_in_signed_token() {
     let ident = Identity::generate("policy-issuer", &mut OsRng);
     let mut payload = make_payload(&ident);
     let doc = WindowsPolicyDocument {
+        published_at: None,
         policy_id: "security/lockout".into(),
         display_name: "Account Lockout".into(),
         version: 1,
@@ -417,6 +420,7 @@ fn test_windows_policy_with_bundle_in_signed_token() {
 #[test]
 fn test_macos_policy_roundtrip() {
     let doc = MacOsPolicyDocument {
+        published_at: None,
         policy_id: "security/screensaver".into(),
         display_name: "Screensaver Lock".into(),
         version: 3,
@@ -445,6 +449,7 @@ fn test_macos_policy_roundtrip() {
                 shell: Some("/usr/bin/false".into()),
                 admin: Some(false),
                 hidden: Some(true),
+                groups: vec!["staff".into()],
             }],
             launchd: vec![LaunchdDirective {
                 label: "com.dds.policyagent".into(),
@@ -469,6 +474,7 @@ fn test_macos_policy_roundtrip() {
 fn test_macos_policy_minimal_roundtrip() {
     // Only required fields; no typed `macos` bundle.
     let doc = MacOsPolicyDocument {
+        published_at: None,
         policy_id: "security/baseline".into(),
         display_name: "Baseline".into(),
         version: 1,
@@ -495,6 +501,7 @@ fn test_macos_policy_minimal_roundtrip() {
 #[test]
 fn test_software_assignment_roundtrip() {
     let doc = SoftwareAssignment {
+        published_at: None,
         package_id: "com.example.editor".into(),
         display_name: "Example Editor".into(),
         version: "2.1.0".into(),
@@ -520,6 +527,7 @@ fn test_software_assignment_roundtrip() {
 #[test]
 fn test_software_assignment_with_authenticode_publisher_roundtrip() {
     let doc = SoftwareAssignment {
+        published_at: None,
         package_id: "com.example.editor".into(),
         display_name: "Example Editor".into(),
         version: "2.1.0".into(),
@@ -548,6 +556,7 @@ fn test_software_assignment_with_authenticode_publisher_roundtrip() {
 #[test]
 fn test_software_assignment_with_apple_publisher_roundtrip() {
     let doc = SoftwareAssignment {
+        published_at: None,
         package_id: "com.example.maceditor".into(),
         display_name: "Mac Editor".into(),
         version: "2.1.0".into(),
@@ -580,6 +589,7 @@ fn test_software_assignment_with_apple_publisher_roundtrip() {
 #[test]
 fn test_software_assignment_legacy_cbor_decodes_as_none() {
     let v1 = SoftwareAssignment {
+        published_at: None,
         package_id: "com.legacy.app".into(),
         display_name: "Legacy".into(),
         version: "1.0.0".into(),
@@ -615,6 +625,7 @@ fn test_software_assignment_legacy_enforcement_defaults_to_enforce() {
     // "enforcement" key, re-encode, and verify the round-trip.
     use ciborium::value::Value;
     let doc = SoftwareAssignment {
+        published_at: None,
         package_id: "com.legacy.pkg".into(),
         display_name: "Legacy Pkg".into(),
         version: "1.0.0".into(),
@@ -1007,6 +1018,7 @@ fn test_linux_package_directive_roundtrip() {
 #[test]
 fn test_linux_policy_with_typed_bundle_roundtrip() {
     let doc = LinuxPolicyDocument {
+        published_at: None,
         policy_id: "security/users".into(),
         display_name: "User Management".into(),
         version: 1,
@@ -1057,6 +1069,7 @@ fn test_linux_policy_backward_compat_decodes_old_shape() {
     // An L-1 document (no `linux` field) must decode under the L-2 schema
     // with `linux: None`.
     let l1_doc = LinuxPolicyDocument {
+        published_at: None,
         policy_id: "legacy/empty".into(),
         display_name: "Legacy".into(),
         version: 1,
@@ -1162,6 +1175,7 @@ fn test_sshd_policy_default_is_empty() {
 #[test]
 fn test_linux_policy_with_sysctl_and_ssh_roundtrip() {
     let doc = LinuxPolicyDocument {
+        published_at: None,
         policy_id: "security/hardening".into(),
         display_name: "Kernel and SSH Hardening".into(),
         version: 2,

@@ -21,6 +21,7 @@
 
 pub mod domain;
 pub mod fido2;
+pub mod local_node;
 pub mod types;
 
 pub use domain::{

@@ -10,6 +10,8 @@
 #include <unknwn.h>
 #include "CDdsCredential.h"
 #include "DdsBridgeClient.h"
+#include "../DdsCommon/StaleCooldown.h"
+#include "../DdsCommon/UserMessages.h"
 #include "guid.h"
 #include "helpers.h"
 #include <string.h>
@@ -22,68 +24,17 @@ extern void CPLog(const char* fmt, ...);
 // Global DDS Bridge client shared across credential instances
 static CDdsBridgeClient g_ddsBridgeClient;
 
-// AD-10 — canonical user-facing text per
-// docs/windows-ad-coexistence-spec.md §4.4. The credential provider, not
-// the bridge, owns the visible string for these IPC error codes so the
-// operator sees a consistent message even if a future bridge build trims,
-// localises, or mistranslates the inline text. Older codes (AUTH_TIMEOUT,
-// USER_CANCELLED, etc.) intentionally keep the bridge-supplied free-form
-// string — they are not part of the AD coexistence taxonomy.
-//
-// Pinned numerically so a renumbering of IPC_ERROR forces the assertion
-// pinning in test_ipc_messages.cpp to fail first, before this map drifts.
-namespace {
-
-struct DdsCanonicalErrorText
+static CREDENTIAL_PROVIDER_STATUS_ICON ToStatusIcon(dds::TileIcon icon)
 {
-    UINT32                          errorCode;
-    PCWSTR                          text;
-    CREDENTIAL_PROVIDER_STATUS_ICON icon;
-};
-
-static const DdsCanonicalErrorText s_rgDdsCanonicalErrorText[] = {
-    { 16 /* IPC_ERROR::STALE_VAULT_PASSWORD */,
-      L"Your DDS stored password may be out of date. Sign in normally with "
-      L"your Windows password, then refresh DDS from the system tray.",
-      CPSI_WARNING },
-    { 17 /* IPC_ERROR::AD_PASSWORD_CHANGE_REQUIRED */,
-      L"AD requires you to set a new password. Sign in normally to change "
-      L"it, then refresh DDS.",
-      CPSI_WARNING },
-    { 18 /* IPC_ERROR::AD_PASSWORD_EXPIRED */,
-      L"AD requires you to set a new password. Sign in normally to change "
-      L"it, then refresh DDS.",
-      CPSI_WARNING },
-    { 19 /* IPC_ERROR::PRE_ENROLLMENT_REQUIRED */,
-      L"DDS sign-in is available only after enrollment on this AD-joined "
-      L"machine.",
-      CPSI_WARNING },
-    { 20 /* IPC_ERROR::UNSUPPORTED_HOST */,
-      L"DDS sign-in is not yet supported on Entra-joined machines.",
-      CPSI_ERROR },
-    { 21 /* IPC_ERROR::ACCOUNT_NOT_FOUND */,
-      L"This DDS account no longer exists in your directory. Contact your "
-      L"administrator.",
-      CPSI_ERROR },
-};
-
-static const DdsCanonicalErrorText* FindDdsCanonicalErrorText(UINT32 errorCode)
-{
-    for (size_t i = 0; i < ARRAYSIZE(s_rgDdsCanonicalErrorText); ++i)
-    {
-        if (s_rgDdsCanonicalErrorText[i].errorCode == errorCode)
-            return &s_rgDdsCanonicalErrorText[i];
-    }
-    return nullptr;
+    return icon == dds::TileIcon::Warning ? CPSI_WARNING : CPSI_ERROR;
 }
-
-} // namespace
 
 // CDdsCredential ////////////////////////////////////////////////////////////
 
 CDdsCredential::CDdsCredential():
     _cRef(1),
     _pCredProvCredentialEvents(NULL),
+    _signingIn(0),
     _pszSubjectUrn(nullptr),
     _pszCredentialId(nullptr)
 {
@@ -190,10 +141,10 @@ HRESULT CDdsCredential::Advise(
 HRESULT CDdsCredential::UnAdvise()
 {
     OutputDebugString(L"UnAdvise()\n");
-    // If a WebAuthn call is blocked inside Windows (e.g. user unplugged the
-    // security key and is now navigating away), cancel it so the CP thread
-    // doesn't sit pinned in the platform API for up to 60s.
-    g_ddsBridgeClient.CancelCurrentWebAuthn();
+    // If the sign-in is blocked inside Windows (e.g. user unplugged the
+    // security key and is now navigating away) or waits for the bridge to read
+    // the key, cancel it so the CP thread doesn't sit there for up to 60s.
+    CancelOwnSignIn();
 
     if (_pCredProvCredentialEvents)
     {
@@ -227,12 +178,28 @@ HRESULT CDdsCredential::SetDeselected()
 {
     OutputDebugString(L"SetDeselected()\n");
     // User pressed ESC, switched to a different tile, or LogonUI tore the
-    // tile down for some other reason. If our WebAuthn call is blocked
-    // inside Windows (typical when the user unplugged the security key
-    // mid-prompt), cross-thread cancel it now so the CP thread is freed.
-    g_ddsBridgeClient.CancelCurrentWebAuthn();
+    // tile down for some other reason. If our sign-in still waits for the key,
+    // cross-thread cancel it now so the CP thread is freed.
+    CancelOwnSignIn();
 
     return S_OK;
+}
+
+// All tiles share one bridge client, so a tile only cancels a sign-in that it
+// started itself, never the one of the tile the person just switched to.
+void CDdsCredential::CancelOwnSignIn()
+{
+    if (_signingIn)
+        g_ddsBridgeClient.CancelCurrentAuth();
+}
+
+// Text for a click on a tile without a person behind it: the reason that the
+// tile already shows on its second line.
+PCWSTR CDdsCredential::NoUserText() const
+{
+    PCWSTR reason = _rgFieldStrings[SFI_USERNAME_INFO];
+    return (reason && reason[0] != L'\0') ? reason
+                                          : dds::UserText(dds::UserMsg::SignInFailed);
 }
 
 // Gets info for a particular field of a tile.
@@ -444,39 +411,49 @@ HRESULT CDdsCredential::GetSerializationDds(
 {
     OutputDebugString(L"GetSerializationDds()\n");
 
+    // Nothing says that these hold a value on entry.
+    if (ppwszOptionalStatusText)
+        *ppwszOptionalStatusText = nullptr;
+    if (pcpsiOptionalStatusIcon)
+        *pcpsiOptionalStatusIcon = CPSI_NONE;
+
     if (!_pszSubjectUrn || _pszSubjectUrn[0] == L'\0')
     {
         OutputDebugString(L"GetSerializationDds: no subject URN\n");
         if (ppwszOptionalStatusText)
-            SHStrDupW(L"DDS authenticator not connected", ppwszOptionalStatusText);
+            SHStrDupW(NoUserText(), ppwszOptionalStatusText);
         if (pcpsiOptionalStatusIcon)
             *pcpsiOptionalStatusIcon = CPSI_WARNING;
         *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
         return S_OK;
     }
 
-    // Show status while waiting for biometric
-    if (ppwszOptionalStatusText)
-        SHStrDupW(L"Authenticating via DDS...", ppwszOptionalStatusText);
-
-    // Auth via DDS Bridge Service (blocks until fingerprint/timeout)
-    PWSTR* pStatusText = ppwszOptionalStatusText;
-    auto progressCb = [pStatusText](UINT32 /*state*/, PCWSTR msg)
+    // LogonUI shows ppwszOptionalStatusText only after this function returns,
+    // so the request to touch the key goes to the tile's second line instead.
+    // AddRef: UnAdvise can release the member while we wait below.
+    ICredentialProviderCredentialEvents* pEvents = _pCredProvCredentialEvents;
+    if (pEvents)
+        pEvents->AddRef();
+    bool touchShown = false;
+    auto progressCb = [&](UINT32 state, PCWSTR msg)
     {
         OutputDebugString(L"DDS auth progress: ");
         if (msg) OutputDebugString(msg);
         OutputDebugString(L"\n");
-        if (pStatusText && msg)
+        if (state == IPC_AUTH_STATE::USER_PRESENCE && pEvents && !touchShown)
         {
-            CoTaskMemFree(*pStatusText);
-            SHStrDupW(msg, pStatusText);
+            touchShown = true;
+            pEvents->SetFieldString(this, SFI_USERNAME_INFO,
+                                    dds::UserText(dds::UserMsg::TouchNow));
         }
     };
 
+    // Auth via DDS Bridge Service (blocks until fingerprint/timeout)
+    InterlockedExchange(&_signingIn, 1);
     DdsBridgeAuthResult authResult = g_ddsBridgeClient.AuthenticateDds(
         _pszSubjectUrn,
         _pszCredentialId ? _pszCredentialId : L"",
-        L"dds.local",      // rpId
+        L"dds.local",      // rpId (the bridge uses the configured one)
         60000,             // 60 seconds — matches the bridge's AUTH_TIMEOUT_MS
                            //   (ipc_protocol.h). When CP timed out at 20s but
                            //   the bridge waited 60s, every retry within those
@@ -486,6 +463,20 @@ HRESULT CDdsCredential::GetSerializationDds(
                            //   handles fast retries cleanly.
         progressCb
     );
+    InterlockedExchange(&_signingIn, 0);
+
+    if (pEvents)
+    {
+        if (touchShown)
+            pEvents->SetFieldString(this, SFI_USERNAME_INFO,
+                                    _rgFieldStrings[SFI_USERNAME_INFO]);
+        pEvents->Release();
+    }
+
+    // The key that was touched may be a different one than the tile's.
+    _usedCredentialId = !authResult.credentialId.empty() ? authResult.credentialId
+                      : _pszCredentialId                 ? _pszCredentialId
+                                                         : L"";
 
     if (!authResult.success)
     {
@@ -514,39 +505,28 @@ HRESULT CDdsCredential::GetSerializationDds(
         // the documented signal for "user is done with this tile, no
         // credential supplied" and matches what pressing Cancel on a
         // standard CP tile produces.
-        if (authResult.errorCode == 5 /* IPC_ERROR::USER_CANCELLED */)
+        if (authResult.errorCode == IPC_ERROR::USER_CANCELLED)
         {
-            if (ppwszOptionalStatusText)
-            {
-                CoTaskMemFree(*ppwszOptionalStatusText);
-                *ppwszOptionalStatusText = nullptr;
-            }
-            if (pcpsiOptionalStatusIcon)
-                *pcpsiOptionalStatusIcon = CPSI_NONE;
             *pcpgsr = CPGSR_NO_CREDENTIAL_FINISHED;
             return S_OK;
         }
 
-        // AD-10 — map AD-coexistence IPC error codes to the canonical §4.4
-        // status text and icon owned by the credential provider. Codes
-        // outside the taxonomy fall back to the bridge-supplied message
-        // and the generic CPSI_ERROR icon (existing behaviour).
-        const DdsCanonicalErrorText* canonical =
-            FindDdsCanonicalErrorText(authResult.errorCode);
-        PCWSTR statusText = canonical ? canonical->text
+        // AD-10 — for the AD-coexistence IPC error codes the text and icon are
+        // fixed (docs/windows-ad-coexistence-spec.md §4.4, UserMessages.h), so
+        // the person sees the same sentence whatever build the bridge is.
+        // Other codes show the bridge's message and the generic icon.
+        const dds::TileText* canonical = dds::FindTileText(authResult.errorCode);
+        PCWSTR statusText = canonical ? dds::UserText(canonical->msg)
                                       : authResult.errorMessage.c_str();
         CREDENTIAL_PROVIDER_STATUS_ICON statusIcon =
-            canonical ? canonical->icon : CPSI_ERROR;
+            canonical ? ToStatusIcon(canonical->icon) : CPSI_ERROR;
 
         if (ppwszOptionalStatusText)
-        {
-            CoTaskMemFree(*ppwszOptionalStatusText);
             SHStrDupW(
                 (statusText && statusText[0] != L'\0')
                     ? statusText
-                    : L"DDS sign-in failed",
+                    : dds::UserText(dds::UserMsg::SignInFailed),
                 ppwszOptionalStatusText);
-        }
         if (pcpsiOptionalStatusIcon)
             *pcpsiOptionalStatusIcon = statusIcon;
         *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
@@ -610,10 +590,7 @@ HRESULT CDdsCredential::GetSerializationDds(
                     *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
 
                     if (ppwszOptionalStatusText)
-                    {
-                        CoTaskMemFree(*ppwszOptionalStatusText);
                         SHStrDupW(L"Authenticating...", ppwszOptionalStatusText);
-                    }
                 }
             }
         }
@@ -651,7 +628,7 @@ HRESULT CDdsCredential::GetSerializationBridge(
     {
         OutputDebugString(L"GetSerializationBridge: no subject URN\n");
         if (ppwszOptionalStatusText)
-            SHStrDupW(L"DDS authenticator not connected", ppwszOptionalStatusText);
+            SHStrDupW(NoUserText(), ppwszOptionalStatusText);
         if (pcpsiOptionalStatusIcon)
             *pcpsiOptionalStatusIcon = CPSI_WARNING;
         *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
@@ -793,38 +770,10 @@ struct REPORT_RESULT_STATUS_INFO
     CREDENTIAL_PROVIDER_STATUS_ICON cpsi;
 };
 
-// AD-14 — STATUS_PASSWORD_MUST_CHANGE / STATUS_PASSWORD_EXPIRED are not in
-// the ntstatus.h shipped with most SDKs as plain identifiers, so use the
-// numeric constants directly (the spec also pins them in §4.4).
-#ifndef STATUS_PASSWORD_MUST_CHANGE
-#define STATUS_PASSWORD_MUST_CHANGE ((NTSTATUS)0xC0000224L)
-#endif
-#ifndef STATUS_PASSWORD_EXPIRED
-#define STATUS_PASSWORD_EXPIRED     ((NTSTATUS)0xC0000071L)
-#endif
-
 static const REPORT_RESULT_STATUS_INFO s_rgLogonStatusInfo[] =
 {
-    // AD-14 — stale-vault / AD password recovery text. Distinguishing the
-    // three NTSTATUSes matters because the default Windows UX collapses
-    // them, leaving the operator unsure whether the issue is in DDS or AD.
-    { STATUS_LOGON_FAILURE, STATUS_SUCCESS,
-      const_cast<PWSTR>(
-          L"Your DDS stored password may be out of date. Sign in normally "
-          L"with your Windows password, then refresh DDS from the system tray."),
-      CPSI_WARNING, },
-    { STATUS_PASSWORD_MUST_CHANGE, STATUS_SUCCESS,
-      const_cast<PWSTR>(
-          L"AD requires you to set a new password. Sign in normally to change "
-          L"it, then refresh DDS."),
-      CPSI_WARNING, },
-    { STATUS_PASSWORD_EXPIRED, STATUS_SUCCESS,
-      const_cast<PWSTR>(
-          L"AD requires you to set a new password. Sign in normally to change "
-          L"it, then refresh DDS."),
-      CPSI_WARNING, },
     { STATUS_ACCOUNT_RESTRICTION, STATUS_ACCOUNT_DISABLED,
-      const_cast<PWSTR>(L"The account is disabled."), CPSI_WARNING },
+      const_cast<PWSTR>(L"The account is disabled. Ask your administrator."), CPSI_WARNING },
 };
 
 // ReportResult is completely optional.  Its purpose is to allow a credential to customize the string
@@ -846,26 +795,28 @@ HRESULT CDdsCredential::ReportResult(
     swprintf_s(buffer, 512, L"ntsSubstatus: 0x%X\n", ntsSubstatus);
     OutputDebugString(buffer);
 
-    if (ppwszOptionalStatusText != nullptr && *ppwszOptionalStatusText != nullptr) {
-        swprintf_s(buffer, 512, L"OptionalStatusText: %ls\n", *ppwszOptionalStatusText);
-        OutputDebugString(buffer);
-    }
-
     *ppwszOptionalStatusText = NULL;
     *pcpsiOptionalStatusIcon = CPSI_NONE;
 
     // AD-14 — report stale-password NTSTATUSes back to the Auth Bridge so
     // it can install a 15-min cooldown for this credential. Fire-and-forget;
     // we never block the logon flow on the report. The credential_id is the
-    // one bound to this CDdsCredential instance — it's the credential we
-    // just serialized via GetSerializationDds.
-    if (_pszCredentialId != nullptr && _pszCredentialId[0] != L'\0' &&
-        (ntsStatus == STATUS_LOGON_FAILURE ||
-         ntsStatus == STATUS_PASSWORD_MUST_CHANGE ||
-         ntsStatus == STATUS_PASSWORD_EXPIRED))
+    // one whose password we just serialized via GetSerializationDds.
+    const UINT32 staleError = dds::NtStatusToStaleError(static_cast<int32_t>(ntsStatus));
+    if (staleError != IPC_ERROR::SUCCESS && !_usedCredentialId.empty())
     {
-        g_ddsBridgeClient.ReportLogonResult(_pszCredentialId,
+        g_ddsBridgeClient.ReportLogonResult(_usedCredentialId.c_str(),
             static_cast<INT32>(ntsStatus));
+    }
+
+    // AD-14 — stale-vault / AD password recovery text. Distinguishing the
+    // three NTSTATUSes matters because the default Windows UX collapses
+    // them, leaving the operator unsure whether the issue is in DDS or AD.
+    if (const dds::TileText* t = ntsSubstatus == STATUS_SUCCESS ? dds::FindTileText(staleError)
+                                                               : nullptr)
+    {
+        if (SUCCEEDED(SHStrDupW(dds::UserText(t->msg), ppwszOptionalStatusText)))
+            *pcpsiOptionalStatusIcon = ToStatusIcon(t->icon);
     }
 
     DWORD dwStatusInfo = (DWORD)-1;

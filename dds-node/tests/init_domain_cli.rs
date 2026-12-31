@@ -8,7 +8,9 @@
 //!  - --name is required
 //!  - --dir is required
 //!  - --dir is created if it does not yet exist
-//!  - Idempotent: re-running in same dir overwrites (no error)
+//!  - An existing domain is never overwritten; a failed run leaves nothing
+
+mod cli_support;
 
 use std::process::{Command, Stdio};
 
@@ -84,6 +86,9 @@ fn init_domain_hybrid_stdout_reports_fields() {
         stdout.contains("v2 hybrid"),
         "hybrid scheme line; got: {stdout}"
     );
+    // The whole key has 3,904 characters; domain.toml has it.
+    let longest = stdout.lines().map(str::len).max().unwrap();
+    assert!(longest < 300, "{longest}: {stdout}");
 }
 
 #[test]
@@ -231,4 +236,101 @@ fn init_domain_creates_dir_if_absent() {
         .unwrap();
     assert!(status.success(), "init-domain should create missing --dir");
     assert!(dom.join("domain.toml").exists());
+}
+
+#[test]
+fn init_domain_refuses_existing_domain() {
+    use cli_support::*;
+    let lab = Lab::new();
+    let dir = lab.domain("dom", "acme.test", "");
+    let (key, file) = (dir.join("domain_key.bin"), dir.join("domain.toml"));
+    let before = (std::fs::read(&key).unwrap(), std::fs::read(&file).unwrap());
+    let args = ["init-domain", "--name", "new.test", "--dir", s(&dir)];
+    let refused = format!(
+        "{} already contains a domain. Creating a new one here would permanently destroy its \
+         signing key. Choose an empty directory, or move domain_key.bin and domain.toml \
+         somewhere safe first.",
+        dir.display()
+    );
+    assert_eq!(run(&args).error(1), refused);
+    let after = (std::fs::read(&key).unwrap(), std::fs::read(&file).unwrap());
+    assert_eq!(before, after);
+
+    // One of the two files is enough: the key alone is the domain.
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(run(&args).error(1), refused);
+    assert_eq!(std::fs::read(&key).unwrap(), before.0);
+    assert!(!file.exists());
+}
+
+#[cfg(not(feature = "fido2"))]
+#[test]
+fn init_domain_fido2_failure_leaves_no_files() {
+    use cli_support::*;
+    let lab = Lab::new();
+    let dir = lab.path("dom");
+    let args = [
+        "init-domain",
+        "--fido2",
+        "--name",
+        "x.test",
+        "--dir",
+        s(&dir),
+    ];
+    assert_eq!(
+        run(&args).error(1),
+        "This dds-node was built without security key support. Use the official package, \
+         or leave out --fido2 and set DDS_DOMAIN_PASSPHRASE."
+    );
+    assert!(!dir.exists());
+    // So the next attempt is not refused as an existing domain.
+    lab.domain("dom", "x.test", "");
+}
+
+#[test]
+fn a_failed_init_domain_leaves_no_files() {
+    use cli_support::*;
+    let lab = Lab::new();
+    let dir = lab.path("dom");
+    let args = ["init-domain", "--name", "x.test", "--dir", s(&dir)];
+    // Fails when the key is saved: encryption is demanded, but there is no
+    // passphrase.
+    let error = run_env(&args, &[("DDS_REQUIRE_ENCRYPTED_KEYS", "1")]).error(1);
+    assert!(error.ends_with(". Nothing was created."), "{error}");
+    assert!(!dir.exists());
+
+    // A directory that was there stays, with everything in it.
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("init-domain.out"), "").unwrap();
+    run_env(&args, &[("DDS_REQUIRE_ENCRYPTED_KEYS", "1")]).error(1);
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["init-domain.out"]);
+    run(&args).ok();
+}
+
+#[test]
+fn init_domain_reports_missing_protection() {
+    use cli_support::*;
+    let lab = Lab::new();
+    let made = |dir: &str, passphrase: &str| {
+        let args = [
+            "init-domain",
+            "--name",
+            "x.test",
+            "--dir",
+            s(&lab.path(dir)),
+        ]
+        .map(str::to_string);
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let out = run_env(&args, &[("DDS_DOMAIN_PASSPHRASE", passphrase)]).ok();
+        value(&out.stdout, "protection:")
+    };
+    assert_eq!(
+        made("open", ""),
+        "NONE - anyone who copies domain_key.bin controls this domain"
+    );
+    assert!(made("closed", "secret").starts_with("passphrase"));
 }

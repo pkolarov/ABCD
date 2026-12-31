@@ -1,35 +1,37 @@
-# Debian L-1 Package Smoke
+# Debian Package Smoke
 
-This runbook validates the Debian package path for the Linux L-1 runtime.
+Builds the `dds-linux` package on Debian or Ubuntu, installs it, and starts a
+domain with it. For a fresh Ubuntu build machine start with
+[UBUNTU.md](UBUNTU.md). Released packages are attached to each GitHub release;
+with one of those start at [Install](#install).
 
-## Build Inputs
+## Build
 
-Build Linux binaries on Debian, Ubuntu, or a compatible builder:
+You need Rust 1.85 or newer, the .NET 9 SDK and `libudev-dev`.
 
 ```sh
-cargo build -p dds-node -p dds-cli --release
+cargo build --release -p dds-node -p dds-cli -p dds-fido2-cli \
+  --features dds-node/fido2
+target/release/dds-node --version     # must say: security keys: yes
+
 dotnet publish platform/linux/DdsPolicyAgent/DdsPolicyAgent.Linux.csproj \
   -c Release \
   -r linux-arm64 \
   --self-contained true \
   /p:UseAppHost=true \
   -o artifacts/debian-arm64/DdsPolicyAgent.Linux
-```
 
-Use `linux-x64` and Debian architecture `amd64` for x86_64 hosts.
-
-## Build Package
-
-```sh
 platform/linux/packaging/debian/build-deb.sh \
   --version 0.1.0 \
   --arch arm64 \
   --node target/release/dds-node \
-  --cli target/release/dds-cli \
+  --cli target/release/dds \
+  --fido2 target/release/dds-fido2 \
   --agent-dir artifacts/debian-arm64/DdsPolicyAgent.Linux
 ```
 
-The output lands under `platform/linux/packaging/debian/dist/`.
+Use `linux-x64` and `--arch amd64` on x86_64. The package lands in
+`platform/linux/packaging/debian/dist/`.
 
 ## Install
 
@@ -37,37 +39,38 @@ The output lands under `platform/linux/packaging/debian/dist/`.
 sudo apt install ./platform/linux/packaging/debian/dist/dds-linux_0.1.0_arm64.deb
 ```
 
-The package creates state directories but does not start services. Configure the
-node first:
+Nothing is started yet. The output names the next command.
+
+## First machine
 
 ```sh
-sudo cp /usr/share/doc/dds-linux/examples/node.anchor.toml /var/lib/dds/dds.toml
-sudo editor /var/lib/dds/dds.toml
-sudo install -m 0600 admission.cbor /var/lib/dds/node/admission.cbor
+sudo dds-bootstrap-domain
 ```
 
-Start the anchor:
+It creates the domain, starts `dds-node` and the policy agent, and offers to
+create the first admin. Then:
 
 ```sh
-sudo systemctl enable --now dds-node.service
-sudo systemctl status dds-node.service
+sudo dds-status                 # node=active, policy-agent=active, READY
+sudo dds-verify-replication     # Replication: OK
 ```
 
-Check the local API:
+## Second machine
+
+Copy `/var/lib/dds/provision.dds` from the first machine and run on the second:
 
 ```sh
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/readyz
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/status
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/node/info
+sudo dds-node provision ./provision.dds
+sudo dds-verify-replication     # 1 connected, 1 admitted; Replication: OK
 ```
 
-Configure and start the no-op policy agent:
+## Checks
 
-```sh
-sudo cp /usr/share/doc/dds-linux/examples/policy-agent.json /etc/dds/policy-agent.json
-sudo editor /etc/dds/policy-agent.json
-sudo systemctl enable --now dds-policy-agent.service
-sudo systemctl status dds-policy-agent.service
-```
-
-Restart `dds-node` and confirm the peer ID in `/v1/status` stays unchanged.
+- `sudo systemctl restart dds-node`, then `sudo dds-status`: the peer id is the
+  same as before.
+- `sudo dds-user`: enrol a person and approve them in the same run.
+- `sudo dds-account`: create an account. Within two minutes `sudo dds-status`
+  lists the policy as applied and `id <name>` finds the account.
+- Install a package with a higher version: it prints
+  `DDS updated to <version> and restarted.`
+- `sudo apt remove dds-linux` keeps `/var/lib/dds/node`.

@@ -6,49 +6,54 @@ using DDS.PolicyAgent.Config;
 using DDS.PolicyAgent.Enforcers;
 using DDS.PolicyAgent.HostState;
 using DDS.PolicyAgent.State;
+using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
 
+// Check the settings first. A wrong one used to end in a page of
+// dependency-injection stack trace.
+var isWindowsService = WindowsServiceHelpers.IsWindowsService();
+var configPath = StartupCheck.ResolveConfigPath(args, isWindowsService);
+if (StartupCheck.CheckFile(configPath) is { } fileProblem)
+{
+    StartupCheck.Report(fileProblem, isWindowsService);
+    return StartupCheck.ConfigErrorExitCode;
+}
+
 var builder = Host.CreateApplicationBuilder(args);
+
+if (StartupCheck.Check(builder.Configuration, configPath) is { } problem)
+{
+    StartupCheck.Report(problem, isWindowsService);
+    return StartupCheck.ConfigErrorExitCode;
+}
+
+// HttpClient logs several lines per request; at one poll a minute they
+// bury everything else.
+builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);
 
 // Bind configuration
 builder.Services.Configure<AgentConfig>(
     builder.Configuration.GetSection(AgentConfig.SectionName));
+builder.Services.PostConfigure<AgentConfig>(cfg => cfg.ConfigPath = configPath);
 
 // Register the applied-state store (singleton — one file on disk).
 builder.Services.AddSingleton<IAppliedStateStore>(sp =>
 {
     var cfg = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<AgentConfig>>().Value;
-    return new AppliedStateStore(cfg.StateDir);
+    return new AppliedStateStore(
+        cfg.ResolveStateDir(), sp.GetRequiredService<ILogger<AppliedStateStore>>());
 });
 
 // **H-2 (security review)**: build the envelope verifier from the
-// pinned node pubkey. Fail fast at startup if the pubkey is missing
-// or malformed — a SYSTEM agent must not run with an unauthenticated
-// localhost channel.
+// pinned node pubkey. StartupCheck has already refused to start when the
+// pubkey or the device URN is missing or malformed — a SYSTEM agent must
+// not run with an unauthenticated localhost channel. The verifier's own
+// checks stay as the second gate.
 builder.Services.AddSingleton<EnvelopeVerifier>(sp =>
 {
     var cfg = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<AgentConfig>>().Value;
-    if (string.IsNullOrWhiteSpace(cfg.PinnedNodePubkeyB64))
-    {
-        throw new InvalidOperationException(
-            "DdsPolicyAgent:PinnedNodePubkeyB64 is not configured. "
-            + "Pin the dds-node public key at install time (see H-2 in the security review).");
-    }
-    byte[] pubkey;
-    try { pubkey = Convert.FromBase64String(cfg.PinnedNodePubkeyB64); }
-    catch (FormatException e)
-    {
-        throw new InvalidOperationException(
-            "DdsPolicyAgent:PinnedNodePubkeyB64 is not valid base64", e);
-    }
-    if (pubkey.Length != 32)
-        throw new InvalidOperationException(
-            "DdsPolicyAgent:PinnedNodePubkeyB64 must decode to 32 bytes");
-    if (string.IsNullOrWhiteSpace(cfg.DeviceUrn))
-        throw new InvalidOperationException(
-            "DdsPolicyAgent:DeviceUrn is required for envelope verification");
     return new EnvelopeVerifier(
-        pubkey, cfg.DeviceUrn,
+        Convert.FromBase64String(cfg.PinnedNodePubkeyB64), cfg.DeviceUrn,
         TimeSpan.FromSeconds(cfg.EnvelopeMaxClockSkewSeconds));
 });
 
@@ -176,3 +181,4 @@ if (OperatingSystem.IsWindows())
 
 var host = builder.Build();
 host.Run();
+return 0;

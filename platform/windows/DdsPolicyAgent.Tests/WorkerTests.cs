@@ -168,7 +168,8 @@ public class WorkerTests
         // have fired in the cycle that ran before cancellation.
         await client.Received(1).ReportAppliedAsync(
             Arg.Is<AppliedReport>(r => r.TargetId == "_host_state"
-                                       && r.Status == "unsupported"
+                                       && r.Status == "skipped"
+                                       && r.Error!.StartsWith("This PC is joined to Microsoft Entra ID only.")
                                        && r.Reason == AppliedReason.UnsupportedEntra),
             Arg.Any<CancellationToken>());
     }
@@ -1017,6 +1018,7 @@ public class WorkerTests
         // skips unchanged items before reaching the enforcement-mode dispatch.
         var stateStore = Substitute.For<IAppliedStateStore>();
         stateStore.HasChanged(Arg.Any<string>(), Arg.Any<string>()).Returns(true);
+        stateStore.Load().Returns(new AppliedState());
         stateStore.GetManagedItems(Arg.Any<string>())
             .Returns(_ => (IReadOnlySet<string>)new HashSet<string>());
 

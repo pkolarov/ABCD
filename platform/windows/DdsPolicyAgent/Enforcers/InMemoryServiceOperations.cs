@@ -14,6 +14,9 @@ public sealed class InMemoryServiceOperations : IServiceOperations
         public string StartType { get; set; } = "Automatic";
         public string RunState { get; set; } = "Stopped";
         public string? DisplayName { get; set; }
+
+        /// <summary>Some Windows services cannot be stopped while running.</summary>
+        public bool CanStop { get; set; } = true;
     }
 
     private readonly Dictionary<string, ServiceState> _services =
@@ -83,7 +86,8 @@ public sealed class InMemoryServiceOperations : IServiceOperations
         {
             if (!_services.TryGetValue(name, out var s))
                 throw new InvalidOperationException($"Service '{name}' does not exist");
-            s.RunState = "Stopped";
+            if (s.CanStop)
+                s.RunState = "Stopped";
         }
     }
 

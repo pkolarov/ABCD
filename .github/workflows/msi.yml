@@ -174,10 +174,8 @@ jobs:
         # "Error: --fido2 requires dds-node built with --features fido2"
         # / "domain key is FIDO2-protected but dds-node was built without
         # --features fido2". Mirrors platform/windows/installer/Build-Msi.ps1.
-        # Package-scoped form is required because dds-cli has no `fido2`
-        # feature; plain `--features fido2` would fail the multi-package
-        # build.
-        run: cargo build --package dds-node --package dds-cli --features dds-node/fido2 --target ${{ matrix.rust_target }} --release
+        # dds-cli needs it too: `dds export` opens the domain key.
+        run: cargo build --package dds-node --package dds-cli --features dds-node/fido2,dds-cli/fido2 --target ${{ matrix.rust_target }} --release
 
       # ── C++ native ──────────────────────────────────────────────
       - name: Add MSBuild to PATH
@@ -206,6 +204,12 @@ jobs:
           -p:PublishSingleFile=true
           -p:IncludeNativeLibrariesForSelfExtract=true
           --output stage\dotnet
+
+      # ── PowerShell scripts ───────────────────────────────────────
+      # On Windows PowerShell 5.1, which is what runs them on a customer PC.
+      - name: Check and test the PowerShell scripts
+        shell: powershell
+        run: platform\windows\installer\Test-Scripts.ps1
 
       # ── Stage binaries ───────────────────────────────────────────
       - name: Stage binaries
@@ -402,7 +406,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that CI passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/require-green-ci.sh
+
       - name: Download all MSI artifacts
         uses: actions/download-artifact@v4
         with:

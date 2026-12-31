@@ -62,15 +62,6 @@ public:
         _In_ DWORD payloadLen
     );
 
-    // Send an async notification to a specific client (e.g., AUTH_PROGRESS).
-    BOOL SendNotification(
-        _In_ IPC_CLIENT_CONTEXT* pClientCtx,
-        _In_ UINT16 notificationType,
-        _In_ UINT32 seqId,
-        _In_reads_bytes_opt_(payloadLen) const BYTE* pPayload,
-        _In_ DWORD payloadLen
-    );
-
     // AUDIT-2026-06-11 #17: identity-checked send. The pClientCtx pointer
     // aliases a recyclable slot in m_clients[]; a long-running worker that
     // retained it across a wait could deliver a response (e.g. a decrypted

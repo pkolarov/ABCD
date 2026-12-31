@@ -114,11 +114,12 @@ pub enum P2pIdentityError {
 impl std::fmt::Display for P2pIdentityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            P2pIdentityError::Io(e) => write!(f, "io: {e}"),
-            P2pIdentityError::Cbor(e) => write!(f, "cbor: {e}"),
-            P2pIdentityError::Format(e) => write!(f, "format: {e}"),
-            P2pIdentityError::Crypto(e) => write!(f, "crypto: {e}"),
-            P2pIdentityError::Libp2p(e) => write!(f, "libp2p: {e}"),
+            P2pIdentityError::Io(e) | P2pIdentityError::Crypto(e) => write!(f, "{e}"),
+            // The inner text is a decoder dump; it helps nobody at a prompt.
+            P2pIdentityError::Cbor(_) => write!(f, "the file is damaged or incomplete"),
+            P2pIdentityError::Format(e) | P2pIdentityError::Libp2p(e) => {
+                write!(f, "the file is damaged ({e})")
+            }
         }
     }
 }
@@ -318,7 +319,8 @@ fn read_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 pub fn load(path: &Path) -> Result<Keypair, P2pIdentityError> {
-    let bytes = read_no_follow(path).map_err(|e| P2pIdentityError::Io(e.to_string()))?;
+    let bytes =
+        read_no_follow(path).map_err(|e| P2pIdentityError::Io(crate::config::io_reason(&e)))?;
     let value: CborValue =
         ciborium::from_reader(&bytes[..]).map_err(|e| P2pIdentityError::Cbor(e.to_string()))?;
     let map = value
@@ -353,11 +355,12 @@ pub fn load(path: &Path) -> Result<Keypair, P2pIdentityError> {
         Some(v) if v == VERSION_PLAIN as i64 => key_field,
         Some(v) if v == VERSION_ENCRYPTED as i64 || v == VERSION_ENCRYPTED_V3 as i64 => {
             // H-9 hygiene: passphrase wiped on drop.
-            let pass = Zeroizing::new(std::env::var(PASSPHRASE_ENV).map_err(|_| {
-                P2pIdentityError::Crypto(format!(
-                    "p2p key is encrypted but {PASSPHRASE_ENV} is not set"
-                ))
-            })?);
+            let pass =
+                Zeroizing::new(crate::identity_store::passphrase_from_env().ok_or_else(|| {
+                    P2pIdentityError::Crypto(format!(
+                        "it is encrypted, but {PASSPHRASE_ENV} is not set"
+                    ))
+                })?);
             let salt = salt.ok_or_else(|| P2pIdentityError::Format("missing salt".into()))?;
             let nonce = nonce.ok_or_else(|| P2pIdentityError::Format("missing nonce".into()))?;
             let params = if v == VERSION_ENCRYPTED as i64 {
@@ -380,7 +383,9 @@ pub fn load(path: &Path) -> Result<Keypair, P2pIdentityError> {
             let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
             let pt = cipher
                 .decrypt(Nonce::from_slice(&nonce), key_field.as_ref())
-                .map_err(|e| P2pIdentityError::Crypto(format!("decrypt: {e}")))?;
+                .map_err(|_| {
+                    P2pIdentityError::Crypto(crate::identity_store::WRONG_PASSPHRASE.into())
+                })?;
             key.zeroize();
             pt
         }
@@ -405,15 +410,15 @@ pub fn load(path: &Path) -> Result<Keypair, P2pIdentityError> {
             Ok(()) => {
                 tracing::info!(
                     path = %path.display(),
-                    "M-10: p2p keypair rewrapped v=2 -> v=3 Argon2id (m=64MiB, t=3, p=4)"
+                    "node network key file moved to the stronger passphrase protection"
                 );
             }
             Err(e) => {
                 tracing::warn!(
                     path = %path.display(),
                     error = %e,
-                    "M-10: v=2 decrypt succeeded but lazy rewrap failed; \
-                     keypair will be used but remains on v=2 on disk"
+                    "could not move the node network key file to the stronger \
+                     passphrase protection; the old file stays in use"
                 );
             }
         }
@@ -428,7 +433,8 @@ pub fn load(path: &Path) -> Result<Keypair, P2pIdentityError> {
 /// before re-saving it under a new one.  M-10 lazy-rewrap is skipped
 /// intentionally — the caller will call [`save`] immediately after.
 pub fn load_with_passphrase(path: &Path, pass: Option<&str>) -> Result<Keypair, P2pIdentityError> {
-    let bytes = read_no_follow(path).map_err(|e| P2pIdentityError::Io(e.to_string()))?;
+    let bytes =
+        read_no_follow(path).map_err(|e| P2pIdentityError::Io(crate::config::io_reason(&e)))?;
     let value: CborValue =
         ciborium::from_reader(&bytes[..]).map_err(|e| P2pIdentityError::Cbor(e.to_string()))?;
     let map = value
@@ -463,10 +469,11 @@ pub fn load_with_passphrase(path: &Path, pass: Option<&str>) -> Result<Keypair, 
         Some(v) if v == VERSION_ENCRYPTED as i64 || v == VERSION_ENCRYPTED_V3 as i64 => {
             let pass = Zeroizing::new(
                 pass.ok_or_else(|| {
-                    P2pIdentityError::Crypto(format!(
-                        "p2p key is encrypted but no passphrase was supplied \
-                     (set {PASSPHRASE_ENV} or use DDS_NODE_PASSPHRASE_OLD)"
-                    ))
+                    P2pIdentityError::Crypto(
+                        "it is encrypted, but no passphrase was given. \
+                         Set DDS_NODE_PASSPHRASE_OLD to the current passphrase"
+                            .into(),
+                    )
                 })?
                 .to_owned(),
             );
@@ -491,7 +498,9 @@ pub fn load_with_passphrase(path: &Path, pass: Option<&str>) -> Result<Keypair, 
             let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
             let pt = cipher
                 .decrypt(Nonce::from_slice(&nonce), key_field.as_ref())
-                .map_err(|e| P2pIdentityError::Crypto(format!("decrypt: {e}")))?;
+                .map_err(|_| {
+                    P2pIdentityError::Crypto(crate::identity_store::WRONG_PASSPHRASE.into())
+                })?;
             key.zeroize();
             pt
         }

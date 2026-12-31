@@ -20,8 +20,13 @@
 namespace PasswordChangeMonitor
 {
     // Register WTS session notifications and start the poll timer.
-    // Safe to call once after the tray window is created.
-    void Start(HWND hwnd);
+    // Safe to call once after the tray window is created. `refresh` runs
+    // "Refresh Stored Password" for the signed-in person, elevated when needed.
+    void Start(HWND hwnd, void (*refresh)(HWND hwnd));
+
+    // The signed-in person's current password is stored now: do not ask about
+    // it any more.
+    void PasswordSaved();
 
     // Unregister and stop. Call from WM_DESTROY.
     void Stop(HWND hwnd);

@@ -428,7 +428,8 @@ Design:
 Policy and software attestations are only admitted into the trust
 graph when the issuer chains back to a trusted root with the
 matching publisher-capability vouch: `dds:policy-publisher-windows`,
-`dds:policy-publisher-macos`, or `dds:software-publisher`. The
+`dds:policy-publisher-macos`, `dds:policy-publisher-linux`, or
+`dds:software-publisher`. The
 filter (`publisher_capability_ok` in `dds-node/src/node.rs`) runs
 both on gossip ingest and again on the serve side of
 `list_applicable_*`. Unauthorised attestations never land in the
@@ -440,7 +441,7 @@ The local HTTP API's `api_addr` dispatches on scheme:
 
 | Scheme | Transport | Peer cred |
 |---|---|---|
-| `127.0.0.1:<port>` | loopback TCP (legacy; Linux/macOS dev default) | none — `CallerIdentity::Anonymous` |
+| `127.0.0.1:<port>` | loopback TCP (legacy; when `api_addr` is not set) | none — `CallerIdentity::Anonymous`, refused on admin endpoints unless `trust_loopback_tcp_admin = true` |
 | `unix:/path` | Unix domain socket | `SO_PEERCRED` / `getpeereid` → `CallerIdentity::Uds { uid, gid, pid }` |
 | `pipe:<name>` | Windows named pipe (Windows MSI default since A-2) | `GetNamedPipeClientProcessId` + `OpenProcessToken` + `GetTokenInformation(TokenUser)` → `CallerIdentity::Pipe { sid, pid }` |
 
@@ -448,9 +449,11 @@ Admin endpoints (`/v1/enroll/*`, `/v1/admin/*`, `/v1/enrolled-users`,
 `/v1/audit/entries`) run through `require_admin_middleware`, which
 evaluates the caller against `AdmissionPolicy.{admin_uids,
 admin_sids, service_uid}`. Device-scoped endpoints
-(`/v1/{windows,macos}/{policies,software,applied}`) run through
-`check_device_binding_read` / `tofu_device_binding`, which TOFU-bind
-the first caller to a device URN and refuse mismatched follow-ups.
+(`/v1/{windows,macos,linux}/{policies,software,applied}`) run through
+`check_device_binding_read` / `check_device_binding_write`, which admit
+admin callers and the account an administrator bound to the device URN
+with `POST /v1/admin/device-binding`. Loopback TCP callers have no
+credentials; they are admitted unless `strict_device_binding = true`.
 
 The Windows Auth Bridge picks its transport via
 `HKLM\SOFTWARE\DDS\AuthBridge\ApiAddr` (REG_SZ) — added in **A-2
@@ -1098,7 +1101,7 @@ not in the agent. This keeps the trust/scope logic in one Rust codebase and mean
 
 #### 14.5.3 dds-node HTTP API — Applier Endpoints
 
-Three new endpoints on the existing localhost HTTP server (`127.0.0.1:5551`):
+Three endpoints on the local HTTP API (§8.6):
 
 | Method | Path | Request | Response |
 | --- | --- | --- | --- |
@@ -1240,7 +1243,8 @@ The agent persists `%ProgramData%\DDS\applied-state.json`:
       "version": "7",
       "content_hash": "sha256:...",
       "applied_at": 1712640000,
-      "status": "ok"
+      "status": "ok",
+      "last_error": null
     }
   },
   "software": {
@@ -1248,7 +1252,8 @@ The agent persists `%ProgramData%\DDS\applied-state.json`:
       "version": "1.4.2",
       "content_hash": "sha256:...",
       "applied_at": 1712640123,
-      "status": "ok"
+      "status": "ok",
+      "last_error": null
     }
   },
   "managed_items": {
@@ -1273,6 +1278,13 @@ The agent persists `%ProgramData%\DDS\applied-state.json`:
   }
 }
 ```
+
+`status` is `ok`, `failed`, `skipped` or `audit`. `last_error` says why the last
+attempt failed or was skipped. `accounts_disabled` and `accounts_withdrawn` in
+`managed_items` list accounts whose policy was withdrawn; software items also
+carry `product_code`. The previous version of the file is kept as
+`applied-state.json.bak`. A damaged file is renamed to
+`applied-state.json.damaged-<time>`.
 
 The `managed_items` section tracks which items DDS currently owns on the
 endpoint, enabling reconciliation of stale items (see §14.5.9).
@@ -1560,7 +1572,7 @@ Linux-specific enforcers:
 
 | Enforcer | Backend | Notes |
 | --- | --- | --- |
-| `UserEnforcer` | `useradd`, `usermod`, `groupadd`, `passwd -l/-u` | Local accounts only |
+| `UserEnforcer` | `useradd`, `usermod`, `userdel`, `gpasswd` | Local accounts only |
 | `SudoersEnforcer` | drop-in files under `/etc/sudoers.d/` + `visudo -c` | Safe filename allowlist guards path traversal |
 | `FileEnforcer` | atomic temp-write + rename + `chmod`/`chown` | Only allowlisted paths |
 | `SystemdEnforcer` | `systemctl` + drop-in files under `/etc/systemd/system/` | Enable/Disable/Start/Stop/Restart/Mask/Unmask units; `ConfigureDropin` drop-ins tracked in state store and reconciled; `RemoveDropin` removes them |
@@ -1568,7 +1580,7 @@ Linux-specific enforcers:
 | `SysctlEnforcer` | `/etc/sysctl.d/*.conf` + `sysctl --system` | Avoids ephemeral-only writes to `/proc/sys` |
 | `SshdEnforcer` | managed drop-in under `/etc/ssh/sshd_config.d/` + reload | No direct in-place edits to vendor file |
 
-Persisted state lives at `/var/lib/dds/applied-state.json`.
+Persisted state lives at `/var/lib/dds/policy-agent/applied-state.json`.
 Config lives under `/etc/dds/`.
 Logs go to `journald`.
 
@@ -1610,7 +1622,7 @@ Linux gives DDS more than one auth surface:
 
 - console / display-manager login via PAM;
 - `sudo` elevation via PAM;
-- SSH via PAM and optional `AuthorizedKeysCommand` integration.
+- SSH via PAM (`UsePAM yes`).
 
 The v1 design is conservative:
 
@@ -1641,7 +1653,7 @@ State paths:
 
 - config: `/etc/dds/`
 - database: `/var/lib/dds/store.redb`
-- agent state: `/var/lib/dds/applied-state.json`
+- agent state: `/var/lib/dds/policy-agent/applied-state.json`
 - logs: `journald`
 
 ### 14.7 macOS Platform — Managed Device Architecture
@@ -1821,7 +1833,7 @@ enforcers call macOS-native surfaces:
 
 Persisted state lives at:
 
-- `/Library/Application Support/DDS/applied-state.json`
+- `/Library/Application Support/DDS/state/applied-state.json`
 - `/Library/Application Support/DDS/store.redb`
 
 Daemon configuration is installed under `/Library/Application Support/DDS/config/`
@@ -1920,7 +1932,7 @@ State paths:
 
 - config: `/Library/Application Support/DDS/config/`
 - database: `/Library/Application Support/DDS/store.redb`
-- agent state: `/Library/Application Support/DDS/applied-state.json`
+- agent state: `/Library/Application Support/DDS/state/applied-state.json`
 - daemon plists: `/Library/LaunchDaemons/`
 
 Operationally, the macOS rollout model is:

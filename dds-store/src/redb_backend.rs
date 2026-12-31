@@ -180,10 +180,13 @@ impl RedbBackend {
     }
 }
 
-impl TokenStore for RedbBackend {
-    fn put_token(&mut self, token: &Token) -> StoreResult<()> {
+impl RedbBackend {
+    /// Store the bytes of a token row as they are. For
+    /// [`TokenStore::put_token`], and for tests that need a row this build
+    /// cannot read.
+    #[doc(hidden)]
+    pub fn put_token_bytes(&mut self, jti: &str, bytes: &[u8]) -> StoreResult<()> {
         self.instrumented_write(|| {
-            let bytes = Self::serialize_token(token)?;
             let write_txn = self
                 .db
                 .begin_write()
@@ -193,7 +196,7 @@ impl TokenStore for RedbBackend {
                     .open_table(TOKENS)
                     .map_err(|e| StoreError::Io(e.to_string()))?;
                 table
-                    .insert(token.payload.jti.as_str(), bytes.as_slice())
+                    .insert(jti, bytes)
                     .map_err(|e| StoreError::Io(e.to_string()))?;
             }
             write_txn
@@ -201,6 +204,14 @@ impl TokenStore for RedbBackend {
                 .map_err(|e| StoreError::Io(e.to_string()))?;
             Ok(())
         })
+    }
+}
+
+impl TokenStore for RedbBackend {
+    fn put_token(&mut self, token: &Token) -> StoreResult<()> {
+        let bytes =
+            Self::serialize_token(token).inspect_err(|_| self.record_write(WriteOutcome::Fail))?;
+        self.put_token_bytes(&token.payload.jti, &bytes)
     }
 
     fn get_token(&self, jti: &str) -> StoreResult<Token> {

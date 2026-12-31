@@ -25,7 +25,26 @@ internal sealed class TrackingAppliedStateStore : IAppliedStateStore
     public void Save(AppliedState state) { }
     public bool HasChanged(string targetId, string contentHash) => false;
     public void RecordApplied(string targetId, string version, string contentHash, string status, bool isSoftware) { }
-    public void RecordApplied(string targetId, string version, string contentHash, string status, bool isSoftware, JoinState? hostState) { }
+    public void RecordApplied(string targetId, string version, string contentHash, string status, bool isSoftware, JoinState? hostState, string? lastError = null) { }
+    public void ForgetMissing(IReadOnlySet<string> currentTargetIds, bool isSoftware) { }
+
+    public bool IsManaged(string category, string key)
+        => GetManagedItems(category).Contains(key, StringComparer.OrdinalIgnoreCase);
+
+    public void AddManagedItem(string category, string key, string? productCode = null)
+    {
+        if (!_managed.TryGetValue(category, out var set))
+            _managed[category] = set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        set.Add(key);
+    }
+
+    public void RemoveManagedItem(string category, string key)
+    {
+        if (_managed.TryGetValue(category, out var set))
+            set.Remove(key);
+    }
+
+    public string? GetProductCode(string packageId) => null;
 
     public IReadOnlySet<string> GetManagedItems(string category)
         => _managed.TryGetValue(category, out var set) ? set : new HashSet<string>();
@@ -49,6 +68,8 @@ internal sealed class TestWindowsDdsNodeClient : IDdsNodeClient
     public List<ApplicableWindowsPolicy> NextPolicies { get; set; } = [];
     public List<ApplicableSoftware> NextSoftware { get; set; } = [];
     public List<AppliedReport> ReceivedReports { get; } = [];
+    /// <summary>Set to let the node refuse every report.</summary>
+    public Exception? ReportError { get; set; }
 
     public Task<List<ApplicableWindowsPolicy>> GetPoliciesAsync(string deviceUrn, CancellationToken ct = default)
         => Task.FromResult(NextPolicies);
@@ -58,6 +79,8 @@ internal sealed class TestWindowsDdsNodeClient : IDdsNodeClient
 
     public Task ReportAppliedAsync(AppliedReport report, CancellationToken ct = default)
     {
+        if (ReportError is not null)
+            return Task.FromException(ReportError);
         ReceivedReports.Add(report);
         return Task.CompletedTask;
     }

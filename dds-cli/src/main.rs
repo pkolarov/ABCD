@@ -5,16 +5,25 @@
 //! queries, audit-log inspection, and diagnostics.
 //!
 //! Commands that need a running `dds-node` share the top-level
-//! `--node-url` flag (defaults to the loopback API at
-//! `http://127.0.0.1:5551`).
+//! `--node-url` flag; without it `dds_domain::local_node` finds the
+//! installed node.
 
+mod audit;
 mod audit_format;
 mod client;
+mod config_check;
 mod dump;
+mod publish;
 
-use clap::{Parser, Subcommand};
-use client::{DEFAULT_NODE_URL, get_json, get_with_status, post_json, post_no_body};
+use clap::{Args, Parser, Subcommand};
+use client::{
+    ClientError, Node, fail, get_json, or_exit, post_json, post_no_body, try_get, try_get_raw,
+    usage,
+};
 use dds_core::identity::Identity;
+use dds_domain::local_node::{
+    HostOs, NODE_URL_ENV, NodeError, one_line, present_or_hidden, resolve_node_url, sharing_note,
+};
 use dds_node::config::NodeConfig;
 use dds_store::RedbBackend;
 use dds_store::traits::*;
@@ -30,16 +39,55 @@ use std::path::{Path, PathBuf};
 #[derive(Parser)]
 #[command(name = "dds", version = env!("DDS_VERSION"), about = "Decentralized Directory Service CLI")]
 struct Cli {
-    /// Path to the local storage directory (used by offline subcommands).
-    #[arg(long, global = true, default_value = ".dds")]
-    data_dir: PathBuf,
+    /// Folder with the node's keys and data, for commands that read files.
+    /// Without it: the installed node's folder, else `.dds`.
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
 
-    /// dds-node HTTP API base URL (used by remote subcommands).
-    #[arg(long, global = true, default_value = DEFAULT_NODE_URL)]
-    node_url: String,
+    /// Address of the DDS node: unix:<socket>, pipe:<name>, or http(s)://….
+    /// Without it: $DDS_NODE_URL, else the node installed on this machine.
+    #[arg(long, global = true)]
+    node_url: Option<String>,
+
+    /// Give up when the node has not answered after this many seconds.
+    #[arg(long, global = true, default_value_t = 15, value_name = "SECONDS",
+          value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
 
     #[command(subcommand)]
     command: Commands,
+}
+
+impl Cli {
+    fn node(&self, override_url: Option<&str>) -> Node {
+        let flag = override_url.or(self.node_url.as_deref());
+        Node {
+            url: resolve_node_url(
+                flag,
+                std::env::var(NODE_URL_ENV).ok().as_deref(),
+                HostOs::current(),
+                present_or_hidden,
+            ),
+            timeout: std::time::Duration::from_secs(self.timeout),
+        }
+    }
+
+    /// Folder for the commands that read the node's files.
+    fn data_dir(&self) -> PathBuf {
+        resolve_data_dir(
+            self.data_dir.as_deref(),
+            HostOs::current(),
+            present_or_hidden,
+        )
+    }
+}
+
+fn resolve_data_dir(flag: Option<&Path>, os: HostOs, present: impl Fn(&str) -> bool) -> PathBuf {
+    match (flag, os.packaged_data_dir()) {
+        (Some(dir), _) => dir.to_path_buf(),
+        (None, Some(dir)) if present(dir) => PathBuf::from(dir),
+        _ => PathBuf::from(".dds"),
+    }
 }
 
 #[derive(Subcommand)]
@@ -49,19 +97,24 @@ enum Commands {
         #[command(subcommand)]
         action: IdentityAction,
     },
-    /// Group operations (local store).
+    /// Test data only: add or revoke approvals in a local store (--demo).
     Group {
         #[command(subcommand)]
         action: GroupAction,
     },
-    /// Policy evaluation (offline by default, or `--remote`).
+    /// Publish and look up policies, and see who may publish them.
     Policy {
         #[command(subcommand)]
         action: PolicyAction,
     },
-    /// Store diagnostics (local by default, or `--remote`).
+    /// Show the state of the running node: machines connected, trusted
+    /// admins and what needs attention.
     Status {
-        /// Query a running dds-node's /v1/status endpoint instead of the local store.
+        /// Read the node's files instead of asking the running node. The
+        /// node must be stopped. Giving --data-dir does the same.
+        #[arg(long, conflicts_with = "remote")]
+        local: bool,
+        /// Ask the running node. This is the default.
         #[arg(long)]
         remote: bool,
     },
@@ -70,22 +123,23 @@ enum Commands {
         #[command(subcommand)]
         action: EnrollAction,
     },
-    /// Admin bootstrap — set up the first admin or vouch via FIDO2 assertion.
+    /// List the trusted admins; approve or remove people (for tools that
+    /// handle the security key themselves — people use dds-fido2).
     Admin {
         #[command(subcommand)]
         action: AdminAction,
     },
-    /// Audit log inspection.
+    /// Read, follow, check and export the audit log.
     Audit {
         #[command(subcommand)]
         action: AuditAction,
     },
-    /// Platform applier queries (Windows / macOS).
+    /// Devices, and the policies that apply to them (Windows, macOS, Linux).
     Platform {
         #[command(subcommand)]
         action: PlatformAction,
     },
-    /// Credential Provider operations.
+    /// People who can sign in, and sign-in sessions.
     Cp {
         #[command(subcommand)]
         action: CpAction,
@@ -98,39 +152,36 @@ enum Commands {
         #[command(subcommand)]
         action: DebugAction,
     },
-    /// Snapshot of the most-asked operational metrics — peer count,
-    /// trust-graph + store sizes, audit chain length and head age.
-    /// **observability-plan.md Phase F.** Pretty-prints by default;
-    /// pass `--format json` for scripting.
+    /// Show peers, store size and audit log at a glance.
     Stats {
         /// Output format: `text` (pretty, default) or `json`.
         #[arg(long, default_value = "text")]
         format: String,
     },
-    /// Probe the node's `/readyz` endpoint and summarize the result.
-    /// **observability-plan.md Phase F.** Exits 0 when ready, 1 when
-    /// not — suitable for orchestrator health checks and shell pipelines.
+    /// Check whether the node is ready (exit 0 = ready, 1 = not ready).
     Health {
         /// Output format: `text` (pretty, default) or `json`.
         #[arg(long, default_value = "text")]
         format: String,
     },
-    /// Export the local store to a single `.ddsdump` file for air-gapped sync.
+    /// Write everything this node knows to one file, for a node that is
+    /// never connected.
+    ///
+    /// Run it on the machine that holds the domain key, with the DDS node
+    /// stopped.
     Export {
         /// Destination path for the dump file.
         #[arg(long)]
         out: PathBuf,
-        /// **Z-5 (security review)** — encrypt the dump for a specific
-        /// recipient using their hybrid X25519 + ML-KEM-768 public key
-        /// (1,216 bytes as hex). Obtain the recipient's pubkey with
-        /// `dds pq status` on the target node (printed as "KEM pubkey (hex)"). When set,
-        /// the dump is wrapped in a hybrid-KEM AEAD envelope so only the
-        /// holder of the matching KEM secret key can read it. Suppresses
-        /// the "NOT encrypted" warning.
+        /// Encrypt the file so only one machine can read it. Get the value
+        /// on that machine with `dds pq status` ("KEM pubkey (hex)").
         #[arg(long, value_name = "HEX")]
         encrypt_to: Option<String>,
     },
-    /// Import a `.ddsdump` file into the local store (idempotent).
+    /// Read a file made by `dds export` into this node's data.
+    ///
+    /// Run it with the DDS node stopped. Importing the same file twice
+    /// changes nothing.
     Import {
         /// Source path of the dump file.
         #[arg(long = "in")]
@@ -138,19 +189,15 @@ enum Commands {
         /// Parse and validate the file but make no store writes.
         #[arg(long)]
         dry_run: bool,
-        /// **M-16 (security review)**: opt in to importing an unsigned
-        /// legacy v1 dump. Default is to refuse — an attacker who can
-        /// tamper with the dump can also strip a v2 signature, so v1
-        /// must never be silently downgraded. Operators who really
-        /// need to migrate from v1 must pass this flag explicitly.
+        /// Accept a file from a very old version, which carries no
+        /// signature. Nobody can tell whether such a file was changed, so
+        /// use this only when you know where it has been.
+        // M-16 (security review): a v2 signature can be stripped, so an
+        // unsigned v1 dump must never be accepted silently.
         #[arg(long)]
         allow_unsigned: bool,
     },
-    /// Z-1 Phase B operator surface — inspect the local node's
-    /// post-quantum encryption posture (hybrid KEM pubkey, current
-    /// epoch_id, cached peer cert / release counts). Most actions read
-    /// the on-disk state under `--data-dir` directly. `rotate` contacts
-    /// the running node via `--node-url`.
+    /// Show or rotate this node's post-quantum encryption keys.
     Pq {
         #[command(subcommand)]
         action: PqAction,
@@ -180,8 +227,11 @@ enum IdentityAction {
 
 #[derive(Subcommand)]
 enum GroupAction {
-    /// Vouch for a user (add to group).
+    /// Make a test approval. It gives nobody access.
     Vouch {
+        /// Required: confirms that this is test data no node will honour.
+        #[arg(long)]
+        demo: bool,
         #[arg(long)]
         as_label: String,
         #[arg(long)]
@@ -189,8 +239,11 @@ enum GroupAction {
         #[arg(long)]
         purpose: String,
     },
-    /// Revoke a vouch by JTI.
+    /// Revoke a test approval by its JTI. It removes nobody's access.
     Revoke {
+        /// Required: confirms that this is test data no node will honour.
+        #[arg(long)]
+        demo: bool,
         #[arg(long)]
         as_label: String,
         #[arg(long)]
@@ -200,9 +253,34 @@ enum GroupAction {
 
 // ---- Policy ----
 
+#[derive(Args)]
+struct PublishArgs {
+    /// JSON file with the document.
+    #[arg(long)]
+    from_file: PathBuf,
+    /// Let the node pick the next version and ignore the one in the file.
+    #[arg(long)]
+    auto_version: bool,
+    /// Print the node's answer as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PublisherArgs {
+    /// What should be published: windows, macos, linux or software.
+    #[arg(long, default_value = publish::default_platform(), ignore_case = true,
+          value_parser = publish::PLATFORMS)]
+    platform: String,
+    /// Print the node's answer as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Subcommand)]
 enum PolicyAction {
-    /// Check if a subject can perform an action.
+    /// Ask the node whether a person may do something to a resource
+    /// (application rules only, not device policy).
     Check {
         #[arg(long)]
         user: String,
@@ -210,59 +288,52 @@ enum PolicyAction {
         resource: String,
         #[arg(long)]
         action: String,
-        /// Query a running dds-node instead of the offline engine.
+        /// Ask the running node. Required: only the node knows the rules.
         #[arg(long)]
         remote: bool,
     },
-    /// Publish a Windows policy document (POST /v1/policy/publish).
+    /// Show the published version of a policy.
+    Current {
+        /// windows, macos, linux or software.
+        #[arg(long, default_value = publish::default_platform(), ignore_case = true,
+              value_parser = publish::PLATFORMS)]
+        platform: String,
+        /// The "policy_id" of the document ("package_id" for software).
+        #[arg(long)]
+        policy_id: String,
+        /// Print the node's answer, with the complete document, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Publish a policy for Windows devices.
     ///
-    /// The node signs the document with its own identity and gossips it
-    /// to peers. Requires the node to hold the `dds:policy-publisher-windows`
-    /// capability (see `policy publisher-status`).
-    PublishWindows {
-        /// Path to a JSON file containing a WindowsPolicyDocument.
-        #[arg(long)]
-        from_file: PathBuf,
-    },
-    /// Publish a macOS policy document (POST /v1/policy/publish).
-    PublishMacos {
-        /// Path to a JSON file containing a MacOsPolicyDocument.
-        #[arg(long)]
-        from_file: PathBuf,
-    },
-    /// Publish a Linux policy document (POST /v1/policy/publish).
-    PublishLinux {
-        /// Path to a JSON file containing a LinuxPolicyDocument.
-        #[arg(long)]
-        from_file: PathBuf,
-    },
-    /// Show whether this node can publish managed policy, and the
-    /// one-time grant command if not (GET /v1/policy/publisher-status).
-    PublisherStatus {
-        /// Platform to check: windows (default) | macos | linux.
-        #[arg(long, default_value = "windows")]
-        platform: String,
-    },
-    /// Publish this node's identity so an admin can grant it publish
-    /// rights (POST /v1/policy/publisher-init). Run once, then have an
-    /// admin run `dds admin vouch --subject-urn <node> --purpose ...`.
-    PublisherInit {
-        /// Platform capability to prepare: windows (default) | macos | linux.
-        #[arg(long, default_value = "windows")]
-        platform: String,
-    },
+    /// The node signs it and shares it with the other machines. The node
+    /// must be allowed to publish, see `dds policy publisher-status`.
+    PublishWindows(PublishArgs),
+    /// Publish a policy for Mac devices.
+    PublishMacos(PublishArgs),
+    /// Publish a policy for Linux devices.
+    PublishLinux(PublishArgs),
+    /// Publish a software assignment: a package devices must install or
+    /// remove.
+    PublishSoftware(PublishArgs),
+    /// Show whether this node may publish, and how to allow it.
+    PublisherStatus(PublisherArgs),
+    /// Make this node known to the domain, so that an admin can allow it to
+    /// publish. Needed once per node.
+    PublisherInit(PublisherArgs),
 }
 
 // ---- Enroll ----
 
 #[derive(Subcommand)]
 enum EnrollAction {
-    /// Register a user via FIDO2 attestation (POST /v1/enroll/user).
+    /// Register a user with raw security-key data (POST /v1/enroll/user).
     ///
-    /// For challenge-bound enrollment (A-1, WebAuthn §7.1 step 9): run
-    /// `enroll challenge` first, sign over that challenge, then pass
-    /// `--challenge-id` together with `--client-data-json`. Omit both for
-    /// the legacy no-challenge path.
+    /// For tools that talk to the security key themselves; people use
+    /// `dds-fido2 new-user`. To bind the registration to a challenge of the
+    /// node, run `enroll challenge` first and pass `--challenge-id` together
+    /// with `--client-data-json`.
     User {
         #[arg(long)]
         label: String,
@@ -280,13 +351,11 @@ enum EnrollAction {
         display_name: String,
         #[arg(long, default_value = "platform")]
         authenticator_type: String,
-        /// Optional base64 of the raw clientDataJSON (A-1). When supplied
-        /// with --challenge-id the node validates type/origin/challenge
-        /// per WebAuthn §7.1.
+        /// Base64 of the raw clientDataJSON. With --challenge-id the node
+        /// also checks type, origin and challenge.
         #[arg(long)]
         client_data_json: Option<String>,
-        /// Optional server-issued challenge ID from `enroll challenge`
-        /// (A-1 challenge-bound enrollment).
+        /// Challenge ID from `enroll challenge`.
         #[arg(long)]
         challenge_id: Option<String>,
     },
@@ -319,11 +388,17 @@ enum EnrollAction {
 
 #[derive(Subcommand)]
 enum AdminAction {
-    /// Bootstrap the first admin (POST /v1/admin/setup).
+    /// List the admins this node trusts.
+    List {
+        /// Print the node's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set up the first admin with raw security-key data
+    /// (POST /v1/admin/setup). People use `dds-fido2 admin-setup`.
     ///
-    /// Supports the same optional A-1 challenge-bound enrollment as
-    /// `enroll user`: pass `--challenge-id` (from `enroll challenge`)
-    /// together with `--client-data-json`, or omit both for the legacy path.
+    /// Takes the same optional `--challenge-id` and `--client-data-json` as
+    /// `enroll user`.
     Setup {
         #[arg(long)]
         label: String,
@@ -339,36 +414,35 @@ enum AdminAction {
         display_name: String,
         #[arg(long, default_value = "platform")]
         authenticator_type: String,
-        /// Optional base64 of the raw clientDataJSON (A-1).
+        /// Base64 of the raw clientDataJSON.
         #[arg(long)]
         client_data_json: Option<String>,
-        /// Optional server-issued challenge ID from `enroll challenge`.
+        /// Challenge ID from `enroll challenge`.
         #[arg(long)]
         challenge_id: Option<String>,
     },
-    /// Admin vouches for a subject via FIDO2 assertion (POST /v1/admin/vouch).
+    /// Approve a person with raw security-key data (POST /v1/admin/vouch).
+    /// People use `dds-fido2 vouch`.
     ///
-    /// Two-step ceremony: first run `admin challenge` to obtain a
-    /// `challenge_id` + challenge bytes, perform the FIDO2 assertion over
-    /// that challenge, then pass `--challenge-id` here alongside the
-    /// assertion outputs. The node requires the assertion to be
-    /// user-verified (UV — PIN/biometric; AUDIT-2026-06-12 R2), so the
-    /// admin credential must live on a UV-capable authenticator.
+    /// First run `admin challenge`, have the security key sign that
+    /// challenge, then pass `--challenge-id` and the outputs here. The admin
+    /// must prove who they are with a PIN or fingerprint, so a plain touch
+    /// is refused.
+    // AUDIT-2026-06-12 R2: the node requires user verification here.
     Vouch {
         #[arg(long)]
         subject_urn: String,
         #[arg(long)]
         credential_id: String,
-        /// Server-issued challenge ID from `dds admin challenge`.
+        /// Challenge ID from `dds admin challenge`.
         #[arg(long)]
         challenge_id: String,
         #[arg(long)]
         authenticator_data: String,
         #[arg(long)]
         client_data_hash: String,
-        /// Optional base64 of the exact clientDataJSON the authenticator
-        /// signed (M-12) — include it whenever available so the node can
-        /// verify the hash against the canonical bytes.
+        /// Base64 of the exact clientDataJSON the key signed. Include it
+        /// whenever you have it, so the node can check the hash.
         #[arg(long)]
         client_data_json: Option<String>,
         #[arg(long)]
@@ -376,17 +450,18 @@ enum AdminAction {
         #[arg(long)]
         purpose: Option<String>,
     },
-    /// Admin revokes vouches for a subject via FIDO2 assertion
-    /// (POST /v1/admin/revoke-vouch). Same two-step ceremony and UV
-    /// requirement as `vouch`. Omit `--purpose` to revoke every vouch
-    /// this admin issued for the subject (full offboarding); pass
-    /// `--purpose dds:admin` to demote a sub-admin.
+    /// Take approvals back with raw security-key data
+    /// (POST /v1/admin/revoke-vouch). People use `dds-fido2 revoke-vouch`.
+    ///
+    /// Same steps as `vouch`. Without `--purpose` every approval this admin
+    /// gave the person is taken back; `--purpose dds:admin` only removes the
+    /// admin role.
     RevokeVouch {
         #[arg(long)]
         subject_urn: String,
         #[arg(long)]
         credential_id: String,
-        /// Server-issued challenge ID from `dds admin challenge`.
+        /// Challenge ID from `dds admin challenge`.
         #[arg(long)]
         challenge_id: String,
         #[arg(long)]
@@ -409,75 +484,61 @@ enum AdminAction {
 
 #[derive(Subcommand)]
 enum AuditAction {
-    /// List recent audit log entries (GET /v1/audit/entries).
+    /// Show the latest events, newest first.
     List {
-        /// Filter by action (e.g. attest, vouch, revoke, enroll).
+        /// Only this kind of event (e.g. attest, vouch, revoke).
         #[arg(long)]
         action: Option<String>,
-        /// Maximum entries to return (newest first).
-        #[arg(long)]
-        limit: Option<usize>,
+        /// How many events to show.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
     },
-    /// Stream audit entries to stdout in a SIEM-friendly format.
-    /// Phase B.1 of the observability plan: implemented as a polling
-    /// loop over `GET /v1/audit/entries?since=N`. JTI / URNs in the
-    /// output come from the *verified* token, not a copy of the line.
+    /// Print events for a log collector (SIEM), oldest first, and keep
+    /// following the log with --follow-interval.
     Tail {
-        /// Only emit entries with `timestamp >= since` (Unix seconds).
-        /// On a follow run, the CLI advances this watermark internally
-        /// after each poll so each entry is only emitted once.
+        /// Start with events from this time on (Unix seconds).
         #[arg(long, default_value_t = 0)]
         since: u64,
-        /// Output format: `jsonl` (canonical, default — one JSON object
-        /// per line, schema `{ts, action, reason, node_urn, chain_hash,
-        /// prev_hash, sig_ok, token_cbor_b64}`); `cef` (ArcSight /
-        /// Splunk Common Event Format, single line); `syslog` (RFC 5424
-        /// with the audit fields in STRUCTURED-DATA `dds@32473`). The
-        /// CEF / syslog severity mapping is fixed by
-        /// `docs/observability/audit-event-schema.md` §5.
+        /// Output format: `jsonl` (one JSON object per line with ts,
+        /// action, reason, node_urn, chain_hash, prev_hash, sig_ok and
+        /// token_cbor_b64), `cef` (ArcSight / Splunk Common Event Format)
+        /// or `syslog` (RFC 5424, fields in STRUCTURED-DATA `dds@32473`).
         #[arg(long, default_value = "jsonl")]
         format: String,
-        /// Stay attached and keep polling for new entries on this
-        /// interval (seconds). 0 = single-shot, exit after first batch.
+        /// Keep running and look for new events every so many seconds. It
+        /// keeps trying while the node restarts. 0 = print once and exit.
         #[arg(long, default_value_t = 0)]
         follow_interval: u64,
-        /// Filter by action (forwarded to the server as a query param).
+        /// Only this kind of event.
         #[arg(long)]
         action: Option<String>,
+        /// Remember in this file which events were printed, and continue
+        /// there on the next start. When the file exists, --since is not
+        /// used.
+        #[arg(long, value_name = "FILE")]
+        state_file: Option<PathBuf>,
     },
-    /// Walk the audit chain end-to-end and verify every entry's
-    /// signature + chain link. Phase B.2 of the observability plan.
-    /// Reports the first break with `(index, expected, actual)`.
+    /// Check that nobody changed or removed events: every signature and
+    /// the links between the entries.
     Verify {
-        /// Filter by action (forwarded to the server as a query param).
-        /// Off by default — verification walks the full chain.
+        /// Also count the events of this kind. The whole log is checked.
         #[arg(long)]
         action: Option<String>,
     },
-    /// One-shot range dump of audit entries to stdout or a file.
-    /// **observability-plan.md Phase F.** Like a single-pass `audit
-    /// tail` with optional `--until` upper bound and `--out` file
-    /// destination — intended for offline forensics and incident
-    /// response bundles. Each line is verified locally before emission
-    /// so a tampered entry is flagged with `sig_ok=false` rather than
-    /// silently trusted.
+    /// Write the events of a period to the screen or to a file. A changed
+    /// event is marked `sig_ok=false`.
     Export {
-        /// Lower bound: include only entries with `timestamp >= since`
-        /// (Unix seconds). Default 0 = no lower bound.
+        /// Start time (Unix seconds). 0 = from the beginning.
         #[arg(long, default_value_t = 0)]
         since: u64,
-        /// Upper bound: include only entries with `timestamp <= until`
-        /// (Unix seconds). Optional; omit for no upper bound.
+        /// End time (Unix seconds). Without it: up to now.
         #[arg(long)]
         until: Option<u64>,
-        /// Filter by action (forwarded to the server as a query param).
+        /// Only this kind of event.
         #[arg(long)]
         action: Option<String>,
-        /// Output format: `jsonl` (canonical, default), `cef`
-        /// (ArcSight / Splunk single line), or `syslog` (RFC 5424 with
-        /// the audit fields in STRUCTURED-DATA `dds@32473`). See
-        /// `docs/observability/audit-event-schema.md` §5–§6 for the
-        /// severity map and field templates.
+        /// Output format: `jsonl`, `cef` (ArcSight / Splunk) or `syslog`
+        /// (RFC 5424).
         #[arg(long, default_value = "jsonl")]
         format: String,
         /// File path to write to. If omitted, writes to stdout.
@@ -516,35 +577,56 @@ enum PlatformAction {
         #[arg(long)]
         json: bool,
     },
+    /// Tell the node which account on this machine may act for a device.
+    ///
+    /// The policy agent of the device runs under that account. Needed only
+    /// when the binding was not made automatically.
+    #[command(group = clap::ArgGroup::new("account").required(true))]
+    BindDevice {
+        /// The device, see `dds platform devices`.
+        #[arg(long)]
+        device_urn: String,
+        /// Account on macOS or Linux, as a number (root is 0).
+        #[arg(long, group = "account")]
+        uid: Option<u32>,
+        /// Account on Windows (the policy agent service is S-1-5-18).
+        #[arg(long, group = "account")]
+        sid: Option<String>,
+        /// Move a device that belongs to another account to this one.
+        #[arg(long)]
+        replace: bool,
+        /// Print the node's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
 enum WindowsAction {
-    /// GET /v1/windows/policies?device_urn=...
+    /// Show the policies a device receives.
+    ///
+    /// Set DDS_NODE_PUBKEY to the node's public key (`dds debug node-info`)
+    /// to have the signature of the answer checked too.
     Policies {
         #[arg(long)]
         device_urn: String,
-        /// See `dds platform macos policies --help` — same `--json`
-        /// version-discovery output, for Windows policy documents.
-        /// Needed to look up a `policy_id`'s current version before
-        /// republishing: the server does not enforce monotonicity, so a
-        /// republish at a version <= the current one gossips fine and
-        /// then never takes effect on any device.
+        /// Print a JSON array with policy_id, version, display_name,
+        /// enforcement, jti, issuer and iat.
         #[arg(long)]
         json: bool,
     },
-    /// GET /v1/windows/software?device_urn=...
+    /// Show the software a device must have.
     Software {
         #[arg(long)]
         device_urn: String,
     },
-    /// POST /v1/windows/applied — reports an AppliedReport JSON file.
+    /// Report what a device applied (used by the policy agent).
     Applied {
         /// Path to an AppliedReport JSON file.
         #[arg(long)]
         from_file: PathBuf,
     },
-    /// POST /v1/windows/claim-account
+    /// Ask which local account a signed-in person gets (used by the logon).
     ClaimAccount {
         #[arg(long)]
         device_urn: String,
@@ -556,29 +638,24 @@ enum WindowsAction {
 
 #[derive(Subcommand)]
 enum MacosAction {
-    /// GET /v1/macos/policies?device_urn=...
+    /// Show the policies a device receives.
+    ///
+    /// Set DDS_NODE_PUBKEY to the node's public key (`dds debug node-info`)
+    /// to have the signature of the answer checked too.
     Policies {
         #[arg(long)]
         device_urn: String,
-        /// Emit each policy's `policy_id`/`version`/`display_name`/
-        /// `enforcement` as a JSON array (in addition to jti/issuer/iat)
-        /// instead of the default one-line-per-policy summary. Lets a
-        /// caller discover the current published version of a
-        /// `policy_id` before republishing — the server does NOT
-        /// enforce version monotonicity itself (a republish with a
-        /// version <= the current one silently gossips but never takes
-        /// effect), so this is the only way to check before publishing.
-        /// Scope-matched to the queried `device_urn`, same as the
-        /// underlying endpoint.
+        /// Print a JSON array with policy_id, version, display_name,
+        /// enforcement, jti, issuer and iat.
         #[arg(long)]
         json: bool,
     },
-    /// GET /v1/macos/software?device_urn=...
+    /// Show the software a device must have.
     Software {
         #[arg(long)]
         device_urn: String,
     },
-    /// POST /v1/macos/applied — reports an AppliedReport JSON file.
+    /// Report what a device applied (used by the policy agent).
     Applied {
         #[arg(long)]
         from_file: PathBuf,
@@ -587,21 +664,24 @@ enum MacosAction {
 
 #[derive(Subcommand)]
 enum LinuxAction {
-    /// GET /v1/linux/policies?device_urn=...
+    /// Show the policies a device receives.
+    ///
+    /// Set DDS_NODE_PUBKEY to the node's public key (`dds debug node-info`)
+    /// to have the signature of the answer checked too.
     Policies {
         #[arg(long)]
         device_urn: String,
-        /// See `dds platform macos policies --help` — same `--json`
-        /// version-discovery output, for Linux policy documents.
+        /// Print a JSON array with policy_id, version, display_name,
+        /// enforcement, jti, issuer and iat.
         #[arg(long)]
         json: bool,
     },
-    /// GET /v1/linux/software?device_urn=...
+    /// Show the software a device must have.
     Software {
         #[arg(long)]
         device_urn: String,
     },
-    /// POST /v1/linux/applied — reports an AppliedReport JSON file.
+    /// Report what a device applied (used by the policy agent).
     Applied {
         #[arg(long)]
         from_file: PathBuf,
@@ -612,33 +692,36 @@ enum LinuxAction {
 
 #[derive(Subcommand)]
 enum CpAction {
-    /// GET /v1/enrolled-users
+    /// List the people the domain knows and whether they may sign in.
     EnrolledUsers {
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", hide = true)]
         device_urn: String,
+        /// Also list people whose access was removed.
+        #[arg(long)]
+        all: bool,
+        /// Print the node's answer as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Fetch a fresh single-use FIDO2 challenge for a session ceremony (GET /v1/session/challenge).
     /// Returns the challenge_id and challenge_b64url needed as inputs to `cp session-assert`.
     SessionChallenge,
-    /// POST /v1/session/assert
+    /// Sign in with raw security-key data (used by the logon).
     ///
-    /// Two-step like `admin vouch`: run `cp session-challenge` first, sign
-    /// over that challenge, then pass `--challenge-id` here. The node
-    /// requires it (a POST without it fails Json deserialization with HTTP
-    /// 422 before any verification — the pre-1.4.1 CLI shipped that bug).
+    /// Same steps as `admin vouch`: run `cp session-challenge` first, have
+    /// the security key sign that challenge, then pass `--challenge-id`.
     SessionAssert {
         #[arg(long)]
         credential_id: String,
-        /// Server-issued challenge ID from `dds cp session-challenge`.
+        /// Challenge ID from `dds cp session-challenge`.
         #[arg(long)]
         challenge_id: String,
         #[arg(long)]
         authenticator_data: String,
         #[arg(long)]
         client_data_hash: String,
-        /// Optional base64 of the exact clientDataJSON the authenticator
-        /// signed (M-12) — include it whenever available so the node can
-        /// validate type/origin/challenge per WebAuthn §7.2.
+        /// Base64 of the exact clientDataJSON the key signed. Include it
+        /// whenever you have it, so the node can check it.
         #[arg(long)]
         client_data_json: Option<String>,
         #[arg(long)]
@@ -658,37 +741,37 @@ enum DebugAction {
     Ping,
     /// Fetch and pretty-print full node statistics.
     Stats,
-    /// Parse and validate a dds-node config file without starting the node.
+    /// Check a node config file (dds.toml) without starting the node: finds
+    /// misspelled settings and everything the node would refuse.
     Config {
-        /// Path to the config.toml to validate.
+        /// Path of the dds.toml to check.
         file: PathBuf,
     },
-    /// Fetch the node's identity info from /v1/node/info — URN, Ed25519
-    /// signing pubkey (base64), and peer ID. Used by Policy Agents to
-    /// pin the key at first contact (H-2 / H-3). Also reports whether
-    /// the one-time admin-setup gate is currently open so that tray
-    /// agents can gate the "Admin Setup" flow before attempting FIDO2.
+    /// Show the node's URN, public signing key and peer ID, and whether the
+    /// one-time admin setup is open.
     NodeInfo,
+    /// Ask the connected machines whether a change has reached them.
+    ConfirmReplication {
+        /// ID (JTI) of the change. Repeat it for several changes.
+        #[arg(long, required = true)]
+        jti: Vec<String>,
+        /// Print the node's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
-// ---- Pq (Z-1 Phase B operator surface) ----
+// ---- Pq (Z-1 Phase B operator surface: Status, ListPubkeys and Rotate) ----
 
 #[derive(Subcommand)]
 enum PqAction {
-    /// Summarize the local node's PQ posture: hybrid KEM pubkey hash,
-    /// current epoch_id, cached peer-release count, cached peer cert
-    /// count, and the subset of peer certs that already advertise a
-    /// Phase-B `pq_kem_pubkey`. Reads `<data-dir>/epoch_keys.cbor` and
-    /// `<data-dir>/peer_certs.cbor` directly.
+    /// Show this node's encryption key and how many known machines have one.
     Status,
-    /// List every cached peer admission cert and its hybrid KEM pubkey
-    /// hash (sha256 prefix). Used by an admin to confirm 100% Phase-B
-    /// coverage of the admitted peer set before flipping `enc-v3` on
-    /// the domain.
+    /// List the known machines and their encryption keys. Every machine
+    /// needs one before encrypted traffic ("enc-v3") can be required.
     ListPubkeys,
-    /// Trigger an immediate epoch-key rotation on the running node and
-    /// fan-out the new release to all admitted peers. Requires admin
-    /// credentials on the target node (loopback TCP or UDS/pipe identity).
+    /// Make the running node change its encryption key now and send the new
+    /// one to the other machines.
     Rotate,
 }
 
@@ -699,38 +782,44 @@ enum PqAction {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
+    let node = cli.node(match &cli.command {
+        Commands::Cp { node_url, .. } => node_url.as_deref(),
+        _ => None,
+    });
+    let data_dir = cli.data_dir();
 
     match cli.command {
         Commands::Identity { action } => handle_identity(action),
-        Commands::Group { action } => handle_group(action, &cli.data_dir),
-        Commands::Policy { action } => handle_policy(action, &cli.node_url).await,
-        Commands::Status { remote } => {
-            if remote {
-                handle_status_remote(&cli.node_url).await;
+        Commands::Group { action } => {
+            // Test data never goes into an installed node's store by default.
+            let dir = cli.data_dir.unwrap_or_else(|| PathBuf::from(".dds"));
+            handle_group(action, &dir)
+        }
+        Commands::Policy { action } => handle_policy(action, &node).await,
+        Commands::Status { local, remote } => {
+            if local || (cli.data_dir.is_some() && !remote) {
+                handle_status_local(&data_dir);
             } else {
-                handle_status_local(&cli.data_dir);
+                handle_status_remote(&node).await;
             }
         }
-        Commands::Enroll { action } => handle_enroll(action, &cli.node_url).await,
-        Commands::Admin { action } => handle_admin(action, &cli.node_url).await,
-        Commands::Audit { action } => handle_audit(action, &cli.node_url).await,
-        Commands::Platform { action } => handle_platform(action, &cli.node_url).await,
-        Commands::Cp { action, node_url } => {
-            let url = node_url.unwrap_or(cli.node_url);
-            handle_cp(action, &url).await;
-        }
-        Commands::Debug { action } => handle_debug(action, &cli.node_url).await,
-        Commands::Stats { format } => handle_stats(&cli.node_url, &format).await,
-        Commands::Health { format } => handle_health(&cli.node_url, &format).await,
+        Commands::Enroll { action } => handle_enroll(action, &node).await,
+        Commands::Admin { action } => handle_admin(action, &node).await,
+        Commands::Audit { action } => handle_audit(action, &node).await,
+        Commands::Platform { action } => handle_platform(action, &node).await,
+        Commands::Cp { action, .. } => handle_cp(action, &node).await,
+        Commands::Debug { action } => handle_debug(action, &node).await,
+        Commands::Stats { format } => handle_stats(&node, &format).await,
+        Commands::Health { format } => handle_health(&node, &format).await,
         Commands::Export { out, encrypt_to } => {
-            handle_export(&cli.data_dir, &out, encrypt_to.as_deref())
+            handle_export(&data_dir, &out, encrypt_to.as_deref())
         }
         Commands::Import {
             input,
             dry_run,
             allow_unsigned,
-        } => handle_import(&cli.data_dir, &input, dry_run, allow_unsigned),
-        Commands::Pq { action } => handle_pq(action, &cli.data_dir, &cli.node_url).await,
+        } => handle_import(&data_dir, &input, dry_run, allow_unsigned),
+        Commands::Pq { action } => handle_pq(action, &data_dir, &node).await,
     }
 }
 
@@ -771,7 +860,7 @@ fn handle_identity(action: IdentityAction) {
                 println!("  URN:   {}", id.to_urn());
             }
             Err(e) => {
-                eprintln!("Invalid URN: {e}");
+                eprintln!("Error: Invalid URN: {e}");
                 std::process::exit(1);
             }
         },
@@ -782,26 +871,58 @@ fn handle_identity(action: IdentityAction) {
 // group (local store)
 // ================================================================
 
+/// Where people are approved and removed; `command` is for dds-fido2, which
+/// Windows does not have.
+fn people_tool(os: HostOs, command: &str) -> String {
+    match os {
+        HostOs::Windows => "the DDS Console (Start menu)".to_string(),
+        _ => format!("`sudo dds-user` or `sudo dds-fido2 {command}`"),
+    }
+}
+
 fn handle_group(action: GroupAction, data_dir: &PathBuf) {
+    // Each run signs with a new key that no node trusts, so these commands
+    // cannot give or take access. Saying "Revoked" would be dangerous.
+    let os = HostOs::current();
+    match &action {
+        GroupAction::Vouch { demo: false, .. } => usage(&format!(
+            "`dds group vouch` cannot give anybody access: it has no admin key to sign with. To \
+             approve a person, use {} with your admin security key. To make test data, add --demo.",
+            people_tool(os, "vouch --subject-urn <urn> --purpose <purpose>")
+        )),
+        GroupAction::Revoke { demo: false, .. } => usage(&format!(
+            "`dds group revoke` cannot remove anybody's access: it has no admin key to sign with. \
+             To remove a person, use {} with your admin security key. To make test data, add \
+             --demo.",
+            people_tool(os, "revoke-vouch --subject-urn <urn>")
+        )),
+        _ => eprintln!("Test data only: no node will honour this, and nobody's access changes."),
+    }
     std::fs::create_dir_all(data_dir).unwrap_or_else(|e| {
-        eprintln!("Failed to create data dir {}: {e}", data_dir.display());
+        eprintln!("Error: Cannot create data dir {}: {e}", data_dir.display());
         std::process::exit(1);
     });
     let db_path = data_dir.join("directory.redb");
     let mut store = match RedbBackend::open(&db_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Failed to open store at {}: {e}", db_path.display());
+            eprintln!("Error: Cannot open store at {}: {e}", db_path.display());
             std::process::exit(1);
         }
     };
 
     match action {
         GroupAction::Vouch {
+            demo: _,
             as_label,
             user,
             purpose,
         } => {
+            if let Err(e) = dds_core::identity::VouchsafeId::from_urn(&user) {
+                fail(&format!(
+                    "--user \"{user}\" is not a URN like urn:vouchsafe:name.hash ({e})."
+                ));
+            }
             let voucher = Identity::generate(&as_label, &mut OsRng);
             let payload = dds_core::token::TokenPayload {
                 iss: voucher.id.to_urn(),
@@ -832,7 +953,16 @@ fn handle_group(action: GroupAction, data_dir: &PathBuf) {
             println!("  Purpose: {purpose}");
             println!("  Voucher: {}", voucher.id.to_urn());
         }
-        GroupAction::Revoke { as_label, jti } => {
+        GroupAction::Revoke {
+            demo: _,
+            as_label,
+            jti,
+        } => {
+            if !store.has_token(&jti) {
+                fail(&format!(
+                    "There is no approval with the ID {jti} in this store."
+                ));
+            }
             let revoker = Identity::generate(&as_label, &mut OsRng);
             let payload = dds_core::token::TokenPayload {
                 iss: revoker.id.to_urn(),
@@ -871,7 +1001,7 @@ fn handle_group(action: GroupAction, data_dir: &PathBuf) {
 // policy
 // ================================================================
 
-async fn handle_policy(action: PolicyAction, node_url: &str) {
+async fn handle_policy(action: PolicyAction, node: &Node) {
     match action {
         PolicyAction::Check {
             user,
@@ -879,100 +1009,65 @@ async fn handle_policy(action: PolicyAction, node_url: &str) {
             action,
             remote,
         } => {
-            if remote {
-                let req = PolicyRequest {
-                    subject_urn: user,
-                    resource,
-                    action,
-                };
-                let r: PolicyResult = post_json(node_url, "/v1/policy/evaluate", &req).await;
-                println!(
-                    "Policy decision: {}",
-                    if r.allowed { "ALLOW" } else { "DENY" }
+            if !remote {
+                usage(
+                    "This check needs the running node: add --remote. Without it there are no \
+                     rules or people to check against, so the answer would always be DENY.",
                 );
-                println!("  Reason: {}", r.reason);
-            } else {
-                let trust_graph = dds_core::trust::TrustGraph::new();
-                let engine = dds_core::policy::PolicyEngine::new();
-                let roots = std::collections::BTreeSet::new();
-                let decision = engine.evaluate(&user, &resource, &action, &trust_graph, &roots);
-                println!("Policy decision: {decision}");
             }
+            let req = PolicyRequest {
+                subject_urn: user,
+                resource,
+                action,
+            };
+            let r: PolicyResult = post_json(node, "/v1/policy/evaluate", &req).await;
+            println!("{}", policy_check_text(&req, &r));
         }
-        PolicyAction::PublishWindows { from_file } => {
-            publish_policy(node_url, "windows", &from_file).await
+        PolicyAction::Current {
+            platform,
+            policy_id,
+            json,
+        } => publish::current(node, &platform.to_ascii_lowercase(), &policy_id, json).await,
+        PolicyAction::PublishWindows(a) => {
+            publish::publish(node, "windows", &a.from_file, a.auto_version, a.json).await
         }
-        PolicyAction::PublishMacos { from_file } => {
-            publish_policy(node_url, "macos", &from_file).await
+        PolicyAction::PublishMacos(a) => {
+            publish::publish(node, "macos", &a.from_file, a.auto_version, a.json).await
         }
-        PolicyAction::PublishLinux { from_file } => {
-            publish_policy(node_url, "linux", &from_file).await
+        PolicyAction::PublishLinux(a) => {
+            publish::publish(node, "linux", &a.from_file, a.auto_version, a.json).await
         }
-        PolicyAction::PublisherStatus { platform } => {
-            let s: PublisherStatusJson = get_json(
-                node_url,
-                "/v1/policy/publisher-status",
-                &[("platform", &platform)],
-            )
-            .await;
-            println!("Publisher status ({}):", s.purpose);
-            println!("  Node URN:        {}", s.node_urn);
-            println!("  Trusted root:    {}", s.is_trusted_root);
-            println!("  Has capability:  {}", s.has_capability);
-            println!(
-                "  Can publish:     {}",
-                if s.can_publish { "YES" } else { "NO" }
-            );
-            if !s.can_publish {
-                println!("\nOne-time setup to authorize this node to publish policy:");
-                println!("  1) dds policy publisher-init");
-                println!("  2) {}  (needs an admin security key)", s.grant_command);
-            }
+        PolicyAction::PublishSoftware(a) => {
+            publish::publish(node, "software", &a.from_file, a.auto_version, a.json).await
         }
-        PolicyAction::PublisherInit { platform } => {
-            let path = format!("/v1/policy/publisher-init?platform={platform}");
-            let r: PublisherInitResponse = post_json(node_url, &path, &serde_json::json!({})).await;
-            if r.already_authorized {
-                println!("This node is already authorized to publish policy — nothing to do.");
-            } else {
-                println!("Published this node's identity: {}", r.node_urn);
-                if !r.attestation_jti.is_empty() {
-                    println!("  Attestation JTI: {}", r.attestation_jti);
-                }
-                println!(
-                    "\nNext, an admin grants publish rights once (needs an admin security key):"
-                );
-                println!("  {}", r.grant_command);
-            }
+        PolicyAction::PublisherStatus(a) => {
+            publish::publisher_status(node, &a.platform.to_ascii_lowercase(), a.json).await
+        }
+        PolicyAction::PublisherInit(a) => {
+            publish::publisher_init(node, &a.platform.to_ascii_lowercase(), a.json).await
         }
     }
 }
 
-/// Read a policy document JSON file and POST it to `/v1/policy/publish`.
-async fn publish_policy(node_url: &str, platform: &str, from_file: &Path) {
-    let raw = std::fs::read_to_string(from_file).unwrap_or_else(|e| {
-        eprintln!("Error: cannot read {}: {e}", from_file.display());
-        std::process::exit(1);
-    });
-    let document: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
-        eprintln!("Error: {} is not valid JSON: {e}", from_file.display());
-        std::process::exit(1);
-    });
-    let req = PolicyPublishRequest {
-        platform: platform.to_string(),
-        document,
-    };
-    let r: PolicyPublishResponse = post_json(node_url, "/v1/policy/publish", &req).await;
-    println!("Published {} policy '{}'", platform, r.policy_id);
-    println!("  Issuer:  {}", r.issuer_urn);
-    println!("  JTI:     {}", r.jti);
-    if r.bootstrapped_capability {
-        println!(
-            "  Note:    node bootstrapped its publisher capability inline ({} tokens gossiped).",
-            r.tokens_published
-        );
+fn policy_check_text(req: &PolicyRequest, r: &PolicyResult) -> String {
+    if r.allowed {
+        return format!("Policy decision: ALLOW\n  Reason: {}", r.reason);
     }
-    println!("Peers will replicate within ~60s (gossip + anti-entropy).");
+    let no_rule = r.reason.contains("no matching policy rule");
+    let mut out = "Policy decision: DENY\n".to_string();
+    if no_rule {
+        out.push_str(&format!(
+            "  Reason: this node has no rule for resource '{}' and action '{}'.\n",
+            req.resource, req.action
+        ));
+    } else {
+        out.push_str(&format!("  Reason: {}\n", r.reason));
+    }
+    out.push_str(
+        "This checks application rules only. For the policies a device receives use \
+         `dds platform <windows|macos|linux> policies --device-urn <urn>`.",
+    );
+    out
 }
 
 // ================================================================
@@ -980,19 +1075,14 @@ async fn publish_policy(node_url: &str, platform: &str, from_file: &Path) {
 // ================================================================
 
 fn handle_status_local(data_dir: &Path) {
+    let first_run = "when it runs for the first time";
+    need_data_file(data_dir, "directory.redb", first_run).unwrap_or_else(|e| {
+        fail(&format!(
+            "{e} To ask the running node instead, use `dds status` without --data-dir and --local."
+        ))
+    });
+    let store = open_store_or_exit(data_dir, false);
     let db_path = data_dir.join("directory.redb");
-    if !db_path.exists() {
-        println!("No store found at {}", db_path.display());
-        println!("Run a command to initialize the store.");
-        return;
-    }
-    let store = match RedbBackend::open(&db_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Failed to open store: {e}");
-            std::process::exit(1);
-        }
-    };
     let total = store.count_tokens(None).unwrap_or(0);
     let attests = store
         .count_tokens(Some(dds_core::token::TokenKind::Attest))
@@ -1012,13 +1102,13 @@ fn handle_status_local(data_dir: &Path) {
     println!("  Burns:        {burned}");
 }
 
-async fn handle_status_remote(node_url: &str) {
-    let s: NodeStatusJson = get_json(node_url, "/v1/status", &[]).await;
+async fn handle_status_remote(node: &Node) {
+    let s: NodeStatusJson = get_json(node, "/v1/status", &[]).await;
     print_status(&s);
 }
 
 fn print_status(s: &NodeStatusJson) {
-    println!("DDS Node Status (remote)");
+    println!("DDS Node Status");
     println!("  Peer ID:          {}", s.peer_id);
     println!("  Uptime (secs):    {}", s.uptime_secs);
     println!("  Connected peers:  {}", s.connected_peers);
@@ -1029,13 +1119,19 @@ fn print_status(s: &NodeStatusJson) {
     println!("  Store tokens:     {}", s.store_tokens);
     println!("  Store revoked:    {}", s.store_revoked);
     println!("  Store burned:     {}", s.store_burned);
+    if let Some(ts) = s.admission_expires_at {
+        println!("  Membership until: {}", format_epoch(ts));
+    }
+    for w in &s.warnings {
+        println!("Warning: {w}");
+    }
 }
 
 // ================================================================
 // enroll
 // ================================================================
 
-async fn handle_enroll(action: EnrollAction, node_url: &str) {
+async fn handle_enroll(action: EnrollAction, node: &Node) {
     match action {
         EnrollAction::User {
             label,
@@ -1059,8 +1155,9 @@ async fn handle_enroll(action: EnrollAction, node_url: &str) {
                 client_data_json_b64: client_data_json,
                 challenge_id,
             };
-            let r: EnrollmentResponse = post_json(node_url, "/v1/enroll/user", &req).await;
+            let r: EnrollmentResponse = post_json(node, "/v1/enroll/user", &req).await;
             print_enrollment(&r);
+            println!("This person cannot sign in until an admin approves them.");
         }
         EnrollAction::Device {
             label,
@@ -1082,11 +1179,11 @@ async fn handle_enroll(action: EnrollAction, node_url: &str) {
                 org_unit,
                 tags: tag,
             };
-            let r: EnrollmentResponse = post_json(node_url, "/v1/enroll/device", &req).await;
+            let r: EnrollmentResponse = post_json(node, "/v1/enroll/device", &req).await;
             print_enrollment(&r);
         }
         EnrollAction::Challenge => {
-            let r: ChallengeResponseJson = get_json(node_url, "/v1/enroll/challenge", &[]).await;
+            let r: ChallengeResponseJson = get_json(node, "/v1/enroll/challenge", &[]).await;
             print_challenge(&r);
         }
     }
@@ -1100,6 +1197,7 @@ fn print_enrollment(r: &EnrollmentResponse) {
         "  Token: {}...",
         &r.token_cbor_b64[..64.min(r.token_cbor_b64.len())]
     );
+    warn_if_not_shared(r.published, r.peers_reached, false);
 }
 
 fn print_challenge(r: &ChallengeResponseJson) {
@@ -1109,11 +1207,24 @@ fn print_challenge(r: &ChallengeResponseJson) {
     println!("  expires_at:       {}", r.expires_at);
 }
 
+/// Say it when a change has not left this machine. Success text alone would
+/// make an administrator believe that every machine knows about it.
+fn warn_if_not_shared(published: bool, peers_reached: Option<u64>, revoked: bool) {
+    if let Some(note) = sharing_note(published, peers_reached, revoked) {
+        eprintln!("Warning: {note}");
+    }
+}
+
+/// `dds:session` in brackets, or that everything is covered.
+fn purpose_text(purpose: Option<&str>) -> &str {
+    purpose.unwrap_or("any purpose")
+}
+
 // ================================================================
 // admin
 // ================================================================
 
-async fn handle_admin(action: AdminAction, node_url: &str) {
+async fn handle_admin(action: AdminAction, node: &Node) {
     match action {
         AdminAction::Setup {
             label,
@@ -1137,7 +1248,7 @@ async fn handle_admin(action: AdminAction, node_url: &str) {
                 client_data_json_b64: client_data_json,
                 challenge_id,
             };
-            let r: EnrollmentResponse = post_json(node_url, "/v1/admin/setup", &req).await;
+            let r: EnrollmentResponse = post_json(node, "/v1/admin/setup", &req).await;
             println!("Admin provisioned:");
             print_enrollment(&r);
         }
@@ -1161,11 +1272,12 @@ async fn handle_admin(action: AdminAction, node_url: &str) {
                 signature,
                 purpose,
             };
-            let r: AdminVouchResponse = post_json(node_url, "/v1/admin/vouch", &req).await;
-            println!("Admin vouch issued:");
-            println!("  Vouch JTI:   {}", r.vouch_jti);
+            let r: AdminVouchResponse = post_json(node, "/v1/admin/vouch", &req).await;
+            println!("Approved for {}:", purpose_text(req.purpose.as_deref()));
             println!("  Subject URN: {}", r.subject_urn);
             println!("  Admin URN:   {}", r.admin_urn);
+            println!("  Vouch JTI:   {}", r.vouch_jti);
+            warn_if_not_shared(r.published, r.peers_reached, false);
         }
         AdminAction::RevokeVouch {
             subject_urn,
@@ -1187,77 +1299,137 @@ async fn handle_admin(action: AdminAction, node_url: &str) {
                 signature,
                 purpose,
             };
-            let r: AdminRevokeVouchResponse =
-                post_json(node_url, "/v1/admin/revoke-vouch", &req).await;
-            println!("Admin revoke-vouch result:");
-            println!("  Subject URN: {}", r.subject_urn);
-            println!("  Admin URN:   {}", r.admin_urn);
-            for rv in &r.revoked {
-                println!(
-                    "  Revoked jti={} target={} purpose={:?}",
-                    rv.revoke_jti, rv.target_jti, rv.purpose
-                );
+            let r: AdminRevokeVouchResponse = post_json(node, "/v1/admin/revoke-vouch", &req).await;
+            let (text, revoked) = revoke_text(&r);
+            if !revoked {
+                fail(&text);
             }
-            for fv in &r.foreign {
-                println!(
-                    "  Foreign (needs {} to revoke): target={} purpose={:?}",
-                    fv.issuer, fv.target_jti, fv.purpose
-                );
+            println!("{text}");
+            for w in &r.warnings {
+                eprintln!("Warning: {w}");
             }
-            println!(
-                "  Demoted from trusted_roots: {}",
-                r.demoted_from_trusted_roots
+            warn_if_not_shared(r.published, r.peers_reached, true);
+        }
+        AdminAction::List { json } => {
+            let answer: serde_json::Value = get_json(node, "/v1/admin/roots", &[]).await;
+            if json {
+                println!("{answer}");
+                return;
+            }
+            let r = or_exit(
+                node,
+                AdminRootsResponse::deserialize(&answer)
+                    .map_err(|e| ClientError::BadAnswer(e.to_string())),
             );
+            println!("{}", admin_list_text(&r.roots));
         }
         AdminAction::Challenge => {
-            let r: ChallengeResponseJson = get_json(node_url, "/v1/admin/challenge", &[]).await;
+            let r: ChallengeResponseJson = get_json(node, "/v1/admin/challenge", &[]).await;
             print_challenge(&r);
         }
     }
+}
+
+/// The result in words, and whether anything was taken back.
+fn revoke_text(r: &AdminRevokeVouchResponse) -> (String, bool) {
+    let mut out = String::new();
+    if !r.revoked.is_empty() {
+        out.push_str(&format!("Taken back from {}:\n", r.subject_urn));
+        for rv in &r.revoked {
+            out.push_str(&format!(
+                "  approval for {}  (id {}, revocation {})\n",
+                purpose_text(rv.purpose.as_deref()),
+                rv.target_jti,
+                rv.revoke_jti
+            ));
+        }
+        if r.demoted_from_trusted_roots {
+            out.push_str("  This person is no longer an admin on this node.\n");
+        }
+    } else if r.foreign.is_empty() {
+        out.push_str(&format!(
+            "Nothing was taken back: this admin has not approved {}.",
+            r.subject_urn
+        ));
+    } else {
+        out.push_str(
+            "Nothing was taken back. These approvals came from other admins; ask them to take \
+             them back:\n",
+        );
+    }
+    if !r.revoked.is_empty() && !r.foreign.is_empty() {
+        out.push_str(
+            "Still valid, because other admins gave these approvals. Ask them to take them \
+             back:\n",
+        );
+    }
+    for fv in &r.foreign {
+        out.push_str(&format!(
+            "  approval for {}  given by {}  (id {})\n",
+            purpose_text(fv.purpose.as_deref()),
+            fv.issuer,
+            fv.target_jti
+        ));
+    }
+    (out.trim_end().to_string(), !r.revoked.is_empty())
+}
+
+fn admin_list_text(roots: &[AdminRootJson]) -> String {
+    if roots.is_empty() {
+        return format!(
+            "This node trusts no admin yet. Set up the first one with {}.",
+            match HostOs::current() {
+                HostOs::Windows => "the DDS Console (Start menu)",
+                _ => "`sudo dds-enroll-admin`",
+            }
+        );
+    }
+    let mut out = format!("Admins this node trusts ({}):", roots.len());
+    for r in roots {
+        let name = match r.display_name.as_deref() {
+            Some(n) if !n.is_empty() => one_line(n),
+            _ => "(no name)".to_string(),
+        };
+        let role = match (r.is_bootstrap, r.has_active_admin_vouch) {
+            (true, _) => "first admin of the domain",
+            (false, true) => "approved by another admin",
+            (false, false) => "no valid approval",
+        };
+        out.push_str(&format!("\n  {name}  -  {role}"));
+        if let Some(ts) = r.expires_at {
+            out.push_str(&format!(", valid until {}", format_epoch(ts)));
+        }
+        out.push_str(&format!("\n      {}", one_line(&r.urn)));
+    }
+    out
 }
 
 // ================================================================
 // audit
 // ================================================================
 
-async fn handle_audit(action: AuditAction, node_url: &str) {
+async fn handle_audit(action: AuditAction, node: &Node) {
     match action {
         AuditAction::List { action, limit } => {
-            let mut q: Vec<(&str, String)> = Vec::new();
-            if let Some(ref a) = action {
-                q.push(("action", a.clone()));
-            }
-            if let Some(l) = limit {
-                q.push(("limit", l.to_string()));
-            }
-            let query_refs: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let r: AuditEntriesResponse =
-                get_json(node_url, "/v1/audit/entries", &query_refs).await;
-            println!("Audit log ({} entries):", r.total);
-            if r.entries.is_empty() {
-                println!("  (no entries)");
-            }
-            for e in &r.entries {
-                println!(
-                    "  [{}] action={} node={} token={}...",
-                    e.timestamp,
-                    e.action,
-                    e.node_urn,
-                    &e.token_cbor_b64[..32.min(e.token_cbor_b64.len())]
-                );
-            }
+            audit::list(node, action.as_deref(), limit as usize).await
         }
         AuditAction::Tail {
             since,
             format,
             follow_interval,
             action,
+            state_file,
         } => {
-            run_audit_tail(node_url, since, &format, follow_interval, action.as_deref()).await;
+            let opts = audit::TailOptions {
+                since,
+                format: audit::parse_format(&format),
+                follow_interval,
+                action: action.as_deref(),
+                state_file: state_file.as_deref(),
+            };
+            audit::tail(node, opts).await;
         }
-        AuditAction::Verify { action } => {
-            run_audit_verify(node_url, action.as_deref()).await;
-        }
+        AuditAction::Verify { action } => audit::verify(node, action.as_deref()).await,
         AuditAction::Export {
             since,
             until,
@@ -1265,287 +1437,14 @@ async fn handle_audit(action: AuditAction, node_url: &str) {
             format,
             out,
         } => {
-            run_audit_export(
-                node_url,
+            let opts = audit::ExportOptions {
                 since,
                 until,
-                &format,
-                action.as_deref(),
-                out.as_deref(),
-            )
-            .await;
-        }
-    }
-}
-
-/// **observability-plan.md Phase B.1.** Polling tail loop. Each batch
-/// pulls entries with `timestamp >= since`; after emitting, the
-/// watermark advances to `last_emitted_ts + 1` so duplicate-timestamp
-/// entries within a single second are still emitted on the *next*
-/// poll if needed (we de-dupe by chain_hash).
-async fn run_audit_tail(
-    node_url: &str,
-    since: u64,
-    format: &str,
-    follow_interval: u64,
-    action: Option<&str>,
-) {
-    let fmt = match audit_format::AuditFormat::parse(format) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
-    };
-    // Resolve once per invocation: CEF Device Version is the
-    // dds-cli build (workspace-versioned 1:1 with dds-node), and
-    // syslog hostname is the host running the tail loop.
-    let dds_version = env!("CARGO_PKG_VERSION");
-    let hostname = audit_format::current_hostname();
-
-    let mut watermark = since;
-    let mut seen_chain_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
-    loop {
-        let mut q: Vec<(&str, String)> = Vec::new();
-        q.push(("since", watermark.to_string()));
-        if let Some(a) = action {
-            q.push(("action", a.to_string()));
-        }
-        let query_refs: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let r: AuditEntriesResponse = get_json(node_url, "/v1/audit/entries", &query_refs).await;
-
-        let mut emitted_in_batch = 0usize;
-        for e in &r.entries {
-            // De-duplication across polls: chain_hash uniquely names an
-            // entry. Rely on it when present; fall back to a synthetic
-            // (ts|action|token) key for very old nodes that do not yet
-            // populate chain_hash_hex.
-            let dedup_key = e
-                .chain_hash_hex
-                .clone()
-                .unwrap_or_else(|| format!("{}|{}|{}", e.timestamp, e.action, e.token_cbor_b64));
-            if !seen_chain_hashes.insert(dedup_key) {
-                continue;
-            }
-
-            // Verify the signature + URN binding before emitting so a
-            // SIEM forwarder cannot be tricked into accepting a
-            // tampered line. `sig_ok=false` lines are still emitted so
-            // operators can spot tampering — they are *not* silently
-            // dropped.
-            let sig_ok = match decode_audit_entry(e) {
-                Some(decoded) => decoded.verify().is_ok(),
-                None => false,
+                format: audit::parse_format(&format),
+                action: action.as_deref(),
+                out: out.as_deref(),
             };
-
-            let line = audit_format::AuditLine {
-                ts: e.timestamp,
-                action: &e.action,
-                reason: e.reason.as_deref(),
-                node_urn: &e.node_urn,
-                chain_hash: e.chain_hash_hex.as_deref(),
-                prev_hash: e.prev_hash_hex.as_deref(),
-                sig_ok,
-                token_cbor_b64: &e.token_cbor_b64,
-            };
-            println!("{}", render_audit_line(&line, fmt, dds_version, &hostname));
-
-            if e.timestamp >= watermark {
-                watermark = e.timestamp + 1;
-            }
-            emitted_in_batch += 1;
-        }
-
-        if follow_interval == 0 {
-            // Single-shot exit so a Vector `exec` source can rely on
-            // EOF as the batch boundary.
-            let _ = emitted_in_batch;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(follow_interval)).await;
-    }
-}
-
-/// Tiny dispatcher that picks the right formatter for a parsed
-/// `AuditFormat`. Kept in `main.rs` so the formatter module stays
-/// free of dispatch glue.
-fn render_audit_line(
-    line: &audit_format::AuditLine<'_>,
-    fmt: audit_format::AuditFormat,
-    dds_version: &str,
-    hostname: &str,
-) -> String {
-    match fmt {
-        audit_format::AuditFormat::Jsonl => audit_format::render_jsonl(line),
-        audit_format::AuditFormat::Cef => audit_format::render_cef(line, dds_version),
-        audit_format::AuditFormat::Syslog => audit_format::render_syslog(line, hostname),
-    }
-}
-
-/// **observability-plan.md Phase B.2.** Walk the chain. For each
-/// entry: re-derive `chain_hash`, verify the signature + URN binding
-/// against `node_public_key`, and check that `prev_hash` matches the
-/// previous entry's `chain_hash`. Reports the first break with
-/// `(index, expected, actual)` and exits 1.
-async fn run_audit_verify(node_url: &str, action: Option<&str>) {
-    let mut q: Vec<(&str, String)> = Vec::new();
-    if let Some(a) = action {
-        q.push(("action", a.to_string()));
-    }
-    let query_refs: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let r: AuditEntriesResponse = get_json(node_url, "/v1/audit/entries", &query_refs).await;
-
-    if r.entries.is_empty() {
-        println!("Audit chain verify: 0 entries — nothing to check.");
-        return;
-    }
-
-    let mut prev_hash_hex_expected: Option<String> = None;
-    for (idx, raw) in r.entries.iter().enumerate() {
-        let Some(decoded) = decode_audit_entry(raw) else {
-            eprintln!(
-                "FAIL: entry {idx} (action={}, ts={}) — missing entry_cbor_b64; \
-                 the node is on an older build that does not expose the signed \
-                 bytes. Verification requires dds-node ≥ phase-B.",
-                raw.action, raw.timestamp
-            );
-            std::process::exit(1);
-        };
-
-        if let Err(e) = decoded.verify() {
-            eprintln!(
-                "FAIL: entry {idx} (action={}, ts={}) — signature/URN verify failed: {e}",
-                raw.action, raw.timestamp
-            );
-            std::process::exit(1);
-        }
-
-        // Chain link check: this entry's prev_hash must match the
-        // previous entry's chain_hash.
-        let expected_prev = prev_hash_hex_expected.clone().unwrap_or_default();
-        let got_prev = hex::encode(&decoded.prev_hash);
-        if got_prev != expected_prev {
-            eprintln!(
-                "FAIL: entry {idx} (action={}, ts={}) — chain break:\n  \
-                 expected prev_hash={expected_prev}\n  \
-                 actual   prev_hash={got_prev}",
-                raw.action, raw.timestamp
-            );
-            std::process::exit(1);
-        }
-
-        // Tee the chain head off this entry so the next iteration can
-        // compare.
-        let head = decoded
-            .chain_hash()
-            .map(|b| hex::encode(&b))
-            .unwrap_or_default();
-        prev_hash_hex_expected = Some(head);
-    }
-
-    println!(
-        "Audit chain verify: OK ({} entries, signatures + chain links intact).",
-        r.entries.len()
-    );
-}
-
-/// **observability-plan.md Phase F.** One-shot range dump of audit
-/// entries. Single GET against `/v1/audit/entries` with the
-/// server-side `since` + `action` filters; the `until` upper bound is
-/// applied client-side because the endpoint does not (yet) expose it
-/// — fine for v1 because audit chains are bounded by
-/// `audit_log_max_entries`. Each line is verified locally before
-/// emission, so a tampered entry surfaces as `sig_ok=false` rather
-/// than being silently trusted by an offline forensics consumer.
-async fn run_audit_export(
-    node_url: &str,
-    since: u64,
-    until: Option<u64>,
-    format: &str,
-    action: Option<&str>,
-    out: Option<&Path>,
-) {
-    let fmt = match audit_format::AuditFormat::parse(format) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
-    };
-    let dds_version = env!("CARGO_PKG_VERSION");
-    let hostname = audit_format::current_hostname();
-
-    let mut q: Vec<(&str, String)> = Vec::new();
-    q.push(("since", since.to_string()));
-    if let Some(a) = action {
-        q.push(("action", a.to_string()));
-    }
-    let query_refs: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let r: AuditEntriesResponse = get_json(node_url, "/v1/audit/entries", &query_refs).await;
-
-    // Collect formatted lines first so a write to `--out` is atomic
-    // from the caller's perspective: either the dump is whole or not
-    // there at all. Audit chains are bounded so the buffer stays small.
-    let mut lines: Vec<String> = Vec::with_capacity(r.entries.len());
-    let mut emitted: usize = 0;
-    for e in &r.entries {
-        if let Some(u) = until {
-            if e.timestamp > u {
-                continue;
-            }
-        }
-        let sig_ok = match decode_audit_entry(e) {
-            Some(decoded) => decoded.verify().is_ok(),
-            None => false,
-        };
-        let line = audit_format::AuditLine {
-            ts: e.timestamp,
-            action: &e.action,
-            reason: e.reason.as_deref(),
-            node_urn: &e.node_urn,
-            chain_hash: e.chain_hash_hex.as_deref(),
-            prev_hash: e.prev_hash_hex.as_deref(),
-            sig_ok,
-            token_cbor_b64: &e.token_cbor_b64,
-        };
-        lines.push(render_audit_line(&line, fmt, dds_version, &hostname));
-        emitted += 1;
-    }
-
-    let body = lines.join("\n");
-    match out {
-        Some(path) => {
-            // One trailing newline so the file is POSIX-correct.
-            let mut payload = body.clone();
-            if !payload.is_empty() {
-                payload.push('\n');
-            }
-            std::fs::write(path, payload).unwrap_or_else(|e| {
-                eprintln!("Error: cannot write {}: {e}", path.display());
-                std::process::exit(1);
-            });
-            // L-5 (security review) parity with `dds-cli export`: the
-            // audit dump exposes node URNs, action labels, base64-encoded
-            // signed token CBOR, and the chain hashes that anchor the
-            // append-only log — sensitive forensic material that should
-            // not be world-readable.
-            //
-            // **M-4 (pre-prod review 2026-07-24)**: was `#[cfg(unix)]`
-            // only. `--out` is an operator-chosen path, so "Windows
-            // inherits the data-dir DACL" does not hold — the file
-            // normally lands somewhere with no DDS hardening at all.
-            // `restrict_to_owner` covers both platforms.
-            dds_node::file_acl::restrict_to_owner(path);
-            println!(
-                "Exported {emitted} audit entr{} to {}",
-                if emitted == 1 { "y" } else { "ies" },
-                path.display()
-            );
-        }
-        None => {
-            if !body.is_empty() {
-                println!("{body}");
-            }
+            audit::export(node, opts).await;
         }
     }
 }
@@ -1556,21 +1455,19 @@ async fn run_audit_export(
 /// `get_with_status` rather than `get_json` because `/readyz` returns
 /// HTTP 503 with a JSON body when not ready and that body is the
 /// expected output, not an error to propagate.
-async fn handle_health(node_url: &str, format: &str) {
-    let (live_status, _) = get_with_status(node_url, "/healthz", &[]).await;
-    let alive = live_status.is_success();
+async fn handle_health(node: &Node, format: &str) {
+    if !matches!(format, "text" | "json") {
+        usage(&format!("Unknown --format \"{format}\". Use text or json."));
+    }
+    let (live_status, _) = or_exit(node, try_get_raw(node, "/healthz", &[]).await);
+    let alive = (200..300).contains(&live_status);
 
-    let (status, body) = get_with_status(node_url, "/readyz", &[]).await;
-    let parsed: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!(
-                "Error: /readyz returned non-JSON body (HTTP {status}): {e}\n  body: {}",
-                String::from_utf8_lossy(&body)
-            );
-            std::process::exit(1);
-        }
-    };
+    let (status, body) = or_exit(node, try_get_raw(node, "/readyz", &[]).await);
+    let parsed: serde_json::Value = or_exit(
+        node,
+        serde_json::from_slice(&body)
+            .map_err(|e| ClientError::BadAnswer(format!("/readyz, HTTP {status}: {e}"))),
+    );
     let ready = parsed
         .get("ready")
         .and_then(|v| v.as_bool())
@@ -1581,12 +1478,12 @@ async fn handle_health(node_url: &str, format: &str) {
             let mut envelope = serde_json::Map::new();
             envelope.insert(
                 "liveness_http_status".to_string(),
-                serde_json::Value::from(live_status.as_u16()),
+                serde_json::Value::from(live_status),
             );
             envelope.insert("alive".to_string(), serde_json::Value::Bool(alive));
             envelope.insert(
                 "readiness_http_status".to_string(),
-                serde_json::Value::from(status.as_u16()),
+                serde_json::Value::from(status),
             );
             envelope.insert("ready".to_string(), serde_json::Value::Bool(ready));
             if let Some(checks) = parsed.get("checks") {
@@ -1594,16 +1491,16 @@ async fn handle_health(node_url: &str, format: &str) {
             }
             println!("{}", serde_json::Value::Object(envelope));
         }
-        "text" => {
+        _ => {
             println!(
                 "Liveness (/healthz):  {} (HTTP {})",
                 if alive { "ALIVE" } else { "UNREACHABLE" },
-                live_status.as_u16()
+                live_status
             );
             println!(
                 "Readiness (/readyz):  {} (HTTP {})",
                 if ready { "READY" } else { "NOT READY" },
-                status.as_u16()
+                status
             );
             if let Some(checks) = parsed.get("checks").and_then(|v| v.as_object()) {
                 println!("  Checks:");
@@ -1615,10 +1512,6 @@ async fn handle_health(node_url: &str, format: &str) {
                     println!("    {name}: {v}");
                 }
             }
-        }
-        other => {
-            eprintln!("Error: unsupported health format `{other}` — use `text` or `json`.");
-            std::process::exit(1);
         }
     }
 
@@ -1635,16 +1528,21 @@ async fn handle_health(node_url: &str, format: &str) {
 /// object suitable for piping into `jq` or Prometheus textfile
 /// scrapers that have not been migrated to the future `/metrics`
 /// endpoint (Phase C).
-async fn handle_stats(node_url: &str, format: &str) {
-    let status: NodeStatusJson = get_json(node_url, "/v1/status", &[]).await;
-    // Pull the full chain — bounded by `audit_log_max_entries`, so the
-    // request stays small. `total` from the response is the post-filter
-    // count which equals the chain length when no filter is supplied.
-    let audit: AuditEntriesResponse = get_json(node_url, "/v1/audit/entries", &[]).await;
-    let chain_length = audit.total;
-    let head = audit.entries.last();
-    let head_ts = head.map(|e| e.timestamp);
-    let head_action = head.map(|e| e.action.clone());
+async fn handle_stats(node: &Node, format: &str) {
+    if !matches!(format, "text" | "json") {
+        usage(&format!("Unknown --format \"{format}\". Use text or json."));
+    }
+    let status: NodeStatusJson = get_json(node, "/v1/status", &[]).await;
+    // The audit part is extra information. A problem with it must not hide
+    // the rest: the Windows watchdog reads the peer counts from here.
+    let audit = audit::summary(node).await.map_err(|e| e.text(node));
+    let (audit, audit_error) = match audit {
+        Ok(a) => (a, None),
+        Err(e) => (Default::default(), Some(e)),
+    };
+    let chain_length = audit.chain_length;
+    let head_ts = audit.newest.as_ref().map(|e| e.timestamp);
+    let head_action = audit.newest.as_ref().map(|e| e.action.clone());
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1690,7 +1588,10 @@ async fn handle_stats(node_url: &str, format: &str) {
                     admission.insert("last_failure_age_secs".into(), serde_json::Value::from(age));
                 }
             }
-            let body = serde_json::json!({
+            if let Some(ts) = status.admission_expires_at {
+                admission.insert("expires_at".into(), serde_json::Value::from(ts));
+            }
+            let mut body = serde_json::json!({
                 "node": {
                     "peer_id": status.peer_id,
                     "uptime_secs": status.uptime_secs,
@@ -1710,10 +1611,17 @@ async fn handle_stats(node_url: &str, format: &str) {
                     "head_action": head_action,
                     "head_age_secs": head_age_secs,
                 },
+                "warnings": status.warnings,
             });
+            if let Some(on) = audit.enabled {
+                body["audit"]["enabled"] = serde_json::Value::from(on);
+            }
+            if let Some(e) = &audit_error {
+                body["audit"]["error"] = serde_json::Value::from(e.as_str());
+            }
             println!("{body}");
         }
-        "text" => {
+        _ => {
             println!("DDS Node Stats");
             println!("  Peer ID:          {}", status.peer_id);
             println!("  Uptime:           {}s", status.uptime_secs);
@@ -1776,94 +1684,50 @@ async fn handle_stats(node_url: &str, format: &str) {
                 }
             }
             println!("  Audit:");
-            println!("    Chain length:   {chain_length}");
+            if let Some(e) = &audit_error {
+                println!("    Not available:  {e}");
+            } else if audit.enabled == Some(false) {
+                println!(
+                    "    Old entries:    never removed (audit_log_enabled = false in dds.toml)"
+                );
+            }
+            if let Some(n) = chain_length {
+                println!("    Chain length:   {n}");
+            }
             match (head_ts, head_action.as_deref(), head_age_secs) {
                 (Some(ts), Some(act), Some(age)) => {
                     println!("    Head ts:        {ts}");
                     println!("    Head action:    {act}");
                     println!("    Head age:       {age}s");
                 }
-                _ => {
-                    println!("    (chain empty)");
-                }
+                _ if chain_length.is_some() => println!("    (chain empty)"),
+                _ => {}
+            }
+            for w in &status.warnings {
+                println!("Warning: {w}");
             }
         }
-        other => {
-            eprintln!("Error: unsupported stats format `{other}` — use `text` or `json`.");
-            std::process::exit(1);
-        }
     }
-}
-
-/// Decode the `entry_cbor_b64` field from an `/v1/audit/entries` row
-/// back into a `dds_core::audit::AuditLogEntry`. Returns `None` when
-/// the field is absent (older nodes) or when CBOR decoding fails — the
-/// caller decides how to treat the absence.
-fn decode_audit_entry(raw: &AuditEntry) -> Option<dds_core::audit::AuditLogEntry> {
-    use base64::Engine as _;
-    let b64 = raw.entry_cbor_b64.as_deref()?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    ciborium::from_reader(&bytes[..]).ok()
 }
 
 // ================================================================
 // platform
 // ================================================================
 
-async fn handle_platform(action: PlatformAction, node_url: &str) {
+async fn handle_platform(action: PlatformAction, node: &Node) {
     match action {
         PlatformAction::Windows { action } => match action {
             WindowsAction::Policies { device_urn, json } => {
-                let env: dds_core::envelope::SignedPolicyEnvelope = get_json(
-                    node_url,
-                    "/v1/windows/policies",
-                    &[("device_urn", &device_urn)],
-                )
-                .await;
-                let bytes = unwrap_envelope(env, dds_core::envelope::kind::WINDOWS_POLICIES);
-                if json {
-                    print_policy_versions_json(&bytes, "windows/policies");
-                    return;
-                }
-                let r: WindowsPoliciesPayload =
-                    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                        eprintln!("Error: failed to parse windows/policies payload: {e}");
-                        std::process::exit(1);
-                    });
-                println!(
-                    "Windows policies for {} ({}):",
-                    device_urn,
-                    r.policies.len()
-                );
-                for p in &r.policies {
-                    println!("  - jti={} issuer={} iat={}", p.jti, p.issuer, p.iat);
-                }
+                let kind = dds_core::envelope::kind::WINDOWS_POLICIES;
+                show_policies(node, "windows", "Windows", kind, &device_urn, json).await;
             }
             WindowsAction::Software { device_urn } => {
-                let env: dds_core::envelope::SignedPolicyEnvelope = get_json(
-                    node_url,
-                    "/v1/windows/software",
-                    &[("device_urn", &device_urn)],
-                )
-                .await;
-                let bytes = unwrap_envelope(env, dds_core::envelope::kind::WINDOWS_SOFTWARE);
-                let r: WindowsSoftwarePayload =
-                    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                        eprintln!("Error: failed to parse windows/software payload: {e}");
-                        std::process::exit(1);
-                    });
-                println!(
-                    "Windows software for {} ({}):",
-                    device_urn,
-                    r.software.len()
-                );
-                for s in &r.software {
-                    println!("  - jti={} issuer={} iat={}", s.jti, s.issuer, s.iat);
-                }
+                let kind = dds_core::envelope::kind::WINDOWS_SOFTWARE;
+                show_software(node, "windows", "Windows", kind, &device_urn).await;
             }
             WindowsAction::Applied { from_file } => {
                 let report = load_applied_report(&from_file);
-                post_no_body(node_url, "/v1/windows/applied", &report).await;
+                post_no_body(node, "/v1/windows/applied", &report).await;
                 println!("Applied report accepted.");
             }
             WindowsAction::ClaimAccount {
@@ -1875,7 +1739,7 @@ async fn handle_platform(action: PlatformAction, node_url: &str) {
                     session_token_cbor_b64: session_token_b64,
                 };
                 let r: ClaimAccountResponse =
-                    post_json(node_url, "/v1/windows/claim-account", &req).await;
+                    post_json(node, "/v1/windows/claim-account", &req).await;
                 println!("Windows account claim:");
                 println!("  Subject:  {}", r.subject_urn);
                 println!("  Username: {}", r.username);
@@ -1889,96 +1753,36 @@ async fn handle_platform(action: PlatformAction, node_url: &str) {
         },
         PlatformAction::Macos { action } => match action {
             MacosAction::Policies { device_urn, json } => {
-                let env: dds_core::envelope::SignedPolicyEnvelope = get_json(
-                    node_url,
-                    "/v1/macos/policies",
-                    &[("device_urn", &device_urn)],
-                )
-                .await;
-                let bytes = unwrap_envelope(env, dds_core::envelope::kind::MACOS_POLICIES);
-                if json {
-                    print_policy_versions_json(&bytes, "macos/policies");
-                    return;
-                }
-                let r: MacosPoliciesPayload = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                    eprintln!("Error: failed to parse macos/policies payload: {e}");
-                    std::process::exit(1);
-                });
-                println!("macOS policies for {} ({}):", device_urn, r.policies.len());
-                for p in &r.policies {
-                    println!("  - jti={} issuer={} iat={}", p.jti, p.issuer, p.iat);
-                }
+                let kind = dds_core::envelope::kind::MACOS_POLICIES;
+                show_policies(node, "macos", "macOS", kind, &device_urn, json).await;
             }
             MacosAction::Software { device_urn } => {
-                let env: dds_core::envelope::SignedPolicyEnvelope = get_json(
-                    node_url,
-                    "/v1/macos/software",
-                    &[("device_urn", &device_urn)],
-                )
-                .await;
-                let bytes = unwrap_envelope(env, dds_core::envelope::kind::MACOS_SOFTWARE);
-                let r: MacosSoftwarePayload = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                    eprintln!("Error: failed to parse macos/software payload: {e}");
-                    std::process::exit(1);
-                });
-                println!("macOS software for {} ({}):", device_urn, r.software.len());
-                for s in &r.software {
-                    println!("  - jti={} issuer={} iat={}", s.jti, s.issuer, s.iat);
-                }
+                let kind = dds_core::envelope::kind::MACOS_SOFTWARE;
+                show_software(node, "macos", "macOS", kind, &device_urn).await;
             }
             MacosAction::Applied { from_file } => {
                 let report = load_applied_report(&from_file);
-                post_no_body(node_url, "/v1/macos/applied", &report).await;
+                post_no_body(node, "/v1/macos/applied", &report).await;
                 println!("Applied report accepted.");
             }
         },
         PlatformAction::Linux { action } => match action {
             LinuxAction::Policies { device_urn, json } => {
-                let env: dds_core::envelope::SignedPolicyEnvelope = get_json(
-                    node_url,
-                    "/v1/linux/policies",
-                    &[("device_urn", &device_urn)],
-                )
-                .await;
-                let bytes = unwrap_envelope(env, dds_core::envelope::kind::LINUX_POLICIES);
-                if json {
-                    print_policy_versions_json(&bytes, "linux/policies");
-                    return;
-                }
-                let r: LinuxPoliciesPayload = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                    eprintln!("Error: failed to parse linux/policies payload: {e}");
-                    std::process::exit(1);
-                });
-                println!("Linux policies for {} ({}):", device_urn, r.policies.len());
-                for p in &r.policies {
-                    println!("  - jti={} issuer={} iat={}", p.jti, p.issuer, p.iat);
-                }
+                let kind = dds_core::envelope::kind::LINUX_POLICIES;
+                show_policies(node, "linux", "Linux", kind, &device_urn, json).await;
             }
             LinuxAction::Software { device_urn } => {
-                let env: dds_core::envelope::SignedPolicyEnvelope = get_json(
-                    node_url,
-                    "/v1/linux/software",
-                    &[("device_urn", &device_urn)],
-                )
-                .await;
-                let bytes = unwrap_envelope(env, dds_core::envelope::kind::LINUX_SOFTWARE);
-                let r: LinuxSoftwarePayload = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                    eprintln!("Error: failed to parse linux/software payload: {e}");
-                    std::process::exit(1);
-                });
-                println!("Linux software for {} ({}):", device_urn, r.software.len());
-                for s in &r.software {
-                    println!("  - jti={} issuer={} iat={}", s.jti, s.issuer, s.iat);
-                }
+                let kind = dds_core::envelope::kind::LINUX_SOFTWARE;
+                show_software(node, "linux", "Linux", kind, &device_urn).await;
             }
             LinuxAction::Applied { from_file } => {
                 let report = load_applied_report(&from_file);
-                post_no_body(node_url, "/v1/linux/applied", &report).await;
+                post_no_body(node, "/v1/linux/applied", &report).await;
                 println!("Applied report accepted.");
             }
         },
         PlatformAction::Devices { json } => {
-            let r: DevicesResponseJson = get_json(node_url, "/v1/devices", &[]).await;
+            let r: DevicesResponseJson = get_json(node, "/v1/devices", &[]).await;
             if json {
                 println!(
                     "{}",
@@ -2004,42 +1808,182 @@ async fn handle_platform(action: PlatformAction, node_url: &str) {
                 shared_hostnames |= dup;
                 println!(
                     "  {}{}",
-                    d.device_urn,
+                    one_line(&d.device_urn),
                     if d.is_self { "   <- THIS MACHINE" } else { "" }
                 );
-                print!("      {} — {}", d.hostname, d.os);
+                print!("      {} — {}", one_line(&d.hostname), one_line(&d.os));
                 if !d.os_version.is_empty() {
-                    print!(" {}", d.os_version);
+                    print!(" {}", one_line(&d.os_version));
                 }
                 if d.enrolled_at > 0 {
                     print!("   enrolled {}", format_epoch(d.enrolled_at));
                 }
                 println!();
                 if let Some(ou) = &d.org_unit {
-                    print!("      org unit: {ou}");
+                    print!("      org unit: {}", one_line(ou));
                 } else {
                     print!("      ");
                 }
                 if !d.tags.is_empty() {
-                    print!("  tags: {}", d.tags.join(", "));
+                    print!("  tags: {}", one_line(&d.tags.join(", ")));
                 }
                 println!();
             }
             if shared_hostnames {
                 println!();
-                println!("Note: more than one identity shares a hostname above. A hostname does");
-                println!("not identify a machine — cloned VMs share one, and re-provisioning");
-                println!("mints a new device URN while keeping the old one in the graph. Confirm");
-                println!("which URN is which by asking the machine itself — run ON that machine:");
-                println!("  Windows:  curl.exe http://127.0.0.1:5551/v1/node/info");
-                println!("  macOS:    sudo curl -s --unix-socket \\");
-                println!("              '/Library/Application Support/DDS/dds.sock' \\");
-                println!("              http://localhost/v1/node/info");
-                println!("  Linux:    sudo curl -s --unix-socket /var/lib/dds/dds.sock \\");
-                println!("              http://localhost/v1/node/info");
-                println!("The `node_urn` it reports is that machine's own identity.");
+                println!("{SHARED_HOSTNAME_NOTE}");
             }
         }
+        PlatformAction::BindDevice {
+            device_urn,
+            uid,
+            sid,
+            replace,
+            json,
+        } => {
+            let req = DeviceBindingRequest {
+                device_urn,
+                uid,
+                sid,
+                replace,
+            };
+            let answer = client::try_post(node, "/v1/admin/device-binding", &req).await;
+            if let Err(ClientError::Http(e)) = &answer
+                && e.status == 409
+            {
+                fail(&bound_elsewhere_text(e));
+            }
+            let answer: serde_json::Value = or_exit(node, answer);
+            if json {
+                println!("{answer}");
+            } else {
+                println!("{}", device_binding_text(&req, &answer));
+            }
+            warn_if_unknown_device(node, &req.device_urn).await;
+        }
+    }
+}
+
+fn bound_elsewhere_text(e: &NodeError) -> String {
+    // Nodes up to 1.8.4 send no code, and refuse to replace too.
+    if !e.is("device_already_bound") {
+        return "This device already belongs to another account, and the DDS node on this machine \
+                is too old to move it. Nothing was changed. Update DDS on this machine, then run \
+                this with --replace."
+            .to_string();
+    }
+    // The node's first sentence names the other account. The one after it is
+    // about the request, not about this command.
+    let first = e
+        .message
+        .as_deref()
+        .and_then(|m| m.split_once(". "))
+        .map_or("This device already belongs to another account", |m| m.0);
+    format!("{first}. Nothing was changed. To move it to this account, add --replace.")
+}
+
+/// The policy agent keeps its device URN in its settings; the node's own URN
+/// is a different one and never appears in the device list.
+const SHARED_HOSTNAME_NOTE: &str = "\
+Note: more than one device above has the same hostname. Copied virtual machines
+share one, and joining a machine again gives it a new device URN while the old
+one stays in the list. To see which one a machine is, run this ON that machine
+and look for the DeviceUrn in the list:
+  Windows:  reg query HKLM\\SOFTWARE\\DDS\\AuthBridge /v DeviceUrn
+  macOS:    sudo grep DeviceUrn '/Library/Application Support/DDS/appsettings.json'
+  Linux:    sudo grep DeviceUrn /etc/dds/policy-agent.json";
+
+fn device_binding_text(req: &DeviceBindingRequest, answer: &serde_json::Value) -> String {
+    let account = match (&req.uid, &req.sid) {
+        (Some(uid), _) => format!("the account with UID {uid}"),
+        (_, Some(sid)) => format!("the account {sid}"),
+        _ => "the account".to_string(),
+    };
+    if answer.get("outcome").and_then(|v| v.as_str()) == Some("unchanged") {
+        format!(
+            "Nothing to do: {account} already acts for device {}.",
+            req.device_urn
+        )
+    } else {
+        format!("From now on {account} acts for device {}.", req.device_urn)
+    }
+}
+
+/// Fetch one of the signed per-device answers and return its content.
+async fn device_answer(node: &Node, path: &str, kind: &str, device_urn: &str) -> Vec<u8> {
+    let env: dds_core::envelope::SignedPolicyEnvelope =
+        get_json(node, path, &[("device_urn", device_urn)]).await;
+    unwrap_envelope(env, kind)
+}
+
+fn parse_payload<T: serde::de::DeserializeOwned>(node: &Node, bytes: &[u8]) -> T {
+    or_exit(
+        node,
+        serde_json::from_slice(bytes).map_err(|e| ClientError::BadAnswer(e.to_string())),
+    )
+}
+
+async fn show_policies(node: &Node, os: &str, name: &str, kind: &str, urn: &str, json: bool) {
+    let bytes = device_answer(node, &format!("/v1/{os}/policies"), kind, urn).await;
+    if json {
+        print_policy_versions_json(&bytes, &format!("{os}/policies"));
+        return;
+    }
+    let r: PoliciesDetailPayload = parse_payload(node, &bytes);
+    println!("{name} policies for {urn} ({}):", r.policies.len());
+    for p in &r.policies {
+        println!("  {}", policy_line(p));
+    }
+    warn_if_unknown_device(node, urn).await;
+}
+
+async fn show_software(node: &Node, os: &str, name: &str, kind: &str, urn: &str) {
+    let bytes = device_answer(node, &format!("/v1/{os}/software"), kind, urn).await;
+    let r: SoftwarePayload = parse_payload(node, &bytes);
+    println!("{name} software for {urn} ({}):", r.software.len());
+    for s in &r.software {
+        println!("  {}", software_line(s));
+    }
+    warn_if_unknown_device(node, urn).await;
+}
+
+fn policy_line(p: &ApplicablePolicyDetailJson) -> String {
+    let d = &p.document;
+    let mut line = format!(
+        "{}   v{}   {}   published {}",
+        d.policy_id,
+        d.version,
+        d.enforcement,
+        format_epoch(p.iat)
+    );
+    if !d.display_name.is_empty() {
+        line.push_str(&format!("   {}", d.display_name));
+    }
+    one_line(&line)
+}
+
+fn software_line(s: &ApplicableSoftwareJson) -> String {
+    let d = &s.document;
+    one_line(&format!(
+        "{}   {}   {}   published {}   {}",
+        d.package_id,
+        d.version,
+        d.action,
+        format_epoch(s.iat),
+        d.display_name
+    ))
+}
+
+/// A policy for the whole domain is also returned for a URN nobody has, and
+/// a mistyped URN otherwise looks like a device without policies.
+async fn warn_if_unknown_device(node: &Node, urn: &str) {
+    // The list may be refused or missing on an old node; then say nothing.
+    if let Ok(r) = try_get::<DevicesResponseJson>(node, "/v1/devices", &[]).await
+        && !r.devices.iter().any(|d| d.device_urn == urn)
+    {
+        eprintln!(
+            "Warning: no enrolled device has this URN. Run `dds platform devices` to see the list."
+        );
     }
 }
 
@@ -2092,41 +2036,43 @@ struct EnrolledDeviceJson {
 }
 
 fn load_applied_report(path: &Path) -> serde_json::Value {
-    let body = std::fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!("Failed to read {}: {e}", path.display());
-        std::process::exit(1);
-    });
-    serde_json::from_str(&body).unwrap_or_else(|e| {
-        eprintln!("Failed to parse {} as JSON: {e}", path.display());
-        std::process::exit(1);
-    })
+    let body = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| fail(&format!("Cannot read {}: {e}", path.display())));
+    serde_json::from_str(&body)
+        .unwrap_or_else(|e| fail(&format!("{} is not valid JSON: {e}", path.display())))
 }
 
 // ================================================================
 // cp (existing)
 // ================================================================
 
-async fn handle_cp(action: CpAction, node_url: &str) {
+async fn handle_cp(action: CpAction, node: &Node) {
     match action {
-        CpAction::EnrolledUsers { device_urn } => {
-            let r: EnrolledUsersResponse = get_json(
-                node_url,
-                "/v1/enrolled-users",
-                &[("device_urn", &device_urn)],
-            )
-            .await;
-            if r.users.is_empty() {
-                println!("No enrolled users.");
-            } else {
-                println!("{} enrolled user(s):", r.users.len());
-                for u in &r.users {
-                    println!("  {} ({})", u.display_name, u.subject_urn);
-                    println!("    credential_id: {}", u.credential_id);
-                }
+        CpAction::EnrolledUsers {
+            device_urn,
+            all,
+            json,
+        } => {
+            // Nodes up to 1.8.4 require `device_urn`, even empty.
+            let mut query = vec![("device_urn", device_urn.as_str())];
+            if all {
+                query.push(("include_revoked", "1"));
             }
+            let answer: serde_json::Value = get_json(node, "/v1/enrolled-users", &query).await;
+            if json {
+                println!("{answer}");
+                return;
+            }
+            let mut r = or_exit(
+                node,
+                EnrolledUsersResponse::deserialize(&answer)
+                    .map_err(|e| ClientError::BadAnswer(e.to_string())),
+            );
+            mark_admins(node, &mut r.users).await;
+            println!("{}", enrolled_users_text(&r.users, all, now_epoch()));
         }
         CpAction::SessionChallenge => {
-            let r: ChallengeResponseJson = get_json(node_url, "/v1/session/challenge", &[]).await;
+            let r: ChallengeResponseJson = get_json(node, "/v1/session/challenge", &[]).await;
             print_challenge(&r);
         }
         CpAction::SessionAssert {
@@ -2149,7 +2095,18 @@ async fn handle_cp(action: CpAction, node_url: &str) {
                 signature,
                 duration_secs: Some(duration_secs),
             };
-            let r: SessionResponse = post_json(node_url, "/v1/session/assert", &req).await;
+            let answer = client::try_post(node, "/v1/session/assert", &req).await;
+            // Nodes up to 1.8.4 give no reason; their usual one is this.
+            if let Err(ClientError::Http(e)) = &answer
+                && e.is("permission_denied")
+                && e.message.is_none()
+            {
+                fail(
+                    "The node did not sign this person in. Usually nobody has approved them yet: \
+                     see STATUS in `dds cp enrolled-users`. (code: permission_denied)",
+                );
+            }
+            let r: SessionResponse = or_exit(node, answer);
             println!("Session issued:");
             println!("  session_id:  {}", r.session_id);
             println!("  expires_at:  {}", r.expires_at);
@@ -2161,25 +2118,106 @@ async fn handle_cp(action: CpAction, node_url: &str) {
     }
 }
 
+/// Nodes up to 1.8.4 do not say here who is an admin, and an admin would be
+/// shown as waiting for approval. Their list of admins tells.
+async fn mark_admins(node: &Node, users: &mut [EnrolledUser]) {
+    if users.iter().all(|u| u.is_admin.is_some()) {
+        return;
+    }
+    if let Ok(r) = try_get::<AdminRootsResponse>(node, "/v1/admin/roots", &[]).await {
+        for u in users {
+            let listed = r.roots.iter().any(|root| root.urn == u.subject_urn);
+            u.is_admin.get_or_insert(listed);
+        }
+    }
+}
+
+const WAITING: &str = "Waiting for approval";
+
+/// Also says when the person's access ends, once that is near or over.
+fn user_status(u: &EnrolledUser, now: u64) -> String {
+    let status = if u.revoked {
+        return "Removed".into();
+    } else if u.is_admin == Some(true) {
+        "Admin"
+    } else if u.vouched {
+        "Approved"
+    } else {
+        return WAITING.into();
+    };
+    match u.expires_at {
+        Some(end) if end <= now => format!("{status}, ended {}", format_epoch(end)),
+        Some(end) if end - now <= ENDS_SOON_SECS => {
+            format!("{status}, until {}", format_epoch(end))
+        }
+        _ => status.into(),
+    }
+}
+
+/// The node starts to warn at the same time.
+const ENDS_SOON_SECS: u64 = 60 * 86_400;
+
+fn enrolled_users_text(users: &[EnrolledUser], all: bool, now: u64) -> String {
+    if users.is_empty() {
+        return "Nobody is enrolled yet.".to_string();
+    }
+    let names: Vec<String> = users.iter().map(|u| one_line(&u.display_name)).collect();
+    let width = names
+        .iter()
+        .map(|n| n.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(4);
+    let states: Vec<String> = users.iter().map(|u| user_status(u, now)).collect();
+    let wide = states.iter().map(String::len).max().unwrap_or(0).max(20);
+    let mut out = format!("{:<width$}  {:<wide$}  URN", "NAME", "STATUS");
+    for ((name, status), u) in names.iter().zip(&states).zip(users) {
+        out.push_str(&format!(
+            "\n{name:<width$}  {status:<wide$}  {}",
+            one_line(&u.subject_urn)
+        ));
+    }
+    if states.iter().any(|s| s.contains(',')) {
+        out.push_str(
+            "\n\nAfter the date shown, that person can no longer sign in or approve anybody. \
+             Before then, register them again with the same security key and approve them again. \
+             Instead of an admin whose time runs out, set up another admin.",
+        );
+    }
+    if states.iter().any(|s| s == WAITING) {
+        out.push_str(&format!(
+            "\n\nPeople who wait cannot sign in yet. Approve them with {}.",
+            people_tool(
+                HostOs::current(),
+                "vouch --subject-urn <urn> --purpose dds:session"
+            )
+        ));
+    }
+    if !all {
+        out.push_str("\n\nPeople whose access was removed are not listed; add --all to see them.");
+    }
+    out
+}
+
 // ================================================================
 // debug
 // ================================================================
 
-async fn handle_debug(action: DebugAction, node_url: &str) {
+async fn handle_debug(action: DebugAction, node: &Node) {
     match action {
         DebugAction::Ping => {
-            let s: NodeStatusJson = get_json(node_url, "/v1/status", &[]).await;
+            let s: NodeStatusJson = get_json(node, "/v1/status", &[]).await;
             println!(
                 "OK — node {} reachable (peer_id={}, uptime={}s)",
-                node_url, s.peer_id, s.uptime_secs
+                node.url, s.peer_id, s.uptime_secs
             );
         }
         DebugAction::Stats => {
-            let s: NodeStatusJson = get_json(node_url, "/v1/status", &[]).await;
+            let s: NodeStatusJson = get_json(node, "/v1/status", &[]).await;
             print_status(&s);
         }
         DebugAction::NodeInfo => {
-            let info: NodeInfoJson = get_json(node_url, "/v1/node/info", &[]).await;
+            let info: NodeInfoJson = get_json(node, "/v1/node/info", &[]).await;
             println!("DDS Node Identity");
             println!("  node_urn:            {}", info.node_urn);
             println!("  peer_id:             {}", info.peer_id);
@@ -2195,13 +2233,18 @@ async fn handle_debug(action: DebugAction, node_url: &str) {
         }
         DebugAction::Config { file } => {
             let body = std::fs::read_to_string(&file).unwrap_or_else(|e| {
-                eprintln!("Failed to read {}: {e}", file.display());
-                std::process::exit(1);
+                fail(&match e.kind() {
+                    std::io::ErrorKind::PermissionDenied => format!(
+                        "You do not have permission to read {}. {}",
+                        file.display(),
+                        HostOs::current().elevate()
+                    ),
+                    _ => format!("Cannot read {}: {e}", file.display()),
+                })
             });
             println!("Config file: {}", file.display());
             match NodeConfig::from_str(&body) {
                 Ok(cfg) => {
-                    println!("  Schema: OK");
                     println!("  org_hash: {}", cfg.org_hash);
                     println!("  data_dir: {}", cfg.data_dir.display());
                     println!(
@@ -2216,7 +2259,7 @@ async fn handle_debug(action: DebugAction, node_url: &str) {
                     println!(
                         "  pq_pubkey: {}",
                         if cfg.domain.pq_pubkey.as_deref().unwrap_or("").is_empty() {
-                            "absent (Ed25519-only / legacy domain)"
+                            "absent (only the Ed25519 signatures are checked)"
                         } else {
                             "present (hybrid domain)"
                         }
@@ -2269,20 +2312,160 @@ async fn handle_debug(action: DebugAction, node_url: &str) {
                     if let Some(m) = &cfg.network.metrics_addr {
                         println!("  metrics_addr: {m}");
                     }
-                    println!("\n  trusted_roots: {} configured", cfg.trusted_roots.len());
+                    println!(
+                        "\n  trusted_roots: {} configured\n",
+                        cfg.trusted_roots.len()
+                    );
+                    let found = config_check::check(&body, &cfg, &file);
+                    for w in &found.warnings {
+                        eprintln!("Warning: {w}");
+                    }
+                    for p in &found.problems {
+                        eprintln!("Problem: {p}");
+                    }
+                    if !found.problems.is_empty() {
+                        fail(&format!(
+                            "The node will not start with this file ({} problem{}).",
+                            found.problems.len(),
+                            if found.problems.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                    println!("Result: OK, the node can start with this file.");
                 }
-                Err(e) => {
-                    eprintln!("Schema validation failed: {e}");
-                    std::process::exit(1);
-                }
+                Err(e) => fail(&format!(
+                    "The node will not start with this file, because it cannot be read as a \
+                     node config: {e}"
+                )),
             }
         }
+        DebugAction::ConfirmReplication { jti, json } => {
+            // The node itself waits up to 12 seconds for the other machines.
+            let answer: serde_json::Value = get_json(
+                node,
+                "/v1/replication/confirm",
+                &[("jtis", jti.join(",").as_str())],
+            )
+            .await;
+            let (text, confirmed) = replication_text(&jti, &answer);
+            if json {
+                println!("{answer}");
+            } else if confirmed {
+                println!("{text}");
+            }
+            if !confirmed {
+                fail(&text);
+            }
+        }
+    }
+}
+
+/// Whether every change was found on at least one other machine.
+fn replication_text(asked: &[String], answer: &serde_json::Value) -> (String, bool) {
+    let machines = answer
+        .get("admitted_connected")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if machines == 0 {
+        return (
+            "No other machine is connected right now, so nobody can confirm it. The change is \
+             saved here and is sent when another machine connects."
+                .to_string(),
+            false,
+        );
+    }
+    let confirmed: Vec<&str> = answer
+        .get("confirmed_jtis")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let missing: Vec<&str> = asked
+        .iter()
+        .map(String::as_str)
+        .filter(|j| !confirmed.contains(j))
+        .collect();
+    if missing.is_empty() {
+        (
+            "Confirmed: at least one other machine has it.".to_string(),
+            true,
+        )
+    } else {
+        (
+            format!(
+                "Not confirmed yet by any of the {machines} connected machine(s): {}. This \
+                 usually takes less than a minute; run the command again.",
+                missing.join(", ")
+            ),
+            false,
+        )
     }
 }
 
 // ================================================================
 // export / import (air-gapped sync)
 // ================================================================
+
+/// Explain why a file of the node cannot be used, before anything is done.
+/// `made_when` says when the node creates it, if that helps the person.
+fn need_data_file(data_dir: &Path, name: &str, made_when: &str) -> Result<(), String> {
+    let os = HostOs::current();
+    match std::fs::metadata(data_dir.join(name)) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
+            "You do not have permission to read the DDS data in {}. {}",
+            data_dir.display(),
+            os.elevate()
+        )),
+        Err(_) => {
+            let mut text = format!(
+                "There is no {name} in {}. Pass --data-dir with the folder of the node's data",
+                data_dir.display()
+            );
+            if let Some(usual) = os.packaged_data_dir()
+                && data_dir != Path::new(usual)
+            {
+                text.push_str(&format!(" (usually \"{usual}\")"));
+            }
+            text.push('.');
+            if !made_when.is_empty() {
+                text.push_str(&format!(" The node writes this file {made_when}."));
+            }
+            Err(text)
+        }
+    }
+}
+
+/// The node keeps its store locked while it runs.
+fn store_error_text(detail: &str, db_path: &Path, os: HostOs) -> String {
+    if detail.contains("Cannot acquire lock") {
+        return format!(
+            "The DDS node is running and has the data locked. Stop it, run this again, then start \
+             it:\n  stop:   {}\n  start:  {}",
+            os.stop_node(),
+            os.start_node()
+        );
+    }
+    if detail.contains("ermission denied") {
+        return format!(
+            "You do not have permission to open {}. {}",
+            db_path.display(),
+            os.elevate()
+        );
+    }
+    format!(
+        "Cannot open the DDS data in {}: {detail}",
+        db_path.display()
+    )
+}
+
+/// Open the key that signs an export. At a terminal the library asks for the
+/// passphrase or the security key.
+fn open_domain_key(path: &Path) -> Result<dds_domain::DomainKey, String> {
+    use dds_node::domain_store::{read_domain_key_file, unlock};
+    let file = path.display().to_string();
+    read_domain_key_file(path)
+        .and_then(|bytes| unlock::unlock_domain_key(&bytes, &file, &unlock::Terminal))
+        .map_err(|e| e.to_string())
+}
 
 /// Read the `domain.toml` next to the store and return its `id` field.
 /// Returns `None` if the file doesn't exist; errors out on parse failure.
@@ -2292,7 +2475,7 @@ fn read_domain_id(data_dir: &Path) -> Option<String> {
         return None;
     }
     let body = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        eprintln!("Failed to read {}: {e}", path.display());
+        eprintln!("Error: Cannot read {}: {e}", path.display());
         std::process::exit(1);
     });
     #[derive(Deserialize)]
@@ -2300,7 +2483,7 @@ fn read_domain_id(data_dir: &Path) -> Option<String> {
         id: String,
     }
     let d: DomainToml = toml::from_str(&body).unwrap_or_else(|e| {
-        eprintln!("Failed to parse {}: {e}", path.display());
+        eprintln!("Error: Cannot parse {}: {e}", path.display());
         std::process::exit(1);
     });
     Some(d.id)
@@ -2314,7 +2497,7 @@ fn read_domain_pubkey(data_dir: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let body = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        eprintln!("Failed to read {}: {e}", path.display());
+        eprintln!("Error: Cannot read {}: {e}", path.display());
         std::process::exit(1);
     });
     #[derive(Deserialize)]
@@ -2322,15 +2505,15 @@ fn read_domain_pubkey(data_dir: &Path) -> Option<Vec<u8>> {
         pubkey: String,
     }
     let d: DomainToml = toml::from_str(&body).unwrap_or_else(|e| {
-        eprintln!("Failed to parse {}: {e}", path.display());
+        eprintln!("Error: Cannot parse {}: {e}", path.display());
         std::process::exit(1);
     });
     let bytes = dds_domain::domain::from_hex(&d.pubkey).unwrap_or_else(|e| {
-        eprintln!("Failed to decode domain_pubkey hex: {e}");
+        eprintln!("Error: The pubkey in domain.toml is not valid: {e}");
         std::process::exit(1);
     });
     if bytes.len() != 32 {
-        eprintln!("Domain pubkey must be 32 bytes");
+        eprintln!("Error: The pubkey in domain.toml is not valid: it must be 32 bytes.");
         std::process::exit(1);
     }
     Some(bytes)
@@ -2339,45 +2522,61 @@ fn read_domain_pubkey(data_dir: &Path) -> Option<Vec<u8>> {
 fn open_store_or_exit(data_dir: &Path, create: bool) -> RedbBackend {
     if create {
         std::fs::create_dir_all(data_dir).unwrap_or_else(|e| {
-            eprintln!("Failed to create data dir {}: {e}", data_dir.display());
+            eprintln!("Error: Cannot create data dir {}: {e}", data_dir.display());
             std::process::exit(1);
         });
     }
-    let db_path = data_dir.join("directory.redb");
-    if !create && !db_path.exists() {
-        eprintln!("No store found at {}", db_path.display());
-        std::process::exit(1);
+    if !create {
+        let first_run = "when it runs for the first time";
+        need_data_file(data_dir, "directory.redb", first_run).unwrap_or_else(|e| fail(&e));
     }
+    let db_path = data_dir.join("directory.redb");
     RedbBackend::open(&db_path).unwrap_or_else(|e| {
-        eprintln!("Failed to open store at {}: {e}", db_path.display());
-        std::process::exit(1);
+        fail(&store_error_text(
+            &e.to_string(),
+            &db_path,
+            HostOs::current(),
+        ))
     })
 }
 
-fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
-    let store = open_store_or_exit(data_dir, false);
+/// Where the value for `--encrypt-to` comes from.
+const GET_KEM_KEY: &str =
+    "Copy the line \"KEM pubkey (hex)\" from `dds pq status` on the machine that will import it.";
 
-    let domain_id = read_domain_id(data_dir).unwrap_or_else(|| {
-        eprintln!(
-            "Error: no domain.toml in {} — export requires a provisioned node.",
-            data_dir.display()
-        );
-        std::process::exit(1);
+fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
+    // Look for everything that is needed first: reading a large store or
+    // asking for a passphrase and then failing helps nobody.
+    need_data_file(data_dir, "domain.toml", "").unwrap_or_else(|e| fail(&e));
+    need_data_file(data_dir, "domain_key.bin", "").unwrap_or_else(|e| {
+        fail(&format!(
+            "The export must be signed with the domain key, and it is not on this machine. Run \
+             `dds export` on the machine that created the domain. ({e})"
+        ))
     });
+    let store = open_store_or_exit(data_dir, false);
+    let domain_id = read_domain_id(data_dir).unwrap_or_else(|| {
+        fail(&format!(
+            "There is no domain.toml in {}.",
+            data_dir.display()
+        ))
+    });
+    let domain_key_path = data_dir.join("domain_key.bin");
+    let signer = open_domain_key(&domain_key_path).unwrap_or_else(|e| fail(&e));
 
     // Collect tokens.
     let jtis = store.list_tokens(None).unwrap_or_else(|e| {
-        eprintln!("Failed to list tokens: {e}");
+        eprintln!("Error: Cannot list tokens: {e}");
         std::process::exit(1);
     });
     let mut tokens: Vec<Vec<u8>> = Vec::with_capacity(jtis.len());
     for jti in &jtis {
         let token = store.get_token(jti).unwrap_or_else(|e| {
-            eprintln!("Failed to read token {jti}: {e}");
+            eprintln!("Error: Cannot read token {jti}: {e}");
             std::process::exit(1);
         });
         let bytes = token.to_cbor().unwrap_or_else(|e| {
-            eprintln!("Failed to encode token {jti}: {e}");
+            eprintln!("Error: Cannot encode token {jti}: {e}");
             std::process::exit(1);
         });
         tokens.push(bytes);
@@ -2385,18 +2584,18 @@ fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
 
     // Collect operations.
     let op_ids = store.operation_ids().unwrap_or_else(|e| {
-        eprintln!("Failed to list operations: {e}");
+        eprintln!("Error: Cannot list operations: {e}");
         std::process::exit(1);
     });
     let mut operations: Vec<Vec<u8>> = Vec::with_capacity(op_ids.len());
     for id in &op_ids {
         let op = store.get_operation(id).unwrap_or_else(|e| {
-            eprintln!("Failed to read operation {id}: {e}");
+            eprintln!("Error: Cannot read operation {id}: {e}");
             std::process::exit(1);
         });
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&op, &mut bytes).unwrap_or_else(|e| {
-            eprintln!("Failed to encode operation {id}: {e}");
+            eprintln!("Error: Cannot encode operation {id}: {e}");
             std::process::exit(1);
         });
         operations.push(bytes);
@@ -2406,7 +2605,7 @@ fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
     let revoked: Vec<String> = store
         .revoked_set()
         .unwrap_or_else(|e| {
-            eprintln!("Failed to read revoked set: {e}");
+            eprintln!("Error: Cannot read revoked set: {e}");
             std::process::exit(1);
         })
         .into_iter()
@@ -2414,7 +2613,7 @@ fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
     let burned: Vec<String> = store
         .burned_set()
         .unwrap_or_else(|e| {
-            eprintln!("Failed to read burned set: {e}");
+            eprintln!("Error: Cannot read burned set: {e}");
             std::process::exit(1);
         })
         .into_iter()
@@ -2433,20 +2632,7 @@ fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
 
     // **M-16 (security review)**: sign the canonical digest of the
     // dump with the domain signing key so the importer can reject
-    // a tampered file. Requires the operator to unwrap the domain
-    // key (triggers the passphrase/FIDO2 prompt).
-    let domain_key_path = data_dir.join("domain_key.bin");
-    let signer = match dds_node::domain_store::load_domain_key(&domain_key_path) {
-        Ok(k) => k,
-        Err(e) => {
-            eprintln!(
-                "Failed to load/unwrap domain key at {}: {e} — \
-                 `dds export` must run on a host that holds the domain signing key",
-                domain_key_path.display()
-            );
-            std::process::exit(1);
-        }
-    };
+    // a tampered file.
     use ed25519_dalek::Signer;
     dump.signature = signer
         .signing_key
@@ -2455,7 +2641,7 @@ fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
         .to_vec();
 
     let signed_cbor = dump.to_cbor().unwrap_or_else(|e| {
-        eprintln!("Failed to encode dump: {e}");
+        eprintln!("Error: Cannot encode dump: {e}");
         std::process::exit(1);
     });
 
@@ -2468,14 +2654,15 @@ fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
         use dds_core::crypto::{epoch_key, kem};
 
         let pk_bytes = hex::decode(pubkey_hex).unwrap_or_else(|e| {
-            eprintln!("--encrypt-to: invalid hex: {e}");
+            eprintln!("Error: The value of --encrypt-to is not valid: {e}. {GET_KEM_KEY}");
             std::process::exit(1);
         });
         let recipient_pk = kem::HybridKemPublicKey::from_bytes(&pk_bytes).unwrap_or_else(|_| {
             eprintln!(
-                "--encrypt-to: expected {} bytes (hybrid X25519 + ML-KEM-768 pubkey), got {}",
-                kem::HYBRID_KEM_PUBKEY_LEN,
-                pk_bytes.len()
+                "Error: The value of --encrypt-to is not complete: expected {} characters, got {}. \
+                 {GET_KEM_KEY}",
+                2 * kem::HYBRID_KEM_PUBKEY_LEN,
+                pubkey_hex.len()
             );
             std::process::exit(1);
         });
@@ -2483,12 +2670,12 @@ fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
         let mut rng = OsRng;
         let (kem_ct, shared) = kem::encap(&mut rng, &recipient_pk, b"dds-export-v1")
             .unwrap_or_else(|_| {
-                eprintln!("KEM encap failed");
+                eprintln!("Error: Cannot encrypt the file (key agreement failed).");
                 std::process::exit(1);
             });
         let (aead_nonce, aead_ct) = epoch_key::encrypt_export(&mut rng, &shared, &signed_cbor)
             .unwrap_or_else(|_| {
-                eprintln!("AEAD encrypt failed");
+                eprintln!("Error: Cannot encrypt the file.");
                 std::process::exit(1);
             });
 
@@ -2510,12 +2697,12 @@ fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).unwrap_or_else(|e| {
-            eprintln!("Failed to create {}: {e}", parent.display());
+            eprintln!("Error: Cannot create {}: {e}", parent.display());
             std::process::exit(1);
         });
     }
     std::fs::write(out, &write_bytes).unwrap_or_else(|e| {
-        eprintln!("Failed to write {}: {e}", out.display());
+        eprintln!("Error: Cannot write {}: {e}", out.display());
         std::process::exit(1);
     });
     // L-5 (security review): restrict dump file to owner-only read.
@@ -2524,17 +2711,21 @@ fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
     // and typically outside any DDS-hardened directory on Windows.
     dds_node::file_acl::restrict_to_owner(out);
 
-    println!("Exported dump to {}", out.display());
+    println!("Exported to {}", out.display());
     println!("  Domain:     {domain_id}");
     println!("  Tokens:     {}", dump.tokens.len());
     println!("  Operations: {}", dump.operations.len());
     println!("  Revoked:    {}", dump.revoked.len());
     println!("  Burned:     {}", dump.burned.len());
     println!("  Size:       {} bytes", write_bytes.len());
+    println!(
+        "If you stopped the DDS node for this, start it again: {}",
+        HostOs::current().start_node()
+    );
     if encrypted {
         eprintln!();
-        eprintln!("Dump is hybrid-KEM encrypted (X25519 + ML-KEM-768 + ChaCha20-Poly1305).");
-        eprintln!("Only the holder of the matching KEM secret key can import it.");
+        eprintln!("The file is hybrid-KEM encrypted (X25519 + ML-KEM-768 + ChaCha20-Poly1305).");
+        eprintln!("Only the machine you gave with --encrypt-to can import it.");
     } else {
         // Z-5 (security review) — the dump is signed for integrity but is
         // NOT encrypted for confidentiality. Treat it as Restricted material
@@ -2545,19 +2736,22 @@ fn handle_export(data_dir: &Path, out: &Path, encrypt_to: Option<&str>) {
         // confidentiality layer (FDE, GPG, age, etc.) until the encrypted
         // export variant lands, or use `--encrypt-to <kem-pubkey>`.
         eprintln!();
-        eprintln!("WARNING: The dump file is signed for integrity but is NOT encrypted.");
-        eprintln!("         It contains the full directory state in plaintext CBOR.");
+        eprintln!("WARNING: The file is signed, so changes are noticed, but it is NOT encrypted.");
+        eprintln!("         Whoever has it can read all people, devices and policies in it.");
         eprintln!(
-            "         Use --encrypt-to <hex-pubkey> or encrypt before transit (GPG / age / FDE)."
+            "         Use --encrypt-to, or encrypt it yourself before you send it (GPG, age)."
         );
     }
 }
+
+const WRONG_RECIPIENT: &str = "This file was encrypted for another machine, or it was changed or \
+     damaged. Nothing was imported. Export it again for this machine.";
 
 fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: bool) {
     // Parse dump first — validating the file before opening the store means
     // a bad file never perturbs on-disk state.
     let raw_bytes = std::fs::read(input).unwrap_or_else(|e| {
-        eprintln!("Failed to read {}: {e}", input.display());
+        eprintln!("Error: Cannot read {}: {e}", input.display());
         std::process::exit(1);
     });
 
@@ -2571,9 +2765,9 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
         let ct_len = kem::HYBRID_KEM_CT_LEN;
         if rest.len() < ct_len + epoch_key::AEAD_NONCE_LEN {
             eprintln!(
-                "Error: encrypted dump is truncated (need at least {} bytes after magic, got {})",
-                ct_len + epoch_key::AEAD_NONCE_LEN,
-                rest.len()
+                "Error: {} is incomplete. Copy it again from the machine that made it. Nothing was \
+                 imported.",
+                input.display()
             );
             std::process::exit(1);
         }
@@ -2581,7 +2775,10 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
         let (nonce_bytes, aead_ct) = rest.split_at(epoch_key::AEAD_NONCE_LEN);
 
         let kem_ct = kem::KemCiphertext::from_bytes(kem_ct_bytes).unwrap_or_else(|_| {
-            eprintln!("Error: malformed KEM ciphertext in encrypted dump");
+            eprintln!(
+                "Error: {} is damaged. Nothing was imported.",
+                input.display()
+            );
             std::process::exit(1);
         });
         let mut nonce = [0u8; epoch_key::AEAD_NONCE_LEN];
@@ -2591,14 +2788,10 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
         let epoch_path = data_dir.join("epoch_keys.cbor");
         if !epoch_path.exists() {
             eprintln!(
-                "Error: encrypted dump requires the KEM secret key at {}",
-                epoch_path.display()
-            );
-            eprintln!(
-                "       Run `dds-node` on this host first to initialise the epoch key store,"
-            );
-            eprintln!(
-                "       or re-export targeting a node whose epoch_keys.cbor is present here."
+                "Error: This file is encrypted, and the key to read it is not in {}. Pass \
+                 --data-dir with the folder of the node's data. If this node never ran, start it \
+                 once, then export again for it. {GET_KEM_KEY}",
+                data_dir.display()
             );
             std::process::exit(1);
         }
@@ -2606,7 +2799,7 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
             dds_node::epoch_key_store::EpochKeyStore::load_or_create(&epoch_path, &mut OsRng)
                 .unwrap_or_else(|e| {
                     eprintln!(
-                        "Failed to load epoch key store at {}: {e}",
+                        "Error: Cannot load the encryption key {}: {e}",
                         epoch_path.display()
                     );
                     std::process::exit(1);
@@ -2614,21 +2807,17 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
 
         let shared = kem::decap(epoch_store.kem_secret(), &kem_ct, b"dds-export-v1")
             .unwrap_or_else(|_| {
-                eprintln!(
-                    "Error: KEM decapsulation failed — wrong KEM secret key or corrupted file"
-                );
+                eprintln!("Error: {WRONG_RECIPIENT} {GET_KEM_KEY}");
                 std::process::exit(1);
             });
 
         let plaintext = epoch_key::decrypt_export(&shared, &nonce, aead_ct).unwrap_or_else(|_| {
-            eprintln!(
-                "Error: AEAD decryption failed — wrong key, tampered ciphertext, or corrupted file"
-            );
+            eprintln!("Error: {WRONG_RECIPIENT} {GET_KEM_KEY}");
             std::process::exit(1);
         });
 
         eprintln!(
-            "Decrypted hybrid-KEM-encrypted dump ({} bytes).",
+            "The file was encrypted for this machine and could be read ({} bytes).",
             raw_bytes.len()
         );
         plaintext
@@ -2636,16 +2825,19 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
         raw_bytes
     };
 
-    let dump = DdsDump::from_cbor(&bytes).unwrap_or_else(|e| {
-        eprintln!("Failed to parse dump: {e}");
-        std::process::exit(1);
+    let dump = DdsDump::from_cbor(&bytes).unwrap_or_else(|_| {
+        fail(&format!(
+            "{} is not a DDS export file, or it is damaged. Copy it again from the machine that \
+             made it. Nothing was imported.",
+            input.display()
+        ))
     });
 
     use dump::DUMP_MIN_READ_VERSION;
     if dump.version < DUMP_MIN_READ_VERSION || dump.version > DUMP_VERSION {
         eprintln!(
-            "Error: unsupported dump version {} (this CLI understands \
-             v{DUMP_MIN_READ_VERSION}..=v{DUMP_VERSION})",
+            "Error: The file has format version {}, and this dds reads {DUMP_MIN_READ_VERSION} to \
+             {DUMP_VERSION}. Update DDS on this machine. Nothing was imported.",
             dump.version
         );
         std::process::exit(1);
@@ -2659,7 +2851,8 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
         && local_id != &dump.domain_id
     {
         eprintln!(
-            "Error: domain mismatch — dump is for {}, local store is for {}",
+            "Error: domain mismatch: the file belongs to domain {}, this machine to {}. Nothing \
+             was imported.",
             dump.domain_id, local_id
         );
         std::process::exit(1);
@@ -2682,8 +2875,10 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
             Some(pk) => pk,
             None => {
                 eprintln!(
-                    "Error: cannot verify dump signature — local node has no \
-                     domain.toml (provision first, then import)"
+                    "Error: The signature of the file cannot be checked, because there is no \
+                     domain.toml in {}. Join this machine to the domain first, or pass --data-dir \
+                     with the folder of the node's data. Nothing was imported.",
+                    data_dir.display()
                 );
                 std::process::exit(1);
             }
@@ -2691,7 +2886,8 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
         if dump.signature.len() != 64 {
             eprintln!(
-                "Error: dump signature is {} bytes, expected 64",
+                "Error: The signature of the file has the wrong length ({} bytes), so the file was \
+                 changed or is damaged. Nothing was imported.",
                 dump.signature.len()
             );
             std::process::exit(1);
@@ -2699,7 +2895,7 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
         let mut pk_arr = [0u8; 32];
         pk_arr.copy_from_slice(&pubkey_bytes);
         let vk = VerifyingKey::from_bytes(&pk_arr).unwrap_or_else(|e| {
-            eprintln!("Error: local domain pubkey invalid: {e}");
+            eprintln!("Error: The pubkey in domain.toml is not valid: {e}");
             std::process::exit(1);
         });
         let mut sig_arr = [0u8; 64];
@@ -2708,9 +2904,8 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
         let msg = dump.signing_bytes();
         if vk.verify(&msg, &sig).is_err() {
             eprintln!(
-                "Error: dump signature does not verify against local domain \
-                 pubkey — the dump was tampered with or was exported by a \
-                 different domain"
+                "Error: The signature of the file is wrong: it was changed after the export, or it \
+                 was made for another domain. Nothing was imported."
             );
             std::process::exit(1);
         }
@@ -2721,9 +2916,8 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
         // out-of-band chain of custody — there is no cryptographic
         // check after this point.
         eprintln!(
-            "WARNING: loading legacy v{} dump with --allow-unsigned — \
-             no cryptographic integrity check is possible. Verify the \
-             dump was transferred through a trusted channel.",
+            "WARNING: this file has no signature (old format {}), so nobody can tell whether it was \
+             changed. Continue only if you know where it has been.",
             dump.version
         );
     } else {
@@ -2733,12 +2927,9 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
         // v1 by default; require an explicit `--allow-unsigned` flag
         // to proceed.
         eprintln!(
-            "Error: refusing to import legacy v{} dump — pre-v{DUMP_VERSION} \
-             dumps carry no signature and are indistinguishable from a \
-             tampered signed dump where the signature was stripped. \
-             Re-export from an up-to-date host for a signed v{DUMP_VERSION} \
-             dump, or pass --allow-unsigned if the dump's integrity is \
-             established through other means.",
+            "Error: This file has no signature (old format {}), so it could have been changed. \
+             Nothing was imported. Export it again with a current dds, or add --allow-unsigned if \
+             you know where the file has been.",
             dump.version
         );
         std::process::exit(1);
@@ -2746,14 +2937,17 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
 
     println!("Dump:");
     println!("  Domain:      {}", dump.domain_id);
-    println!("  Exported at: {}", dump.exported_at);
+    println!(
+        "  Exported at: {}",
+        audit_format::format_iso8601_utc(dump.exported_at)
+    );
     println!("  Tokens:      {}", dump.tokens.len());
     println!("  Operations:  {}", dump.operations.len());
     println!("  Revoked:     {}", dump.revoked.len());
     println!("  Burned:      {}", dump.burned.len());
 
     if dry_run {
-        println!("(dry run — no writes performed)");
+        println!("(dry run: the file is good, nothing was imported)");
         return;
     }
 
@@ -2763,7 +2957,7 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
     let mut dup_tokens = 0usize;
     for (i, raw) in dump.tokens.iter().enumerate() {
         let token = dds_core::token::Token::from_cbor(raw).unwrap_or_else(|e| {
-            eprintln!("Failed to decode token #{i}: {e}");
+            eprintln!("Error: Cannot decode token #{i}: {e}");
             std::process::exit(1);
         });
         let jti = token.payload.jti.clone();
@@ -2773,7 +2967,7 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
             new_tokens += 1;
         }
         store.put_token(&token).unwrap_or_else(|e| {
-            eprintln!("Failed to write token {jti}: {e}");
+            eprintln!("Error: Cannot write token {jti}: {e}");
             std::process::exit(1);
         });
     }
@@ -2783,11 +2977,11 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
     for (i, raw) in dump.operations.iter().enumerate() {
         let op: dds_core::crdt::causal_dag::Operation = ciborium::de::from_reader(raw.as_slice())
             .unwrap_or_else(|e| {
-                eprintln!("Failed to decode operation #{i}: {e}");
+                eprintln!("Error: Cannot decode operation #{i}: {e}");
                 std::process::exit(1);
             });
         let inserted = store.put_operation(&op).unwrap_or_else(|e| {
-            eprintln!("Failed to write operation {}: {e}", op.id);
+            eprintln!("Error: Cannot write operation {}: {e}", op.id);
             std::process::exit(1);
         });
         if inserted {
@@ -2799,13 +2993,13 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
 
     for jti in &dump.revoked {
         store.revoke(jti).unwrap_or_else(|e| {
-            eprintln!("Failed to revoke {jti}: {e}");
+            eprintln!("Error: Cannot revoke {jti}: {e}");
             std::process::exit(1);
         });
     }
     for urn in &dump.burned {
         store.burn(urn).unwrap_or_else(|e| {
-            eprintln!("Failed to burn {urn}: {e}");
+            eprintln!("Error: Cannot burn {urn}: {e}");
             std::process::exit(1);
         });
     }
@@ -2815,28 +3009,28 @@ fn handle_import(data_dir: &Path, input: &Path, dry_run: bool, allow_unsigned: b
     println!("  Operations: {new_ops} new, {dup_ops} already present");
     println!("  Revoked:    {} applied", dump.revoked.len());
     println!("  Burned:     {} applied", dump.burned.len());
+    println!(
+        "The node reads its data only when it starts. Start it now ({}), or restart it if it is \
+         running.",
+        HostOs::current().start_node()
+    );
 }
 
 // ================================================================
 // pq (Z-1 Phase B operator surface)
 // ================================================================
 
-async fn handle_pq(action: PqAction, data_dir: &Path, node_url: &str) {
+async fn handle_pq(action: PqAction, data_dir: &Path, node: &Node) {
     match action {
         PqAction::Status => handle_pq_status(data_dir),
         PqAction::ListPubkeys => handle_pq_list_pubkeys(data_dir),
-        PqAction::Rotate => handle_pq_rotate(node_url).await,
+        PqAction::Rotate => handle_pq_rotate(node).await,
     }
 }
 
-async fn handle_pq_rotate(node_url: &str) {
-    let status = post_no_body(node_url, "/v1/pq/rotate", &()).await;
-    if status.is_success() {
-        println!("Epoch key rotation triggered.");
-    } else {
-        eprintln!("Error: node returned HTTP {status}");
-        std::process::exit(1);
-    }
+async fn handle_pq_rotate(node: &Node) {
+    client::post_no_body(node, "/v1/pq/rotate", &()).await;
+    println!("The encryption key was changed. The other machines receive the new one now.");
 }
 
 /// Hex-encode the first 8 bytes of `sha256(bytes)` (16 lowercase hex
@@ -2850,7 +3044,11 @@ fn pq_pubkey_short_hash(bytes: &[u8]) -> String {
 fn handle_pq_status(data_dir: &Path) {
     let epoch_path = data_dir.join("epoch_keys.cbor");
     let cert_path = data_dir.join("peer_certs.cbor");
-    println!("DDS PQ Status (Z-1 Phase B)");
+    let first_run = "when it runs for the first time";
+    if !cert_path.exists() {
+        need_data_file(data_dir, "epoch_keys.cbor", first_run).unwrap_or_else(|e| fail(&e));
+    }
+    println!("DDS PQ Status");
     println!("  Data dir:                 {}", data_dir.display());
     if epoch_path.exists() {
         match dds_node::epoch_key_store::EpochKeyStore::load_or_create(&epoch_path, &mut OsRng) {
@@ -2867,7 +3065,7 @@ fn handle_pq_status(data_dir: &Path) {
                 println!("  Cached peer releases:     {}", store.peer_release_count());
             }
             Err(e) => {
-                eprintln!("Failed to load {}: {e}", epoch_path.display());
+                eprintln!("Error: Cannot load {}: {e}", epoch_path.display());
                 std::process::exit(1);
             }
         }
@@ -2890,7 +3088,7 @@ fn handle_pq_status(data_dir: &Path) {
                 }
             }
             Err(e) => {
-                eprintln!("Failed to load {}: {e}", cert_path.display());
+                eprintln!("Error: Cannot load {}: {e}", cert_path.display());
                 std::process::exit(1);
             }
         }
@@ -2904,15 +3102,12 @@ fn handle_pq_status(data_dir: &Path) {
 
 fn handle_pq_list_pubkeys(data_dir: &Path) {
     let cert_path = data_dir.join("peer_certs.cbor");
-    if !cert_path.exists() {
-        println!("No peer cert cache at {}", cert_path.display());
-        println!("Run dds-node and complete at least one H-12 admission handshake first.");
-        return;
-    }
+    let first_peer = "after it connected to another machine for the first time";
+    need_data_file(data_dir, "peer_certs.cbor", first_peer).unwrap_or_else(|e| fail(&e));
     let certs = match dds_node::peer_cert_store::load_or_empty(&cert_path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("Failed to load {}: {e}", cert_path.display());
+            eprintln!("Error: Cannot load {}: {e}", cert_path.display());
             std::process::exit(1);
         }
     };
@@ -3017,6 +3212,16 @@ struct EnrollmentResponse {
     urn: String,
     jti: String,
     token_cbor_b64: String,
+    /// False when the node could not hand the change to other machines.
+    #[serde(default = "default_true")]
+    published: bool,
+    /// Machines connected at that moment; missing on nodes up to 1.8.4.
+    #[serde(default)]
+    peers_reached: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Wire-compatible with `dds_node::http::AdminVouchRequestJson` — the
@@ -3042,6 +3247,10 @@ struct AdminVouchResponse {
     vouch_jti: String,
     subject_urn: String,
     admin_urn: String,
+    #[serde(default = "default_true")]
+    published: bool,
+    #[serde(default)]
+    peers_reached: Option<u64>,
 }
 
 /// Wire-compatible with `dds_node::http::AdminRevokeVouchRequestJson` —
@@ -3078,10 +3287,47 @@ struct ForeignVouchInfo {
 #[derive(Deserialize)]
 struct AdminRevokeVouchResponse {
     subject_urn: String,
-    admin_urn: String,
     revoked: Vec<RevokedVouchInfo>,
+    #[serde(default)]
     foreign: Vec<ForeignVouchInfo>,
+    #[serde(default)]
     demoted_from_trusted_roots: bool,
+    /// What is still open, in sentences.
+    #[serde(default)]
+    warnings: Vec<String>,
+    #[serde(default = "default_true")]
+    published: bool,
+    #[serde(default)]
+    peers_reached: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct AdminRootsResponse {
+    roots: Vec<AdminRootJson>,
+}
+
+#[derive(Deserialize)]
+struct AdminRootJson {
+    urn: String,
+    #[serde(default)]
+    is_bootstrap: bool,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    has_active_admin_vouch: bool,
+    #[serde(default)]
+    expires_at: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct DeviceBindingRequest {
+    device_urn: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sid: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    replace: bool,
 }
 
 #[derive(Serialize)]
@@ -3095,39 +3341,6 @@ struct PolicyRequest {
 struct PolicyResult {
     allowed: bool,
     reason: String,
-}
-
-#[derive(Serialize)]
-struct PolicyPublishRequest {
-    platform: String,
-    document: serde_json::Value,
-}
-
-#[derive(Deserialize)]
-struct PolicyPublishResponse {
-    policy_id: String,
-    jti: String,
-    issuer_urn: String,
-    tokens_published: usize,
-    bootstrapped_capability: bool,
-}
-
-#[derive(Deserialize)]
-struct PublisherStatusJson {
-    node_urn: String,
-    purpose: String,
-    has_capability: bool,
-    is_trusted_root: bool,
-    can_publish: bool,
-    grant_command: String,
-}
-
-#[derive(Deserialize)]
-struct PublisherInitResponse {
-    node_urn: String,
-    attestation_jti: String,
-    grant_command: String,
-    already_authorized: bool,
 }
 
 #[derive(Deserialize)]
@@ -3170,6 +3383,13 @@ struct NodeStatusJson {
     /// the first non-`ok` admission outcome lands.
     #[serde(default)]
     last_admission_failure_ts: Option<u64>,
+    /// When this machine's membership in the domain ends. Missing on nodes
+    /// up to 1.8.4, like `warnings`.
+    #[serde(default)]
+    admission_expires_at: Option<u64>,
+    /// What needs attention, in sentences.
+    #[serde(default)]
+    warnings: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -3218,7 +3438,15 @@ struct SessionResponse {
 struct EnrolledUser {
     subject_urn: String,
     display_name: String,
-    credential_id: String,
+    #[serde(default)]
+    vouched: bool,
+    #[serde(default)]
+    revoked: bool,
+    /// Missing on nodes up to 1.8.4.
+    #[serde(default)]
+    is_admin: Option<bool>,
+    #[serde(default)]
+    expires_at: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -3226,50 +3454,9 @@ struct EnrolledUsersResponse {
     users: Vec<EnrolledUser>,
 }
 
-#[derive(Deserialize)]
-struct ApplicablePolicyJson {
-    jti: String,
-    issuer: String,
-    iat: u64,
-}
-
-#[derive(Deserialize)]
-struct WindowsPoliciesPayload {
-    policies: Vec<ApplicablePolicyJson>,
-}
-
-#[derive(Deserialize)]
-struct WindowsSoftwarePayload {
-    software: Vec<ApplicablePolicyJson>,
-}
-
-#[derive(Deserialize)]
-struct MacosPoliciesPayload {
-    policies: Vec<ApplicablePolicyJson>,
-}
-
-#[derive(Deserialize)]
-struct MacosSoftwarePayload {
-    software: Vec<ApplicablePolicyJson>,
-}
-
-#[derive(Deserialize)]
-struct LinuxPoliciesPayload {
-    policies: Vec<ApplicablePolicyJson>,
-}
-
-#[derive(Deserialize)]
-struct LinuxSoftwarePayload {
-    software: Vec<ApplicablePolicyJson>,
-}
-
-/// Deliberately separate from `ApplicablePolicyJson` (used by BOTH the
-/// policies and software payloads above) rather than adding a `document`
-/// field to that shared type: the software payload's `document` is a
-/// `SoftwareAssignment`, whose `version` is a `String` and which has no
-/// `policy_id` at all — the two document shapes are incompatible, and
-/// reusing one struct across both risks a subtle deserialization
-/// footgun. This type is only ever parsed out of a `*Policies` payload.
+/// The fields every platform's policy document has. A software assignment
+/// is a different document (`SoftwareSummary`): its `version` is a text and
+/// it has no `policy_id`.
 #[derive(Deserialize)]
 struct PolicyDocumentSummary {
     policy_id: String,
@@ -3292,6 +3479,27 @@ struct ApplicablePolicyDetailJson {
 #[derive(Deserialize)]
 struct PoliciesDetailPayload {
     policies: Vec<ApplicablePolicyDetailJson>,
+}
+
+#[derive(Deserialize)]
+struct SoftwareSummary {
+    package_id: String,
+    #[serde(default)]
+    display_name: String,
+    version: String,
+    #[serde(default)]
+    action: String,
+}
+
+#[derive(Deserialize)]
+struct ApplicableSoftwareJson {
+    iat: u64,
+    document: SoftwareSummary,
+}
+
+#[derive(Deserialize)]
+struct SoftwarePayload {
+    software: Vec<ApplicableSoftwareJson>,
 }
 
 /// Flat (non-nested) shape for `--json` output — easy to `jq` without
@@ -3351,31 +3559,32 @@ fn unwrap_envelope(env: dds_core::envelope::SignedPolicyEnvelope, expected_kind:
     use base64::Engine as _;
     if env.kind != expected_kind {
         eprintln!(
-            "warning: envelope kind {:?} does not match expected {:?} — refusing to parse",
+            "Error: The node answered with {:?} instead of {:?}. The tool and the node may be \
+             different versions; update DDS on this machine.",
             env.kind, expected_kind
         );
         std::process::exit(1);
     }
     let b64 = base64::engine::general_purpose::STANDARD;
     let payload = b64.decode(&env.payload_b64).unwrap_or_else(|e| {
-        eprintln!("envelope payload_b64 decode failed: {e}");
+        eprintln!("Error: The answer of the node is damaged: {e}");
         std::process::exit(1);
     });
     if let Ok(pinned_b64) = std::env::var("DDS_NODE_PUBKEY") {
         let pinned = b64.decode(pinned_b64.trim()).unwrap_or_else(|e| {
-            eprintln!("DDS_NODE_PUBKEY is not valid base64: {e}");
+            eprintln!("Error: DDS_NODE_PUBKEY is not valid base64: {e}");
             std::process::exit(1);
         });
         let pinned: [u8; 32] = pinned.as_slice().try_into().unwrap_or_else(|_| {
-            eprintln!("DDS_NODE_PUBKEY must decode to 32 bytes");
+            eprintln!("Error: DDS_NODE_PUBKEY is not a public key of a node.");
             std::process::exit(1);
         });
         let sig = b64.decode(&env.signature_b64).unwrap_or_else(|e| {
-            eprintln!("envelope signature_b64 decode failed: {e}");
+            eprintln!("Error: The signature of the answer is damaged: {e}");
             std::process::exit(1);
         });
         let sig: [u8; 64] = sig.as_slice().try_into().unwrap_or_else(|_| {
-            eprintln!("envelope signature must be 64 bytes");
+            eprintln!("Error: The signature of the answer is damaged.");
             std::process::exit(1);
         });
         if dds_core::envelope::verify_envelope(
@@ -3388,11 +3597,11 @@ fn unwrap_envelope(env: dds_core::envelope::SignedPolicyEnvelope, expected_kind:
         )
         .is_err()
         {
-            eprintln!("envelope signature did not verify against DDS_NODE_PUBKEY");
+            eprintln!(
+                "Error: The answer was not signed by the node in DDS_NODE_PUBKEY. Do not trust it."
+            );
             std::process::exit(1);
         }
-    } else {
-        eprintln!("note: DDS_NODE_PUBKEY unset — skipping signature verification (dev mode)");
     }
     payload
 }
@@ -3412,30 +3621,6 @@ struct ClaimAccountResponse {
     groups: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct AuditEntry {
-    action: String,
-    node_urn: String,
-    timestamp: u64,
-    token_cbor_b64: String,
-    /// Phase B.2 — full CBOR-encoded signed `AuditLogEntry`. Older
-    /// nodes that have not yet shipped the field deserialise to `None`.
-    #[serde(default)]
-    entry_cbor_b64: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    chain_hash_hex: Option<String>,
-    #[serde(default)]
-    prev_hash_hex: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AuditEntriesResponse {
-    entries: Vec<AuditEntry>,
-    total: usize,
-}
-
 #[cfg(test)]
 mod admin_vouch_contract_tests {
     //! **AUDIT-2026-06-12 R2 follow-up** — the CLI's `AdminVouchRequest`
@@ -3448,12 +3633,30 @@ mod admin_vouch_contract_tests {
     //! instead of at runtime.
 
     use super::{
-        AdminRevokeVouchRequest, AdminVouchRequest, EnrollUserRequest, SessionAssertRequest,
+        AdminRevokeVouchRequest, AdminVouchRequest, DeviceBindingRequest, EnrollUserRequest,
+        SessionAssertRequest,
     };
     use dds_node::http::{
-        AdminRevokeVouchRequestJson, AdminVouchRequestJson, AssertionSessionRequestJson,
-        EnrollUserRequestJson,
+        AdminDeviceBindingRequest, AdminRevokeVouchRequestJson, AdminVouchRequestJson,
+        AssertionSessionRequestJson, EnrollUserRequestJson,
     };
+
+    #[test]
+    fn device_binding_request_matches_server_contract() {
+        let value = serde_json::to_value(DeviceBindingRequest {
+            device_urn: "urn:vouchsafe:pc.7k3mf9".into(),
+            uid: None,
+            sid: Some("S-1-5-18".into()),
+            replace: false,
+        })
+        .unwrap();
+        let server: AdminDeviceBindingRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(server.device_urn, "urn:vouchsafe:pc.7k3mf9");
+        assert_eq!(
+            (server.uid, server.sid.as_deref()),
+            (None, Some("S-1-5-18"))
+        );
+    }
 
     fn sample(client_data_json_b64: Option<String>) -> AdminVouchRequest {
         AdminVouchRequest {
@@ -3741,6 +3944,7 @@ mod policy_version_json_tests {
             issuer: "urn:vouchsafe:admin.xyz".into(),
             iat: 1_700_000_000,
             document: MacOsPolicyDocument {
+                published_at: None,
                 policy_id: "accounts/engineering-laptops".into(),
                 display_name: "Engineering laptop local accounts".into(),
                 version: 3,

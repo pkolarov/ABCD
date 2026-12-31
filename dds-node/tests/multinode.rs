@@ -89,6 +89,7 @@ async fn spawn_node_with_bootstrap(org: &str, bootstrap_peers: Vec<String>) -> (
         },
         trusted_roots: Vec::new(),
         bootstrap_admin_urn: None,
+        promoted_roots: Vec::new(),
         identity_path: None,
         expiry_scan_interval_secs: 60,
         unanchored_identity_ttl_days: 0,
@@ -164,6 +165,7 @@ async fn spawn_node(org: &str) -> (DdsNode, TempDir) {
         },
         trusted_roots: Vec::new(),
         bootstrap_admin_urn: None,
+        promoted_roots: Vec::new(),
         identity_path: None,
         expiry_scan_interval_secs: 60,
         unanchored_identity_ttl_days: 0,
@@ -1039,17 +1041,26 @@ async fn bootstrap_redial_noop_without_configured_peers() {
 
 /// Regression gate for NET-REDIAL-1 (2026-05-01).
 ///
-/// Verifies that `try_bootstrap_redial` is a no-op when the node already
-/// has at least one connected peer — we only redial when orphaned.
+/// A bootstrap peer that is connected is not dialed again. One that is not
+/// connected is, even while other peers are: a restarted anchor cannot dial
+/// the members back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bootstrap_redial_noop_when_already_connected() {
+async fn bootstrap_redial_dials_only_the_peers_that_are_missing() {
     let (mut anchor, _ad) = spawn_node("redial-skip").await;
     let anchor_pid = anchor.peer_id;
     let anchor_addr = wait_for_listen(&mut anchor).await;
     let anchor_multiaddr = format!("{}/p2p/{}", anchor_addr, anchor_pid);
 
-    let (mut member, _md) =
-        spawn_node_with_bootstrap("redial-skip", vec![anchor_multiaddr.clone()]).await;
+    let away = libp2p::identity::Keypair::generate_ed25519()
+        .public()
+        .to_peer_id();
+    let away_multiaddr = format!("/ip4/127.0.0.1/tcp/1/p2p/{away}");
+    let (mut member, _md) = spawn_node_with_bootstrap(
+        "redial-skip",
+        vec![anchor_multiaddr.clone(), away_multiaddr.clone()],
+    )
+    .await;
+    assert_eq!(member.bootstrap_addrs_to_dial().len(), 2);
     let member_addr = wait_for_listen(&mut member).await;
     let member_pid = member.peer_id;
 
@@ -1082,7 +1093,9 @@ async fn bootstrap_redial_noop_when_already_connected() {
         "member should be connected to anchor"
     );
 
-    // With at least one peer, try_bootstrap_redial must be a no-op.
+    assert_eq!(
+        member.bootstrap_addrs_to_dial(),
+        [away_multiaddr.parse::<Multiaddr>().unwrap()]
+    );
     member.try_bootstrap_redial();
-    // Reaching here without crash is the pass criterion.
 }

@@ -239,6 +239,7 @@ fn write_node_fixture(
         },
         trusted_roots,
         bootstrap_admin_urn: None,
+        promoted_roots: Vec::new(),
         identity_path: None,
         expiry_scan_interval_secs: 1,
         unanchored_identity_ttl_days: 0,
@@ -264,14 +265,24 @@ struct RunningNode {
 
 impl RunningNode {
     fn spawn(fixture: NodeFixture) -> Self {
-        let child = dds_node_bin()
+        let child = Self::start(&fixture);
+        Self { fixture, child }
+    }
+
+    fn start(fixture: &NodeFixture) -> Child {
+        dds_node_bin()
             .arg("run")
             .arg(&fixture.config_path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap();
-        Self { fixture, child }
+            .unwrap()
+    }
+
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = Self::start(&self.fixture);
     }
 }
 
@@ -355,6 +366,7 @@ impl Publisher {
             },
             trusted_roots: Vec::new(),
             bootstrap_admin_urn: None,
+            promoted_roots: Vec::new(),
             identity_path: None,
             expiry_scan_interval_secs: 60,
             unanchored_identity_ttl_days: 0,
@@ -493,6 +505,7 @@ async fn enroll_user_fido2(
             authenticator_type: "platform".to_string(),
             client_data_json_b64: None,
             challenge_id: None,
+            allow_duplicate: false,
         })
         .send()
         .await
@@ -506,7 +519,6 @@ async fn enroll_user_fido2(
 }
 
 /// Issue a session via FIDO2 assertion (POST /v1/session/assert).
-/// Fetches a fresh server challenge, builds the correct clientDataJSON, and signs.
 async fn post_session_assert(
     client: &Client,
     api_url: &str,
@@ -514,6 +526,59 @@ async fn post_session_assert(
     signing_key: &SigningKey,
     rp_id: &str,
 ) -> reqwest::Response {
+    let assertion =
+        signed_assertion(client, api_url, credential_id_b64, signing_key, rp_id, 1).await;
+    client
+        .post(format!("{api_url}/v1/session/assert"))
+        .json(&assertion)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// Approve `subject_urn` for `purpose` with an administrator's key
+/// (POST /v1/admin/vouch). The key has no signature counter, so it can be
+/// used repeatedly.
+async fn approve(
+    client: &Client,
+    api_url: &str,
+    (credential_id_b64, signing_key): (&str, &SigningKey),
+    subject_urn: &str,
+    purpose: &str,
+) -> serde_json::Value {
+    let assertion = signed_assertion(
+        client,
+        api_url,
+        credential_id_b64,
+        signing_key,
+        "dds.local",
+        0,
+    )
+    .await;
+    let mut body = serde_json::to_value(assertion).unwrap();
+    body["subject_urn"] = subject_urn.into();
+    body["purpose"] = purpose.into();
+    let resp = client
+        .post(format!("{api_url}/v1/admin/vouch"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = resp.json().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// Fetches a fresh server challenge, builds the correct clientDataJSON, and signs.
+async fn signed_assertion(
+    client: &Client,
+    api_url: &str,
+    credential_id_b64: &str,
+    signing_key: &SigningKey,
+    rp_id: &str,
+    sign_count: u32,
+) -> AssertionSessionRequestJson {
     use ed25519_dalek::Signer as _;
     use sha2::Digest;
 
@@ -533,28 +598,23 @@ async fn post_session_assert(
     );
     let cdh: [u8; 32] = sha2::Sha256::digest(cdj.as_bytes()).into();
 
-    let auth_data = build_assertion_auth_data(rp_id, 1);
+    let auth_data = build_assertion_auth_data(rp_id, sign_count);
     let mut signed_msg = Vec::new();
     signed_msg.extend_from_slice(&auth_data);
     signed_msg.extend_from_slice(&cdh);
     let sig = signing_key.sign(&signed_msg);
 
-    client
-        .post(format!("{api_url}/v1/session/assert"))
-        .json(&AssertionSessionRequestJson {
-            subject_urn: None,
-            credential_id: credential_id_b64.to_string(),
-            challenge_id: ch.challenge_id,
-            client_data_hash: encode_b64(&cdh),
-            authenticator_data: encode_b64(&auth_data),
-            signature: encode_b64(&sig.to_bytes()),
-            duration_secs: Some(300),
+    AssertionSessionRequestJson {
+        subject_urn: None,
+        credential_id: credential_id_b64.to_string(),
+        challenge_id: ch.challenge_id,
+        client_data_hash: encode_b64(&cdh),
+        authenticator_data: encode_b64(&auth_data),
+        signature: encode_b64(&sig.to_bytes()),
+        duration_secs: Some(300),
 
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap()
+        ..Default::default()
+    }
 }
 
 #[allow(dead_code)]
@@ -671,10 +731,16 @@ async fn binary_http_api_end_to_end() {
         rp_id,
     )
     .await;
-    // Without a vouch, expect failure (subject has no granted purposes).
+    // Without a vouch, expect failure (subject has no granted purposes),
+    // and a reason the person can act on: the key itself was fine.
+    assert_eq!(session_resp.status(), 403);
+    let refusal: serde_json::Value = session_resp.json().await.unwrap();
+    assert_eq!(refusal["error"], "not_approved", "{refusal}");
     assert!(
-        !session_resp.status().is_success(),
-        "session should fail without vouch"
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("administrator")
     );
 
     let policy_resp = client
@@ -732,6 +798,7 @@ async fn binary_http_api_end_to_end() {
             authenticator_type: "platform".to_string(),
             client_data_json_b64: None,
             challenge_id: None,
+            allow_duplicate: false,
         })
         .send()
         .await
@@ -842,4 +909,160 @@ async fn binary_nodes_converge_on_gossip_and_revocation() {
         );
         sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// Everything a new domain needs before its first policy is live, over the
+/// real binary: set up the administrator, allow this node to publish,
+/// publish. Then the node restarts, and nothing of it may be lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_policy_of_a_new_domain_survives_a_restart() {
+    warmup_binary();
+    let _lock = BIN_TEST_LOCK
+        .get_or_init(tokio::sync::Mutex::default)
+        .lock()
+        .await;
+    let client = Client::new();
+    let domain_key = dds_domain::DomainKey::from_secret_bytes("first-day.local", [29u8; 32]);
+    let fixture = write_node_fixture(
+        "first-day",
+        &domain_key,
+        Vec::new(),
+        Vec::new(),
+        reserve_port(),
+        reserve_port(),
+    );
+    std::fs::write(fixture.db_path.with_file_name(".bootstrap"), "").unwrap();
+    let mut node = RunningNode::spawn(fixture);
+    let api = node.fixture.api_url.clone();
+    wait_for_status(&client, &api).await;
+    let post = |path: &str, body: serde_json::Value| {
+        let request = client.post(format!("{api}{path}")).json(&body);
+        async move {
+            let resp = request.send().await.unwrap();
+            let status = resp.status().as_u16();
+            (status, resp.json::<serde_json::Value>().await.unwrap())
+        }
+    };
+
+    let rp_id = "dds.local";
+    let admin_sk = SigningKey::generate(&mut OsRng);
+    let attestation = build_packed_self_attestation(rp_id, b"admin", &admin_sk, &[0u8; 32]);
+    let admin_cred = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"admin");
+    let (status, body) = post(
+        "/v1/admin/setup",
+        serde_json::json!({
+            "label": "ada", "display_name": "Ada", "credential_id": admin_cred,
+            "attestation_object_b64": encode_b64(&attestation),
+            "client_data_hash_b64": encode_b64(&[0u8; 32]),
+            "rp_id": rp_id, "authenticator_type": "cross-platform",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(
+        "/v1/enroll/device",
+        serde_json::json!({
+            "label": "lab-1", "device_id": "DDS-LAB1", "hostname": "lab-1", "os": "Linux",
+            "os_version": "6", "tags": ["lab"],
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["peers_reached"], 0, "nobody else is there yet");
+    let device_urn = body["urn"].as_str().unwrap().to_string();
+
+    let publish = serde_json::json!({
+        "platform": "linux",
+        "auto_version": true,
+        "document": {
+            "policy_id": "lab/tools", "display_name": "Lab tools", "settings": [],
+            "scope": { "device_tags": ["lab"] }, "enforcement": "Enforce",
+            "linux": { "packages": [{ "name": "curl", "action": "Install" }] },
+        },
+    });
+    let (status, body) = post("/v1/policy/publish", publish.clone()).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"], "publisher_not_authorized");
+    let (status, body) = post(
+        "/v1/policy/publisher-init?platform=linux",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let node_urn = body["node_urn"].as_str().unwrap();
+    let admin = (admin_cred.as_str(), &admin_sk);
+    approve(&client, &api, admin, node_urn, "dds:policy-publisher-linux").await;
+    let (status, body) = post("/v1/policy/publish", publish.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["matching_hostnames"], serde_json::json!(["lab-1"]));
+
+    node.restart();
+    wait_for_status(&client, &api).await;
+    let policies: serde_json::Value = client
+        .get(format!("{api}/v1/linux/policies?device_urn={device_urn}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let served = String::from_utf8(decode_b64(policies["payload_b64"].as_str().unwrap())).unwrap();
+    assert!(served.contains("lab/tools"), "{served}");
+    let (status, body) = post("/v1/policy/publish", publish).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["version"], 2, "the first one is still known");
+
+    // The administrator is still one, and can let somebody in.
+    let (bob_cred, bob_sk) = enroll_user_fido2(&client, &api, "bob", rp_id).await;
+    let users: serde_json::Value = client
+        .get(format!("{api}/v1/enrolled-users"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let users = users["users"].as_array().unwrap();
+    let bob = users.iter().find(|u| u["display_name"] == "bob").unwrap();
+    let bob = bob["subject_urn"].as_str().unwrap();
+    approve(&client, &api, admin, bob, "dds:session").await;
+    let session = post_session_assert(&client, &api, &bob_cred, &bob_sk, rp_id).await;
+    assert_eq!(session.status(), 200);
+}
+
+/// The setting is documented but not available. The node has to say what to
+/// write instead.
+#[tokio::test]
+async fn a_node_with_the_tpm2_backend_says_what_works() {
+    let _lock = BIN_TEST_LOCK
+        .get_or_init(tokio::sync::Mutex::default)
+        .lock()
+        .await;
+    let fixture = write_node_fixture(
+        "node-tpm2",
+        &dds_domain::DomainKey::generate("tpm2.local", &mut OsRng),
+        Vec::new(),
+        Vec::new(),
+        reserve_port(),
+        reserve_port(),
+    );
+    let config = std::fs::read_to_string(&fixture.config_path).unwrap();
+    let software = "admission_key_backend = \"software\"";
+    assert!(config.contains(software), "{config}");
+    let config = config.replace(software, "admission_key_backend = \"tpm2\"");
+    std::fs::write(&fixture.config_path, config).unwrap();
+
+    let out = dds_node_bin()
+        .arg("run")
+        .arg(&fixture.config_path)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        text.contains("\"tpm2\" is not available yet. Set it to \"software\"")
+            && !text.contains("Phase"),
+        "{text}"
+    );
 }

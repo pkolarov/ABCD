@@ -28,8 +28,8 @@ public sealed class WindowsPasswordPolicyOperations : IPasswordPolicyOperations
 
         return new PasswordPolicyState(
             MinLength: info0.usrmod0_min_passwd_len,
-            MaxAgeDays: SecondsTodays(info0.usrmod0_max_passwd_age),
-            MinAgeDays: SecondsTodays(info0.usrmod0_min_passwd_age),
+            MaxAgeDays: PasswordAge.SecondsToDays(info0.usrmod0_max_passwd_age),
+            MinAgeDays: PasswordAge.SecondsToDays(info0.usrmod0_min_passwd_age),
             HistorySize: info0.usrmod0_password_hist_len,
             ComplexityRequired: complexity,
             LockoutThreshold: info3.usrmod3_lockout_threshold,
@@ -46,14 +46,14 @@ public sealed class WindowsPasswordPolicyOperations : IPasswordPolicyOperations
     public void SetMaxAgeDays(uint value)
     {
         var info = GetModalsLevel0();
-        info.usrmod0_max_passwd_age = DaysToSeconds(value);
+        info.usrmod0_max_passwd_age = PasswordAge.MaxAgeDaysToSeconds(value);
         SetModalsLevel0(info);
     }
 
     public void SetMinAgeDays(uint value)
     {
         var info = GetModalsLevel0();
-        info.usrmod0_min_passwd_age = DaysToSeconds(value);
+        info.usrmod0_min_passwd_age = PasswordAge.MinAgeDaysToSeconds(value);
         SetModalsLevel0(info);
     }
 
@@ -242,12 +242,6 @@ public sealed class WindowsPasswordPolicyOperations : IPasswordPolicyOperations
     // ----------------------------------------------------------------
     // Unit conversion
     // ----------------------------------------------------------------
-
-    private static uint SecondsTodays(uint seconds) =>
-        seconds == uint.MaxValue ? 0 : seconds / 86400;
-
-    private static uint DaysToSeconds(uint days) =>
-        days == 0 ? uint.MaxValue : days * 86400;
 
     private static uint SecondsToMinutes(uint seconds) =>
         seconds / 60;

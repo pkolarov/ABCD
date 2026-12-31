@@ -24,6 +24,10 @@ public:
     // Disconnect from the pipe.
     void Disconnect();
 
+    // Makes a call that another thread is waiting in return now, and every
+    // later call on this object fail. For shutting that thread down.
+    void Abort();
+
     // Returns TRUE if the pipe handle is valid and connected.
     BOOL IsConnected() const;
 
@@ -58,7 +62,9 @@ public:
     );
 
     // Read the next message from the pipe (for receiving async progress notifications).
-    // Returns TRUE if a message was read, FALSE on timeout or error.
+    // Returns TRUE if a message was read, FALSE on timeout or error. When the
+    // bridge has gone away the pipe is closed, so IsConnected() tells a dead
+    // connection (stop waiting) from a timeout (keep waiting).
     BOOL ReadMessage(
         _Out_ IPC_MESSAGE_HEADER* pHeader,
         _Out_writes_bytes_(bufferSize) BYTE* pBuffer,
@@ -96,7 +102,9 @@ public:
         _Out_ UINT32* pSeqId
     );
 
-    // Cancel an in-progress authentication.
+    // Cancel an in-progress authentication. Safe to call from a LogonUI thread
+    // while another thread waits in ReadMessage(): it does not take the lock
+    // that the reader holds and gives up after a fraction of a second.
     BOOL CancelAuth(_In_ UINT32 targetSeqId);
 
     // Begin enrollment for a user (async -- call ReadMessage for ENROLL_PROGRESS / ENROLL_RESULT).
@@ -134,23 +142,34 @@ public:
     );
 
     // List DDS users available on a device.
-    // Returns the number of users, or -1 on error.
+    // Returns the number of users, or -1 on error. On success the buffer holds
+    // IPC_MESSAGE_HEADER, IPC_RESP_DDS_USER_LIST (with the bridge's status) and
+    // the entries.
     INT32 ListDdsUsers(
         _In_ PCWSTR pszDeviceUrn,
         _Out_writes_bytes_(responseBufferSize) BYTE* pResponseBuffer,
-        _In_ DWORD responseBufferSize
+        _In_ DWORD responseBufferSize,
+        _In_ DWORD timeoutMs = IPC_PIPE::PIPE_STATUS_MS
     );
 
 private:
     HANDLE m_hPipe;
     UINT32 m_lastSeqId;
+    volatile LONG m_aborted;
     // Serialises all public pipe operations across threads. The CP DLL shares
     // a single CIpcPipeClient between the BridgePoll thread (status / user
     // listing) and the LogonUI thread (_EnumerateCredentials). Without this
     // lock, concurrent WriteFile/ReadFile on the same handle can interleave
     // message frames and let one thread consume the other's response.
     CRITICAL_SECTION m_cs;
+    // Held only while bytes are written or the handle is replaced, so a cancel
+    // can be sent while a read under m_cs is still waiting. Order: m_cs, then
+    // m_csWrite.
+    CRITICAL_SECTION m_csWrite;
 
+    void ClosePipe();
+    void ClosePipeIfDead(_In_ DWORD win32Error);
+    BOOL WriteUnlocked(_In_reads_bytes_(len) const BYTE* pData, _In_ DWORD len, _In_ DWORD timeoutMs, _Out_ DWORD* pError);
     BOOL WriteRaw(_In_reads_bytes_(len) const BYTE* pData, _In_ DWORD len);
     BOOL ReadRaw(_Out_writes_bytes_(bufferSize) BYTE* pBuffer, _In_ DWORD bufferSize, _Out_ DWORD* pBytesRead, _In_ DWORD timeoutMs);
 };

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     E2E assertions for Onboarding Wizard — Branch C (enroll FIDO2 key on
     an existing account).
@@ -10,7 +10,8 @@
 
     Asserts:
       * vault.dat exists at %ProgramData%\DDS\vault.dat
-      * vault.dat references the current user SID (best-effort byte search)
+      * vault.dat references the current user SID (byte search after DPAPI
+        decryption, so run this elevated)
       * dds-enroll-user.exe is on disk (sanity-check the MSI staged it)
 
     The Branch C wizard also POSTs /v1/enroll/user — verifying that
@@ -48,7 +49,11 @@ Assert "vault.dat exists"           (Test-Path $VaultPath)
 if (Test-Path $VaultPath) {
     $sid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
     try {
-        $bytes = [IO.File]::ReadAllBytes($VaultPath)
+        # The vault is one DPAPI blob; the SID is only visible after decryption.
+        Add-Type -AssemblyName System.Security
+        $bytes = [Security.Cryptography.ProtectedData]::Unprotect(
+            [IO.File]::ReadAllBytes($VaultPath), $null,
+            [Security.Cryptography.DataProtectionScope]::LocalMachine)
         $needle = [Text.Encoding]::Unicode.GetBytes($sid)
         $found = $false
         for ($i = 0; $i -le ($bytes.Length - $needle.Length); $i++) {
@@ -67,6 +72,9 @@ if (Test-Path $VaultPath) {
 # Sanity-check the wizard helpers were installed.
 foreach ($p in @(
     'bin\DdsConsole.ps1',
+    'bin\DdsConsole.Logic.ps1',
+    'bin\DdsSetup.Logic.ps1',
+    'bin\Backup-DdsDomainKey.ps1',
     'bin\Get-DdsOnboardingState.ps1',
     'bin\Bootstrap-DdsDomain.ps1',
     'bin\Enroll-DdsDevice.ps1',

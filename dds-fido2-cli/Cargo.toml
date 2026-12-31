@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 ctap-hid-fido2 = "3.5"
+# Where the local node is, and how its errors are worded (shared with `dds`).
+dds-domain = { path = "../dds-domain" }
 # UDS transport (macOS/Linux `dds-node` defaults `network.api_addr` to
 # `unix:/.../dds.sock`, and both platforms set `trust_loopback_tcp_admin =
 # false` — a plain reqwest TCP client cannot reach a real node). Mirrors

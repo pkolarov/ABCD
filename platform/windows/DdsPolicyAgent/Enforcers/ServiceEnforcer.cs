@@ -2,6 +2,7 @@
 
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using DDS.PolicyAgent.State;
 using Microsoft.Extensions.Logging;
 
 namespace DDS.PolicyAgent.Enforcers;
@@ -50,33 +51,33 @@ public sealed class ServiceEnforcer : IEnforcer
     }
 
     public Task<EnforcementOutcome> ApplyAsync(
-        JsonElement directive, EnforcementMode mode, CancellationToken ct = default)
+        JsonElement directive, EnforcementMode mode, IManagedInventory inventory,
+        CancellationToken ct = default)
     {
         if (directive.ValueKind != JsonValueKind.Array)
             return Task.FromResult(new EnforcementOutcome(EnforcementStatus.Skipped));
 
-        var changes = new List<string>();
-        string? firstError = null;
-        var overallStatus = EnforcementStatus.Ok;
+        var section = new SectionResult();
 
         foreach (var item in directive.EnumerateArray())
         {
             try
             {
-                var result = ApplyOne(item, mode);
-                changes.Add(result);
+                section.Applied(ApplyOne(item, mode));
+                if (mode == EnforcementMode.Enforce
+                    && ExtractManagedKey(item) is { } name
+                    && _ops.ServiceExists(name))
+                    inventory.AddManagedItem(ManagedCategory.Services, name);
             }
             catch (Exception ex)
             {
                 var desc = DescribeDirective(item);
                 _log.LogError(ex, "Service enforcer failed on {Directive}", desc);
-                changes.Add($"FAILED: {desc} — {ex.Message}");
-                firstError ??= ex.Message;
-                overallStatus = EnforcementStatus.Failed;
+                section.Failed(desc, ex.Message);
             }
         }
 
-        return Task.FromResult(new EnforcementOutcome(overallStatus, firstError, changes));
+        return Task.FromResult(section.ToOutcome());
     }
 
     private string ApplyOne(JsonElement item, EnforcementMode mode)
@@ -130,6 +131,10 @@ public sealed class ServiceEnforcer : IEnforcer
                 if (_ops.ServiceExists(name) && _ops.GetRunState(name) != "Stopped")
                 {
                     _ops.StopService(name);
+                    if (_ops.GetRunState(name) == "Running")
+                        throw new InvalidOperationException(
+                            $"Windows does not let {name} be stopped while it runs. "
+                            + "Set start_type to Disabled and restart the PC.");
                     _log.LogInformation("Service: stopped '{Name}'", name);
                     return $"Stop '{name}'";
                 }

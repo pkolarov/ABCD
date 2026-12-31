@@ -3,7 +3,7 @@
   "display_name": "Engineering laptop local accounts",
   "version": 1,
   "scope": {
-    "device_tags": ["mac-eng"],
+    "device_tags": ["auto-provisioned"],
     "org_units": [],
     "identity_urns": []
   },

@@ -68,8 +68,9 @@ public class AccountEnforcerTests
     public async Task Delete_existing_user()
     {
         _ops.CreateUser("temp", null, null);
+        var createdByDds = new TrackingAppliedStateStore(new() { ["accounts"] = ["temp"] });
         var dir = Parse("""[{"username":"temp","action":"Delete"}]""");
-        var r = await _enforcer.ApplyAsync(dir, EnforcementMode.Enforce);
+        var r = await _enforcer.ApplyAsync(dir, EnforcementMode.Enforce, createdByDds);
         Assert.Equal(EnforcementStatus.Ok, r.Status);
         Assert.False(_ops.UserExists("temp"));
     }

@@ -68,12 +68,17 @@ pub fn cef_severity(action: &str, sig_ok: bool) -> u8 {
     if !sig_ok {
         return 8;
     }
-    if action.ends_with(".rejected") || action == "apply.failed" {
+    if action.ends_with(".rejected") || action.ends_with(".failed") {
         return 4;
     }
     if matches!(
         action,
-        "revoke" | "burn" | "admin.bootstrap" | "admission.cert.revoked"
+        "revoke"
+            | "burn"
+            | "admin.bootstrap"
+            | "admin.renew"
+            | "admin.request"
+            | "admission.cert.revoked"
     ) {
         return 3;
     }
@@ -86,12 +91,17 @@ pub fn syslog_severity(action: &str, sig_ok: bool) -> u8 {
     if !sig_ok {
         return 1;
     }
-    if action.ends_with(".rejected") || action == "apply.failed" {
+    if action.ends_with(".rejected") || action.ends_with(".failed") {
         return 4;
     }
     if matches!(
         action,
-        "revoke" | "burn" | "admin.bootstrap" | "admission.cert.revoked"
+        "revoke"
+            | "burn"
+            | "admin.bootstrap"
+            | "admin.renew"
+            | "admin.request"
+            | "admission.cert.revoked"
     ) {
         return 5;
     }
@@ -126,6 +136,7 @@ fn cef_escape(s: &str) -> String {
             '=' => out.push_str("\\="),
             '|' => out.push_str("\\|"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             other => out.push(other),
         }
     }
@@ -143,6 +154,7 @@ fn cef_header_escape(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '|' => out.push_str("\\|"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             other => out.push(other),
         }
     }
@@ -219,7 +231,8 @@ pub fn format_iso8601_utc(unix_seconds: u64) -> String {
 }
 
 /// Escape an RFC 5424 STRUCTURED-DATA PARAM-VALUE: `\`, `]`, `"` get a
-/// leading backslash. Other characters pass through.
+/// leading backslash. A line break would end the event for a collector that
+/// reads line by line, so it is written as `\n`; the rest passes through.
 fn syslog_sd_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -227,6 +240,8 @@ fn syslog_sd_escape(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             ']' => out.push_str("\\]"),
             '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             other => out.push(other),
         }
     }
@@ -325,7 +340,11 @@ mod tests {
         // §5 default mapping.
         assert_eq!(cef_severity("attest", true), 2);
         assert_eq!(cef_severity("attest.rejected", true), 4);
-        assert_eq!(cef_severity("apply.failed", true), 4);
+        for failed in ["apply.failed", "policy.failed", "software.failed"] {
+            assert_eq!(cef_severity(failed, true), 4, "{failed}");
+            assert_eq!(syslog_severity(failed, true), 4, "{failed}");
+        }
+        assert_eq!(cef_severity("policy.applied", true), 2);
         assert_eq!(cef_severity("revoke", true), 3);
         assert_eq!(cef_severity("burn", true), 3);
         assert_eq!(cef_severity("admin.bootstrap", true), 3);
@@ -353,6 +372,21 @@ mod tests {
         assert_eq!(cef_escape("a=b|c\\d\nE"), "a\\=b\\|c\\\\d\\nE");
         assert_eq!(cef_escape(""), "");
         assert_eq!(cef_escape("plain"), "plain");
+    }
+
+    /// An agent reports errors as they come, often with several lines.
+    #[test]
+    fn an_error_with_several_lines_stays_one_event() {
+        let mut l = line("policy.failed", true);
+        l.reason = Some("access denied\r\n<104>1 2026-01-01T00:00:00Z h dds-cli - audit x");
+        for text in [
+            render_jsonl(&l),
+            render_cef(&l, "1"),
+            render_syslog(&l, "host"),
+        ] {
+            assert!(!text.contains(['\n', '\r']), "{text:?}");
+            assert!(text.contains("access denied\\r\\n<104>1"), "{text:?}");
+        }
     }
 
     #[test]

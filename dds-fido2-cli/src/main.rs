@@ -4,41 +4,45 @@
 //! bootstrap-admin setup, admin vouch, admin revoke-vouch) using raw
 //! CTAP2 (`ctap-hid-fido2`) instead of the Windows WebAuthn API.
 //!
-//! Exit codes: `0` success, `2` error. (Windows' `DdsEnrollUser.exe` also
-//! has a `3` "user cancelled" code sourced from the OS WebAuthn API's
-//! explicit Cancel button; raw CTAP2 has no equivalent UI-level
-//! cancellation — a key that's never touched just times out as an
+//! Exit codes: `0` success, `1` failed, `2` used the wrong way. (Windows'
+//! `DdsEnrollUser.exe` also has a `3` "user cancelled" code sourced from the
+//! OS WebAuthn API's explicit Cancel button; raw CTAP2 has no equivalent
+//! UI-level cancellation — a key that's never touched just times out as an
 //! ordinary error — so that code is not used here.)
 
 mod api;
+mod ceremony;
 mod fido2;
 mod store;
 
+use api::{ApiError, Sharing};
+use ceremony::PinEntry;
 use clap::{Parser, Subcommand};
+use dds_domain::local_node::{
+    HostOs, NODE_URL_ENV, present_or_hidden, resolve_node_url, sharing_note, utc_date,
+};
+use fido2::Key as _;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(
     name = "dds-fido2",
-    about = "FIDO2 ceremony tool for DDS admin operations (macOS/Linux)"
+    about = "Register people and approve them with a security key (macOS and Linux)"
 )]
 struct Cli {
-    /// dds-node HTTP API base URL. macOS/Linux packaged nodes default
-    /// `network.api_addr` to a Unix socket with
-    /// `trust_loopback_tcp_admin = false` — pass
-    /// `--node-url unix:/path/to/dds.sock` for those, or this falls
-    /// back to plain loopback TCP (dev/test nodes only).
-    #[arg(long, global = true, default_value = api::DEFAULT_NODE_URL)]
-    node_url: String,
+    /// Address of the DDS node: unix:<socket> or http(s)://…. Without it:
+    /// $DDS_NODE_URL, else the node installed on this machine.
+    #[arg(long, global = true)]
+    node_url: Option<String>,
 
-    /// WebAuthn relying party ID. Must match the rp_id the node's
-    /// enrolled credentials were created against.
+    /// Domain name the security keys are registered for. All machines of a
+    /// domain use the same one.
     #[arg(long, global = true, default_value = "dds.local")]
     rp_id: String,
 
-    /// Path to the admin credential store TOML file. Defaults to the
-    /// OS-appropriate location under DDS_ROOT.
+    /// File with the admins saved on this machine. Without it: the usual
+    /// place of an installed node.
     #[arg(long, global = true)]
     credential_store: Option<PathBuf>,
 
@@ -48,80 +52,97 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Register a brand-new person's FIDO2 key (bare enrollment). No
-    /// admin credential needed, no UV required. One touch.
+    /// Register a new person's security key. They touch their own key once;
+    /// an admin approves them afterwards with `vouch`.
     NewUser {
+        /// Short name, e.g. bob.
         #[arg(long)]
         label: String,
+        /// Full name, e.g. "Bob Novak".
         #[arg(long)]
         display_name: String,
+        /// Register the key although it is registered already.
+        #[arg(long)]
+        allow_duplicate: bool,
     },
 
-    /// Bootstrap the very first admin for a freshly-created domain.
-    /// Only succeeds once, and only while dds-node's `.bootstrap`
-    /// sentinel is present. Subsequent admins go through
-    /// `vouch --purpose dds:admin`.
+    /// Create the very first admin of a new domain. Works only once; more
+    /// admins are added with `vouch --purpose dds:admin`.
     AdminSetup {
-        /// Local credential-store label for this admin (not sent to
-        /// the server — purely for `--label` disambiguation on a box
-        /// with more than one admin credential).
+        /// Name under which this machine saves the admin, to tell several
+        /// admins apart.
         #[arg(long, default_value = "admin")]
         label: String,
-        /// Overwrite an existing credential-store entry under `--label`.
+        /// Replace the admin saved under this name.
         #[arg(long)]
         force: bool,
     },
 
-    /// Admin-vouch a subject for a purpose (admin's touch + PIN, UV
-    /// required). Used e.g. to approve a person for session login
-    /// (`--purpose dds:session`), promote a sub-admin
-    /// (`--purpose dds:admin`), or authorize a node to publish policy
-    /// (`--purpose dds:policy-publisher-<platform>`).
+    /// Approve a person or a node. The admin needs their security key and
+    /// its PIN or fingerprint.
     Vouch {
+        /// Whom to approve, see `dds cp enrolled-users`.
         #[arg(long)]
         subject_urn: String,
+        /// For what: dds:session (sign in), dds:admin (be an admin), or
+        /// dds:policy-publisher-<platform> (a node may publish policies).
         #[arg(long)]
         purpose: String,
-        /// Which stored admin credential to use — required if the
-        /// store holds more than one.
+        /// Which admin you are, when this machine has several, see
+        /// `dds-fido2 list-admins`.
         #[arg(long)]
         label: Option<String>,
-        /// Use this credential_id directly instead of the local store
-        /// (e.g. an admin whose credential was never registered on
-        /// this particular box). Mirrors `DdsEnrollUser.exe`'s
-        /// `--credential-id` escape hatch.
+        /// Use this credential ID instead of an admin saved on this machine.
         #[arg(long)]
         credential_id: Option<String>,
-        /// Read the PIN from one line of stdin instead of prompting
-        /// interactively. Scripted/e2e use only — never pass a PIN
-        /// through a shell variable that could land in history.
+        /// Read the PIN from standard input, for scripts. Do not put a PIN
+        /// into a command line: it stays in the shell history.
         #[arg(long)]
         pin_stdin: bool,
     },
 
-    /// Offboard a subject: revoke the vouches THIS admin issued for it
-    /// (admin's touch + PIN, UV required). Omit `--purpose` to revoke
-    /// every vouch this admin issued for the subject (full
-    /// offboarding); pass `--purpose dds:admin` to demote a sub-admin.
+    /// Take back the approvals this admin gave to a person or node.
     RevokeVouch {
+        /// Whose approvals to take back.
         #[arg(long)]
         subject_urn: String,
+        /// Only this one, e.g. dds:admin. Without it: all of them, so the
+        /// person can no longer sign in.
         #[arg(long)]
         purpose: Option<String>,
+        /// Which admin you are, when this machine has several, see
+        /// `dds-fido2 list-admins`.
         #[arg(long)]
         label: Option<String>,
+        /// Use this credential ID instead of an admin saved on this machine.
         #[arg(long)]
         credential_id: Option<String>,
+        /// Read the PIN from standard input, for scripts. Do not put a PIN
+        /// into a command line: it stays in the shell history.
         #[arg(long)]
         pin_stdin: bool,
     },
 
-    /// List admin credentials stored on this box (labels, truncated
-    /// credential_id, created_at, admin URN).
+    /// Give yourself, as an admin, another year. Do it before the old one
+    /// ends; afterwards it cannot be renewed.
+    RenewAdmin {
+        /// Which admin you are, when this machine has several, see
+        /// `dds-fido2 list-admins`.
+        #[arg(long)]
+        label: Option<String>,
+        /// Use this credential ID instead of an admin saved on this machine.
+        #[arg(long)]
+        credential_id: Option<String>,
+        /// Read the PIN from standard input, for scripts. Do not put a PIN
+        /// into a command line: it stays in the shell history.
+        #[arg(long)]
+        pin_stdin: bool,
+    },
+
+    /// List the admins saved on this machine.
     ListAdmins {
-        /// Emit JSON. Use this instead of parsing the TOML store
-        /// directly — the store's on-disk shape is not a stable
-        /// interface, this output is.
+        /// Print JSON. Scripts must use this and not the file itself, whose
+        /// format may change.
         #[arg(long)]
         json: bool,
     },
@@ -135,14 +156,27 @@ async fn main() {
         .clone()
         .unwrap_or_else(store::default_store_path);
 
+    let node = api::Node {
+        url: resolve_node_url(
+            cli.node_url.as_deref(),
+            std::env::var(NODE_URL_ENV).ok().as_deref(),
+            HostOs::current(),
+            present_or_hidden,
+        ),
+    };
+    let ctx = Context {
+        node,
+        rp_id: cli.rp_id,
+        store_path,
+    };
+
     let result = match cli.command {
         Command::NewUser {
             label,
             display_name,
-        } => cmd_new_user(&cli.node_url, &cli.rp_id, &label, &display_name).await,
-        Command::AdminSetup { label, force } => {
-            cmd_admin_setup(&cli.node_url, &cli.rp_id, &store_path, &label, force).await
-        }
+            allow_duplicate,
+        } => cmd_new_user(&ctx, &label, &display_name, allow_duplicate).await,
+        Command::AdminSetup { label, force } => cmd_admin_setup(&ctx, &label, force).await,
         Command::Vouch {
             subject_urn,
             purpose,
@@ -151,12 +185,11 @@ async fn main() {
             pin_stdin,
         } => {
             let auth = AdminAuth {
-                store_path: &store_path,
-                label: label.as_deref(),
-                credential_id_override: credential_id.as_deref(),
+                label,
+                credential_id,
                 pin_stdin,
             };
-            cmd_vouch(&cli.node_url, &cli.rp_id, auth, &subject_urn, &purpose).await
+            cmd_vouch(&ctx, auth, &subject_urn, &purpose).await
         }
         Command::RevokeVouch {
             subject_urn,
@@ -166,140 +199,225 @@ async fn main() {
             pin_stdin,
         } => {
             let auth = AdminAuth {
-                store_path: &store_path,
-                label: label.as_deref(),
-                credential_id_override: credential_id.as_deref(),
+                label,
+                credential_id,
                 pin_stdin,
             };
-            cmd_revoke_vouch(&cli.node_url, &cli.rp_id, auth, &subject_urn, purpose).await
+            cmd_revoke_vouch(&ctx, auth, &subject_urn, purpose).await
         }
-        Command::ListAdmins { json } => cmd_list_admins(&store_path, json),
+        Command::RenewAdmin {
+            label,
+            credential_id,
+            pin_stdin,
+        } => {
+            let auth = AdminAuth {
+                label,
+                credential_id,
+                pin_stdin,
+            };
+            cmd_renew_admin(&ctx, auth).await
+        }
+        Command::ListAdmins { json } => cmd_list_admins(&ctx.store_path, json),
     };
 
     if let Err(e) = result {
         eprintln!("Error: {e}");
-        std::process::exit(2);
+        std::process::exit(1);
     }
 }
 
+struct Context {
+    node: api::Node,
+    rp_id: String,
+    store_path: PathBuf,
+}
+
+fn open_key() -> Result<fido2::Device, String> {
+    fido2::Device::open().map_err(|p| p.text(None))
+}
+
+/// Warn when other machines do not know about a change yet.
+fn warn_if_not_shared(sharing: &Sharing, revoked: bool) {
+    if let Some(note) = sharing_note(sharing.published, sharing.peers_reached, revoked) {
+        eprintln!("Warning: {note}");
+    }
+}
+
+/// After this time a node drops a registration nobody approved:
+/// `unanchored_identity_ttl_days` in dds.toml, which hardly anybody changes.
+const UNAPPROVED_DAYS: u32 = 30;
+
 async fn cmd_new_user(
-    node_url: &str,
-    rp_id: &str,
+    ctx: &Context,
     label: &str,
     display_name: &str,
+    allow_duplicate: bool,
 ) -> Result<(), String> {
-    let device = fido2::Device::open()?;
+    // Ask the node before the key: a touch leaves a registration on the key
+    // even when nobody can save it.
+    let _: api::NodeInfoResponse = ctx.node.get("/v1/node/info").await?;
+    let device = open_key()?;
     // hmac-secret = true: this person may later log in to a Windows node,
     // whose credential vault is sealed with the assertion-time HMAC output.
     // It cannot be added to the credential afterwards. See
     // `fido2::Device::make_credential`.
-    let outcome = register_credential(&device, rp_id, label.as_bytes(), label, display_name, true)?;
+    let user = fido2::UserEntity {
+        id: label.as_bytes(),
+        name: label,
+        display_name,
+    };
+    let outcome = ceremony::register(&device, &ctx.rp_id, user, true, typed_pin())?;
 
     let req = api::EnrollUserRequest {
         label: label.to_string(),
         credential_id: fido2::b64url(&outcome.credential_id),
         attestation_object_b64: fido2::b64(&outcome.attestation_object),
         client_data_hash_b64: fido2::b64(&outcome.client_data_hash),
-        rp_id: rp_id.to_string(),
+        rp_id: ctx.rp_id.clone(),
         display_name: display_name.to_string(),
         authenticator_type: "cross-platform".to_string(),
         client_data_json_b64: None,
         challenge_id: None,
+        allow_duplicate,
     };
-    let resp: api::EnrollmentResponse = api::post_json(node_url, "/v1/enroll/user", &req).await?;
+    let resp: api::EnrollmentResponse = ctx
+        .node
+        .post("/v1/enroll/user", &req)
+        .await
+        .map_err(enroll_refusal)?;
 
     println!("Enrolled.");
     println!("  urn:           {}", resp.urn);
     println!("  jti:           {}", resp.jti);
     println!("  credential_id: {}", fido2::b64url(&outcome.credential_id));
-    println!("  published:     {}", resp.published);
+    println!("  published:     {}", resp.sharing.published);
+    // Scripts read the URN from the last line with "urn:", so none may follow.
+    println!(
+        "{display_name} is registered, but cannot sign in until an admin approves them: run \
+         `sudo dds-user`, or `sudo dds-fido2 vouch --subject-urn <the one above> --purpose \
+         dds:session`. A person whom nobody approves within {UNAPPROVED_DAYS} days is removed \
+         again and must be registered anew."
+    );
+    warn_if_not_shared(&resp.sharing, false);
     Ok(())
 }
 
-async fn cmd_admin_setup(
-    node_url: &str,
-    rp_id: &str,
-    store_path: &Path,
-    label: &str,
-    force: bool,
-) -> Result<(), String> {
-    let info: api::NodeInfoResponse = api::get_json(node_url, "/v1/node/info").await?;
+fn enroll_refusal(e: ApiError) -> String {
+    let ApiError::Refused(refused) = &e else {
+        return e.into();
+    };
+    if !refused.is("already_enrolled") {
+        return e.into();
+    }
+    let owner = match refused.field("existing_urn") {
+        Some(urn) => format!(" as {urn}"),
+        None => String::new(),
+    };
+    format!(
+        "This security key is already registered{owner}. Nothing was changed. If this person only \
+         waits for approval, approve them; to register the key a second time anyway, add \
+         --allow-duplicate."
+    )
+}
+
+async fn cmd_admin_setup(ctx: &Context, label: &str, force: bool) -> Result<(), String> {
+    // The node accepts the first admin only once. Everything that could
+    // fail afterwards on this machine is checked before.
+    store::check_label(&store::load(&ctx.store_path)?, label, force)?;
+    store::check_writable(&ctx.store_path)?;
+    let info: api::NodeInfoResponse = ctx.node.get("/v1/node/info").await?;
     if !info.admin_setup_available {
         return Err(
-            "Admin Setup is not available — an admin already exists for this domain, \
-             or the .bootstrap sentinel is absent."
+            "Admin setup is not open on this machine. If this domain already has an admin, run \
+             `sudo dds-user` and choose \"Make THIS machine able to approve things\" to create \
+             one here. To create the first admin of a new domain, run `sudo dds-enroll-admin`."
                 .to_string(),
         );
     }
 
-    let device = fido2::Device::open()?;
-    ensure_uv_available(&device)?;
+    let device = open_key()?;
+    let new_pin = prepare_admin_key(&device)?;
+    let display_name = admin_display_name(label);
 
     // hmac-secret = false: admins vouch, they never unseal a credential
     // vault. Mirrors DdsTrayAgent/AdminFlow.cpp:186.
-    let outcome = register_credential(
-        &device,
-        rp_id,
-        label.as_bytes(),
-        label,
-        "DDS Administrator",
-        false,
-    )?;
+    let user = fido2::UserEntity {
+        id: label.as_bytes(),
+        name: label,
+        display_name: &display_name,
+    };
+    let outcome = ceremony::register(&device, &ctx.rp_id, user, false, pin_or_typed(new_pin))?;
 
     let req = api::EnrollUserRequest {
         label: "admin".to_string(),
         credential_id: fido2::b64url(&outcome.credential_id),
         attestation_object_b64: fido2::b64(&outcome.attestation_object),
         client_data_hash_b64: fido2::b64(&outcome.client_data_hash),
-        rp_id: rp_id.to_string(),
-        display_name: "DDS Administrator".to_string(),
+        rp_id: ctx.rp_id.clone(),
+        display_name: display_name.clone(),
         authenticator_type: "cross-platform".to_string(),
         client_data_json_b64: None,
         challenge_id: None,
+        allow_duplicate: false,
     };
-    let resp: api::EnrollmentResponse = api::post_json(node_url, "/v1/admin/setup", &req).await?;
+    let resp: api::EnrollmentResponse = ctx.node.post("/v1/admin/setup", &req).await?;
 
-    let credential_id_b64url = fido2::b64url(&outcome.credential_id);
-    let mut cred_store = store::load(store_path)?;
-    store::add(
-        &mut cred_store,
-        label,
-        &credential_id_b64url,
-        now_epoch(),
-        Some(resp.urn.as_str()),
-        force,
-    )?;
-    store::save(store_path, &cred_store)?;
-
+    let admin = store::AdminCredential {
+        label: label.to_string(),
+        credential_id: fido2::b64url(&outcome.credential_id),
+        created_at: now_epoch(),
+        urn: Some(resp.urn.clone()),
+    };
     println!("Admin created.");
     println!("  urn:           {}", resp.urn);
     println!("  jti:           {}", resp.jti);
-    println!("  credential_id: {credential_id_b64url}");
-    println!("  published:     {}", resp.published);
-    println!("  stored under label {label:?} at {}", store_path.display());
+    println!("  credential_id: {}", admin.credential_id);
+    println!("  published:     {}", resp.sharing.published);
+    save_admin(&ctx.store_path, admin, force)?;
+    println!("  saved as \"{label}\" in {}", ctx.store_path.display());
+    println!("This security key is now an administrator's key on this machine.");
+    println!(
+        "If the domain already had an administrator, they must still promote this one (sudo \
+         dds-user, \"Promote a person to admin\") before the other machines accept its approvals."
+    );
+    warn_if_not_shared(&resp.sharing, false);
     Ok(())
 }
 
+/// The node has the admin already and will not create it again, so when
+/// saving fails the person needs everything to go on without it.
+fn save_admin(path: &Path, admin: store::AdminCredential, force: bool) -> Result<(), String> {
+    let credential_id = admin.credential_id.clone();
+    store::load(path)
+        .and_then(|mut s| {
+            store::add(&mut s, admin, force)?;
+            store::save(path, &s)
+        })
+        .map_err(|e| {
+            format!(
+                "The admin was created, but could not be saved on this machine. {e}\nWrite the \
+                 credential ID down now; without it this admin cannot approve anybody:\n  \
+                 {credential_id}\nTo approve people, add this to the command:\n  \
+                 --credential-id {credential_id}"
+            )
+        })
+}
+
 /// Which stored admin credential to authenticate with, and how. Shared
-/// by `vouch`/`revoke-vouch` and threaded through to
-/// `run_admin_assertion_ceremony` — bundled into one struct so neither
-/// site carries a long positional-argument list for what is really one
-/// "how do we prove we're an admin" concern.
-struct AdminAuth<'a> {
-    store_path: &'a Path,
-    label: Option<&'a str>,
-    credential_id_override: Option<&'a str>,
+/// by `vouch`/`revoke-vouch`.
+struct AdminAuth {
+    label: Option<String>,
+    credential_id: Option<String>,
     pin_stdin: bool,
 }
 
 async fn cmd_vouch(
-    node_url: &str,
-    rp_id: &str,
-    auth: AdminAuth<'_>,
+    ctx: &Context,
+    auth: AdminAuth,
     subject_urn: &str,
     purpose: &str,
 ) -> Result<(), String> {
-    let c = run_admin_assertion_ceremony(node_url, rp_id, auth, "vouch").await?;
+    let c = admin_confirms(ctx, auth, "approve").await?;
 
     let req = api::AdminVouchRequest {
         subject_urn: subject_urn.to_string(),
@@ -311,24 +429,107 @@ async fn cmd_vouch(
         signature: c.signature_b64,
         purpose: Some(purpose.to_string()),
     };
-    let resp: api::AdminVouchResponse = api::post_json(node_url, "/v1/admin/vouch", &req).await?;
+    let resp: api::AdminVouchResponse = ctx.node.post("/v1/admin/vouch", &req).await?;
 
     println!("Vouch result:");
     println!("  subject_urn: {subject_urn}");
     println!("  purpose:     {purpose}");
     println!("  jti:         {}", resp.vouch_jti);
-    println!("  published:   {}", resp.published);
+    println!("  published:   {}", resp.sharing.published);
+    println!("{}", approved_text(purpose));
+    warn_if_not_shared(&resp.sharing, false);
     Ok(())
 }
 
+async fn cmd_renew_admin(ctx: &Context, auth: AdminAuth) -> Result<(), String> {
+    let c = admin_confirms(ctx, auth, "renew your administrator rights").await?;
+
+    let req = api::AdminRenewRequest {
+        credential_id: c.credential_id_b64url,
+        challenge_id: c.challenge_id,
+        authenticator_data: c.authenticator_data_b64,
+        client_data_hash: c.client_data_hash_b64,
+        client_data_json_b64: None,
+        signature: c.signature_b64,
+    };
+    let resp: api::AdminRenewResponse = ctx.node.post("/v1/admin/renew", &req).await?;
+
+    println!("{}", renewed_text(&resp));
+    warn_if_not_shared(&resp.sharing, false);
+    Ok(())
+}
+
+/// What is now true after a renewal, and what somebody else has to do.
+fn renewed_text(resp: &api::AdminRenewResponse) -> String {
+    let mut text = format!(
+        "Renewed: {}\nYour registration is now valid until {}.",
+        resp.admin_urn,
+        utc_date(resp.registration_expires_at)
+    );
+    if resp.can_approve_until < resp.registration_expires_at {
+        text.push_str(&format!(
+            "\nBut you can approve others only until {}, when the approval that made you an \
+             admin ends. Before then another admin has to make you an admin again (sudo \
+             dds-user, \"Promote a person to admin\"; Windows: DDS Console, \"Make this person \
+             an admin\").",
+            utc_date(resp.can_approve_until)
+        ));
+    }
+    if !resp.approvals_to_repeat.is_empty() {
+        text.push_str("\nThese approvals were given to your old registration. Ask for them again:");
+        for a in &resp.approvals_to_repeat {
+            text.push_str(&format!(
+                "\n  {}  approved by {}, ends {}",
+                a.purpose,
+                a.approved_by,
+                utc_date(a.ends_at)
+            ));
+        }
+    }
+    text
+}
+
+/// The name of an admin in lists. Until they are promoted, the tools know
+/// an admin by the end of it.
+fn admin_display_name(label: &str) -> String {
+    match label.trim() {
+        "" | "admin" => "DDS Administrator".to_string(),
+        name => format!("{name} (DDS Administrator)"),
+    }
+}
+
+/// What is now true after an approval.
+fn approved_text(purpose: &str) -> String {
+    match purpose {
+        // What the approval opens differs by system; the wizards say it.
+        "dds:session" => "Approved. All machines of the domain learn this.".into(),
+        "dds:admin" => "Approved: this person is now an admin and may approve others.".into(),
+        "dds:software-publisher" => {
+            "Approved: this node may now publish software assignments.".into()
+        }
+        _ => match purpose.strip_prefix("dds:policy-publisher-") {
+            Some("macos") => "Approved: this node may now publish macOS policies.".into(),
+            Some("linux") => "Approved: this node may now publish Linux policies.".into(),
+            Some("windows") => "Approved: this node may now publish Windows policies.".into(),
+            _ => match purpose.strip_prefix("dds:admin-vouch:") {
+                // Also written before that admin is one.
+                Some(what) => format!(
+                    "Written down: this admin may approve others for {what}, as long as another \
+                     admin approves this admin."
+                ),
+                None => format!("Approved for {purpose}."),
+            },
+        },
+    }
+}
+
 async fn cmd_revoke_vouch(
-    node_url: &str,
-    rp_id: &str,
-    auth: AdminAuth<'_>,
+    ctx: &Context,
+    auth: AdminAuth,
     subject_urn: &str,
     purpose: Option<String>,
 ) -> Result<(), String> {
-    let c = run_admin_assertion_ceremony(node_url, rp_id, auth, "revoke-vouch").await?;
+    let c = admin_confirms(ctx, auth, "take back the approval").await?;
 
     let req = api::AdminRevokeVouchRequest {
         subject_urn: subject_urn.to_string(),
@@ -338,73 +539,108 @@ async fn cmd_revoke_vouch(
         client_data_hash: c.client_data_hash_b64,
         client_data_json_b64: None,
         signature: c.signature_b64,
-        purpose,
+        purpose: purpose.clone(),
     };
-    let resp: api::AdminRevokeVouchResponse =
-        api::post_json(node_url, "/v1/admin/revoke-vouch", &req).await?;
+    let resp: api::AdminRevokeVouchResponse = ctx.node.post("/v1/admin/revoke-vouch", &req).await?;
 
+    let text = revoked_text(purpose.as_deref(), &resp)?;
     println!("Revoke-vouch result:");
+    println!("  subject_urn: {subject_urn}");
     for r in &resp.revoked {
         println!(
-            "  revoked jti={} target={} purpose={:?}",
-            r.revoke_jti, r.target_jti, r.purpose
+            "  taken back:  {}  (jti {}, target {})",
+            any_purpose(&r.purpose),
+            r.revoke_jti,
+            r.target_jti
         );
     }
-    for f in &resp.foreign {
-        println!(
-            "  foreign (ask {} to revoke): target={} purpose={:?}",
-            f.issuer, f.target_jti, f.purpose
-        );
+    println!("  published:   {}", resp.sharing.published);
+    println!("{text}");
+    for w in &resp.warnings {
+        eprintln!("Warning: {w}");
     }
-    println!(
-        "  demoted_from_trusted_roots: {}",
-        resp.demoted_from_trusted_roots
-    );
-    println!("  published: {}", resp.published);
+    warn_if_not_shared(&resp.sharing, true);
     Ok(())
+}
+
+fn any_purpose(purpose: &Option<String>) -> &str {
+    purpose.as_deref().unwrap_or("any purpose")
+}
+
+/// What is now true after taking back approvals; an error when nothing was
+/// taken back, because then the person still has what they had.
+fn revoked_text(
+    purpose: Option<&str>,
+    resp: &api::AdminRevokeVouchResponse,
+) -> Result<String, String> {
+    let others: Vec<String> = resp
+        .foreign
+        .iter()
+        .map(|f| {
+            format!(
+                "\n  {}  approved by {}  (target {})",
+                any_purpose(&f.purpose),
+                f.issuer,
+                f.target_jti
+            )
+        })
+        .collect();
+    let others = others.concat();
+    match (resp.revoked.is_empty(), others.is_empty()) {
+        (true, true) => Err(
+            "Nothing was taken back: this person has no active approval from this admin."
+                .to_string(),
+        ),
+        (true, false) => Err(format!(
+            "Nothing was taken back. These approvals were given by other admins; ask them to take \
+             them back:{others}"
+        )),
+        (false, false) => Ok(format!(
+            "Your approvals are taken back, but this person STILL HAS approvals from other \
+             admins. Ask them to take them back:{others}"
+        )),
+        (false, true) => Ok(match purpose {
+            None if resp.demoted_from_trusted_roots => "This person has no approval left: they \
+                 are no longer an admin."
+                .to_string(),
+            None => "This person has no approval left.".to_string(),
+            Some("dds:session") => "This person's approval to sign in is taken back.".to_string(),
+            Some("dds:admin") => "This person is no longer an admin. Their other approvals are \
+                 unchanged."
+                .to_string(),
+            Some(p) => format!("The approval for {p} is taken back."),
+        }),
+    }
 }
 
 fn cmd_list_admins(store_path: &Path, json: bool) -> Result<(), String> {
     let store = store::load(store_path)?;
     if json {
-        let out = serde_json::to_string_pretty(&store.admins)
-            .map_err(|e| format!("serialize admins: {e}"))?;
+        let out = serde_json::to_string_pretty(&store.admins).map_err(|e| e.to_string())?;
         println!("{out}");
         return Ok(());
     }
     if store.admins.is_empty() {
         println!(
-            "No admin credentials stored on this box ({}).",
+            "No admin is saved on this machine ({}).",
             store_path.display()
         );
         return Ok(());
     }
-    println!("Admin credentials stored at {}:", store_path.display());
+    println!("Admins saved on this machine ({}):", store_path.display());
     for a in &store.admins {
-        let short = if a.credential_id.len() > 16 {
-            format!("{}…", &a.credential_id[..16])
-        } else {
-            a.credential_id.clone()
-        };
+        println!("  {}", a.label);
         println!(
-            "  {:<16} credential_id={short} created_at={}",
-            a.label, a.created_at
+            "      urn:           {}",
+            a.urn.as_deref().unwrap_or("(not saved by older versions)")
         );
-        match &a.urn {
-            Some(urn) => println!("  {:<16} urn={urn}", ""),
-            // Pre-dates the store's `urn` field. Harmless — the credential
-            // still works for vouching; only the wizard's "is this admin
-            // trusted yet?" check needs the URN.
-            None => println!("  {:<16} urn=(not recorded — set up before v0.1.1)", ""),
-        }
+        println!("      credential_id: {}", a.credential_id);
     }
     Ok(())
 }
 
-/// Shared read + FIDO2-assertion half of `vouch`/`revoke-vouch` — the
-/// only difference between them is which endpoint the resulting
-/// signature gets POSTed to and the shape of `purpose`.
-struct AssertionCeremony {
+/// What an admin's security key signed for one request.
+struct Confirmation {
     credential_id_b64url: String,
     challenge_id: String,
     authenticator_data_b64: String,
@@ -412,39 +648,43 @@ struct AssertionCeremony {
     signature_b64: String,
 }
 
-async fn run_admin_assertion_ceremony(
-    node_url: &str,
-    rp_id: &str,
-    auth: AdminAuth<'_>,
-    action_verb: &str,
-) -> Result<AssertionCeremony, String> {
-    let credential_id_b64url = match auth.credential_id_override {
-        Some(cid) => cid.to_string(),
+async fn admin_confirms(
+    ctx: &Context,
+    auth: AdminAuth,
+    what: &str,
+) -> Result<Confirmation, String> {
+    let (credential_id_b64url, admin) = match auth.credential_id {
+        Some(id) => (id, None),
         None => {
-            let store = store::load(auth.store_path)?;
-            store::resolve(&store, auth.label)?.credential_id.clone()
+            let store = store::load(&ctx.store_path)?;
+            let admin = store::resolve(&store, auth.label.as_deref())?;
+            (admin.credential_id.clone(), Some(admin.label.clone()))
         }
     };
-    let credential_id_bytes = fido2::b64url_decode(&credential_id_b64url)?;
+    let credential_id = fido2::b64url_decode(&credential_id_b64url)?;
 
-    let device = fido2::Device::open()?;
-    let cap = device.uv_capability()?;
-    // `pin` must outlive `uv`, which borrows it.
-    let pin = acquire_pin_if_needed(cap, auth.pin_stdin)?;
-    let uv = uv_method(cap, pin.as_ref().map(|z| z.as_str()));
-
-    let challenge: api::ChallengeResponse = api::get_json(node_url, "/v1/admin/challenge").await?;
-
-    match cap {
-        fido2::UvCapability::BuiltIn => {
-            println!("Verify on your FIDO2 key (fingerprint / on-device) to {action_verb}...")
+    // First the node, so that nobody types a PIN for a node that is down.
+    let challenge: api::ChallengeResponse = ctx.node.get("/v1/admin/challenge").await?;
+    let device = open_key()?;
+    let pins = if auth.pin_stdin {
+        PinEntry {
+            ask: Box::new(pin_from_stdin),
+            interactive: false,
         }
-        _ => println!("Touch your FIDO2 key to {action_verb}..."),
-    }
-    let assertion =
-        device.get_assertion(rp_id, &credential_id_bytes, &challenge.challenge_b64url, uv)?;
+    } else {
+        typed_pin()
+    };
+    let assertion = ceremony::confirm(
+        &device,
+        &ctx.rp_id,
+        &credential_id,
+        &challenge.challenge_b64url,
+        admin.as_deref(),
+        what,
+        pins,
+    )?;
 
-    Ok(AssertionCeremony {
+    Ok(Confirmation {
         credential_id_b64url,
         challenge_id: challenge.challenge_id,
         authenticator_data_b64: fido2::b64(&assertion.authenticator_data),
@@ -453,179 +693,75 @@ async fn run_admin_assertion_ceremony(
     })
 }
 
-/// Run a registration ceremony, preferring User Verification when the
-/// authenticator offers it and falling back to a plain touch if that
-/// times out.
-///
-/// The server requires UV for neither `enroll_user` nor `admin_setup`, so
-/// asking for it may look gratuitous. Two reasons it is not:
-///
-/// 1. **Some authenticators cooperate only when it is requested.** On a
-///    Crayonic KeyVault, `MakeCredential` *without* `uv` times out waiting
-///    for a touch, while the same call *with* `uv` completes on a
-///    fingerprint. On a touch-type biometric sensor the plain
-///    user-presence gesture is evidently not what the device is waiting
-///    for.
-/// 2. **For admins it is diagnostic.** Vouching later *does* require UV
-///    (`admin_vouch`, AUDIT-2026-06-12 R2), so exercising it during
-///    registration surfaces a key that cannot supply it before an admin
-///    is minted that could never vouch — mirroring Windows' AdminFlow
-///    (`requireUserVerification=true`).
-///
-/// The fallback matters because biometric UV fails for reasons unrelated
-/// to capability (an unrecognised finger, a sensor that never lights up)
-/// and the authenticator reports every one of them as the same opaque
-/// timeout. Getting a credential registered beats leaving the operator
-/// stuck on a retry loop.
-fn register_credential(
-    device: &fido2::Device,
-    rp_id: &str,
-    user_id: &[u8],
-    label: &str,
-    display_name: &str,
-    request_hmac_secret: bool,
-) -> Result<fido2::EnrollmentOutcome, String> {
-    let cap = device.uv_capability()?;
-    // `pin` must outlive `uv`, which borrows from it.
-    let pin = acquire_pin_if_needed(cap, false)?;
-    let uv = uv_method(cap, pin.as_ref().map(|z| z.as_str()));
-    let uv_attempted = !matches!(uv, fido2::UvMethod::None);
+fn typed_pin() -> PinEntry<'static> {
+    pin_or_typed(None)
+}
 
-    if uv_attempted {
-        println!("Verify on your FIDO2 key (fingerprint / on-device) to register {label}...");
-    } else {
-        println!("Touch your FIDO2 key to register {label}...");
-    }
-
-    match device.make_credential(rp_id, user_id, label, display_name, request_hmac_secret, uv) {
-        Ok(o) => Ok(o),
-        Err(e) if uv_attempted && e.contains("CTAP2_ERR_USER_ACTION_TIMEOUT") => {
-            eprintln!("\n{e}\n");
-            eprintln!(
-                "User verification did not complete. Retrying WITHOUT it — registration \
-                 does not require UV.\n\
-                 NOTE: admin vouching later DOES require UV, so if that step also fails, \
-                 this key cannot currently act as an admin.\n"
-            );
-            println!("Touch your FIDO2 key (a plain touch this time)...");
-            device.make_credential(
-                rp_id,
-                user_id,
-                label,
-                display_name,
-                request_hmac_secret,
-                fido2::UvMethod::None,
-            )
-        }
-        Err(e) => Err(e),
+/// Start with a PIN that was set a moment ago instead of asking for it.
+fn pin_or_typed(mut known: Option<Zeroizing<String>>) -> PinEntry<'static> {
+    PinEntry {
+        ask: Box::new(move || match known.take() {
+            Some(pin) => Ok(pin),
+            None => prompt_pin("PIN of the security key: "),
+        }),
+        interactive: true,
     }
 }
 
-/// Read a PIN only when the PIN protocol is the UV route we'll actually
-/// use. A `BuiltIn` (biometric/on-device) authenticator needs no secret
-/// from us, so prompting would be wrong — and on keys that implement no
-/// `clientPin` at all there is nothing to prompt for.
-fn acquire_pin_if_needed(
-    cap: fido2::UvCapability,
-    pin_stdin: bool,
-) -> Result<Option<Zeroizing<String>>, String> {
-    match cap {
-        // The authenticator verifies the user itself — nothing to collect.
-        fido2::UvCapability::BuiltIn => Ok(None),
-        fido2::UvCapability::Unavailable => {
-            eprintln!(
-                "WARN: this authenticator reports neither built-in User Verification \
-                 (`uv`) nor a client PIN; the assertion will lack UV and the server \
-                 will reject the vouch."
-            );
-            Ok(None)
-        }
-        fido2::UvCapability::PinNotSet => Err(
-            "this authenticator supports a PIN but none is set, and it offers no \
-             built-in User Verification — run `dds-fido2 admin-setup` (it offers to \
-             set one), or set a PIN before vouching"
-                .to_string(),
-        ),
-        fido2::UvCapability::Pin => {
-            if pin_stdin {
-                let mut line = String::new();
-                std::io::stdin()
-                    .read_line(&mut line)
-                    .map_err(|e| format!("reading PIN from stdin: {e}"))?;
-                Ok(Some(Zeroizing::new(
-                    line.trim_end_matches(['\r', '\n']).to_string(),
-                )))
-            } else {
-                let pin = rpassword::prompt_password("FIDO2 PIN: ")
-                    .map_err(|e| format!("reading PIN: {e}"))?;
-                Ok(Some(Zeroizing::new(pin)))
-            }
-        }
-    }
+fn prompt_pin(text: &str) -> Result<Zeroizing<String>, String> {
+    rpassword::prompt_password(text)
+        .map(Zeroizing::new)
+        .map_err(|e| format!("The PIN could not be read from the terminal: {e}"))
 }
 
-/// Pair a detected capability with the PIN we may have collected to get
-/// the concrete route for one ceremony.
-fn uv_method<'a>(cap: fido2::UvCapability, pin: Option<&'a str>) -> fido2::UvMethod<'a> {
-    match (cap, pin) {
-        (fido2::UvCapability::BuiltIn, _) => fido2::UvMethod::BuiltIn,
-        (fido2::UvCapability::Pin, Some(p)) => fido2::UvMethod::Pin(p),
-        _ => fido2::UvMethod::None,
-    }
+fn pin_from_stdin() -> Result<Zeroizing<String>, String> {
+    let mut line = Zeroizing::new(String::new());
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("The PIN could not be read from standard input: {e}"))?;
+    Ok(Zeroizing::new(
+        line.trim_end_matches(['\r', '\n']).to_string(),
+    ))
 }
 
-/// Make sure this authenticator can reach User Verification before we
-/// mint an admin credential on it — without UV, `vouch`/`revoke-vouch`
-/// could never work for that admin. Registration itself doesn't require
-/// UV, so this is advisory rather than a hard gate.
-fn ensure_uv_available(device: &fido2::Device) -> Result<(), String> {
-    match device.uv_capability()? {
-        // Biometric / on-device UV: nothing to configure.
-        fido2::UvCapability::BuiltIn => {
-            println!("Authenticator provides built-in User Verification (no PIN needed).");
-            Ok(())
-        }
-        fido2::UvCapability::Pin => Ok(()),
-        fido2::UvCapability::Unavailable => {
-            eprintln!(
-                "WARN: this authenticator reports neither built-in User Verification \
-                 (`uv`) nor a client PIN; vouch/revoke-vouch (which require UV) will \
-                 not work with it."
-            );
-            Ok(())
-        }
+/// Make sure this key can approve people later. The first admin can be
+/// created only once, so a key that never will is refused before that.
+/// Returns the PIN if one was set just now.
+fn prepare_admin_key(device: &fido2::Device) -> Result<Option<Zeroizing<String>>, String> {
+    match device.uv_capability().map_err(|p| p.text(None))? {
+        fido2::UvCapability::BuiltIn | fido2::UvCapability::Pin => Ok(None),
+        fido2::UvCapability::Unavailable => Err(ceremony::CANNOT_APPROVE.to_string()),
         fido2::UvCapability::PinNotSet => {
-            eprintln!("This authenticator has no PIN set yet.");
-            eprintln!("A PIN is required for future admin approvals (vouch/revoke-vouch).");
+            println!("This security key has no PIN yet. An admin needs one to approve people.");
             print!("Set a PIN now? [Y/n]: ");
             use std::io::Write;
             std::io::stdout().flush().ok();
             let mut resp = String::new();
             std::io::stdin()
                 .read_line(&mut resp)
-                .map_err(|e| format!("reading response: {e}"))?;
-            let resp = resp.trim().to_ascii_lowercase();
-            if resp == "n" || resp == "no" {
+                .map_err(|e| format!("The answer could not be read: {e}"))?;
+            if matches!(resp.trim().to_ascii_lowercase().as_str(), "n" | "no") {
                 eprintln!(
-                    "WARN: proceeding without a PIN; vouch/revoke-vouch will not work \
-                     until one is set."
+                    "Warning: this admin cannot approve anybody until the key has a PIN. {}",
+                    fido2::NEEDS_PIN
                 );
-                return Ok(());
+                return Ok(None);
             }
             loop {
-                let pin1 = rpassword::prompt_password("New FIDO2 PIN: ")
-                    .map_err(|e| format!("reading PIN: {e}"))?;
-                let pin2 = rpassword::prompt_password("Confirm PIN: ")
-                    .map_err(|e| format!("reading PIN: {e}"))?;
-                if pin1 != pin2 {
-                    eprintln!("PINs did not match, try again.");
+                let pin = prompt_pin("New PIN (at least 4 characters): ")?;
+                if pin != prompt_pin("The same PIN again: ")? {
+                    eprintln!("The two PINs are different. Try again.");
                     continue;
                 }
-                device.set_new_pin(&pin1)?;
-                println!("PIN set.");
-                break;
+                match device.set_new_pin(&pin) {
+                    Err(p @ fido2::KeyProblem::PinTooShort) => eprintln!("{}", p.text(None)),
+                    r => {
+                        r.map_err(|p| p.text(None))?;
+                        println!("PIN set.");
+                        return Ok(Some(pin));
+                    }
+                }
             }
-            Ok(())
         }
     }
 }
@@ -635,4 +771,179 @@ fn now_epoch() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn revoke_answer(revoked: bool, foreign: bool) -> api::AdminRevokeVouchResponse {
+        let mine = serde_json::json!([{"revoke_jti": "r", "target_jti": "t", "purpose": null}]);
+        let other = serde_json::json!([
+            {"target_jti": "t2", "issuer": "urn:vouchsafe:jane.x", "purpose": "dds:session"}]);
+        let none = serde_json::json!([]);
+        serde_json::from_value(serde_json::json!({
+            "subject_urn": "s", "admin_urn": "a", "demoted_from_trusted_roots": false,
+            "revoked": if revoked { &mine } else { &none },
+            "foreign": if foreign { &other } else { &none },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn taking_back_ends_with_what_is_now_true() {
+        let all = revoked_text(None, &revoke_answer(true, false)).unwrap();
+        assert!(all.contains("has no approval left"), "{all}");
+        let admin = revoked_text(Some("dds:admin"), &revoke_answer(true, false)).unwrap();
+        assert!(admin.contains("no longer an admin"), "{admin}");
+        assert!(!admin.contains("sign in"), "{admin}");
+        let part = revoked_text(None, &revoke_answer(true, true)).unwrap();
+        assert!(part.contains("STILL HAS approvals"), "{part}");
+        assert!(part.contains("jane"), "{part}");
+        assert!(!part.contains("no longer"), "{part}");
+    }
+
+    /// The person still has access, so this must not look like success.
+    #[test]
+    fn taking_back_nothing_is_a_failure() {
+        let none = revoked_text(None, &revoke_answer(false, false)).unwrap_err();
+        assert!(none.contains("Nothing was taken back"), "{none}");
+        let foreign = revoked_text(None, &revoke_answer(false, true)).unwrap_err();
+        assert!(foreign.contains("Nothing was taken back"), "{foreign}");
+        assert!(
+            foreign.contains("approved by urn:vouchsafe:jane.x"),
+            "{foreign}"
+        );
+    }
+
+    #[test]
+    fn approving_ends_with_what_is_now_true() {
+        for (purpose, says) in [
+            ("dds:session", "All machines of the domain learn this"),
+            ("dds:admin", "is now an admin"),
+            (
+                "dds:policy-publisher-linux",
+                "may now publish Linux policies",
+            ),
+            ("dds:software-publisher", "publish software"),
+            (
+                "dds:admin-vouch:dds:session",
+                "may approve others for dds:session, as long as another admin",
+            ),
+            ("group:x", "Approved for group:x."),
+        ] {
+            assert!(approved_text(purpose).contains(says), "{purpose}");
+        }
+    }
+
+    #[test]
+    fn renewing_says_until_when_and_what_somebody_else_has_to_do() {
+        let answer = |until: u64, repeat: serde_json::Value| {
+            serde_json::from_value::<api::AdminRenewResponse>(serde_json::json!({
+                "admin_urn": "urn:vouchsafe:admin.a", "registration_expires_at": 1_830_000_000u64,
+                "can_approve_until": until, "approvals_to_repeat": repeat,
+                "published": true,
+            }))
+            .unwrap()
+        };
+        let first = renewed_text(&answer(1_830_000_000, serde_json::json!([])));
+        assert!(first.contains("valid until 2027-12-28"), "{first}");
+        assert!(!first.contains("another admin"), "{first}");
+
+        let other = renewed_text(&answer(
+            1_800_000_000,
+            serde_json::json!([{
+                "purpose": "dds:admin", "approved_by": "urn:vouchsafe:ada.x",
+                "ends_at": 1_800_000_000u64,
+            }]),
+        ));
+        assert!(other.contains("only until 2027-01-15"), "{other}");
+        assert!(
+            other.contains("dds:admin  approved by urn:vouchsafe:ada.x"),
+            "{other}"
+        );
+    }
+
+    #[test]
+    fn an_admin_has_a_name_in_lists() {
+        for (label, name) in [
+            ("ann", "ann (DDS Administrator)"),
+            ("admin", "DDS Administrator"),
+            (" ", "DDS Administrator"),
+        ] {
+            assert_eq!(admin_display_name(label), name);
+        }
+    }
+
+    /// Asked for, asked again, and then a third time to create the admin.
+    #[test]
+    fn a_pin_that_was_just_set_is_not_asked_for() {
+        let mut pins = pin_or_typed(Some(Zeroizing::new("1234".to_string())));
+        assert_eq!((pins.ask)().unwrap().as_str(), "1234");
+        assert!(pins.interactive, "after that it is typed");
+    }
+
+    #[test]
+    fn a_key_that_is_registered_already_names_its_owner_and_the_way_out() {
+        let refused = |body: &str| {
+            enroll_refusal(ApiError::Refused(dds_domain::local_node::NodeError::parse(
+                409,
+                body.as_bytes(),
+            )))
+        };
+        let text = refused(
+            r#"{"error":"already_enrolled","message":"x","existing_urn":"urn:vouchsafe:bob.x"}"#,
+        );
+        assert!(
+            text.contains("already registered as urn:vouchsafe:bob.x"),
+            "{text}"
+        );
+        assert!(text.contains("--allow-duplicate"), "{text}");
+        let other = refused(r#"{"error":"invalid_label","message":"Bad name."}"#);
+        assert!(other.starts_with("Bad name."), "{other}");
+    }
+
+    #[test]
+    fn older_nodes_that_do_not_tell_are_not_warned_about() {
+        let r = revoke_answer(true, false);
+        assert!(r.sharing.published);
+        assert_eq!(
+            sharing_note(r.sharing.published, r.sharing.peers_reached, true),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failed_save_gives_the_credential_id_to_go_on_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = store::AdminCredential {
+            label: "ann".into(),
+            credential_id: "Q1JFRA".into(),
+            created_at: 1,
+            urn: None,
+        };
+        // A folder where the file should be.
+        let err = save_admin(dir.path(), admin, false).unwrap_err();
+        assert!(err.contains("The admin was created"), "{err}");
+        assert!(err.contains("--credential-id Q1JFRA"), "{err}");
+    }
+
+    /// The node and `dds` print these commands for people to paste.
+    #[test]
+    fn printed_commands_can_be_run() {
+        for command in [
+            "dds-fido2 vouch --subject-urn urn:vouchsafe:n.x --purpose dds:policy-publisher-linux",
+            "dds-fido2 vouch --subject-urn urn:vouchsafe:n.x --purpose dds:software-publisher",
+            "dds-fido2 --node-url unix:/a.sock vouch --subject-urn u --purpose dds:session",
+            "dds-fido2 vouch --node-url unix:/a.sock --subject-urn u --purpose dds:session",
+            "dds-fido2 revoke-vouch --subject-urn u",
+            "dds-fido2 revoke-vouch --subject-urn u --label ann --purpose dds:admin",
+            "dds-fido2 new-user --label bob --display-name Bob --allow-duplicate",
+            "dds-fido2 list-admins --json",
+        ] {
+            if let Err(e) = Cli::try_parse_from(command.split(' ')) {
+                panic!("{command}: {e}");
+            }
+        }
+    }
 }

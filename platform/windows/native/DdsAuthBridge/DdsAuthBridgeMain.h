@@ -10,14 +10,16 @@
 #pragma once
 
 #include <windows.h>
-#include <map>
 #include <string>
+#include <vector>
 #include "../DdsBridgeIPC/ipc_pipe_server.h"
 #include "../DdsBridgeIPC/ipc_messages.h"
 #include "Configuration.h"
 #include "CredentialVault.h"
 #include "DdsNodeHttpClient.h"
 #include "JoinState.h"
+#include "../DdsCommon/StaleCooldown.h"
+#include "../DdsCommon/UserMessages.h"
 #include "ctap2/ctap2_protocol.h"
 #include "ctap2/ctap2_pin_protocol.h"
 
@@ -113,12 +115,14 @@ private:
     // the getAssertion itself via raw CTAP (no UI broker). Flags the active auth
     // and wakes the worker, which performs the assertion in ExecuteDdsAuth.
     BOOL HandleDdsCtapFallback(_In_ IPC_CLIENT_CONTEXT* pClientCtx, _In_ UINT32 seqId);
-    BOOL HandleDdsListUsers(_In_ IPC_CLIENT_CONTEXT* pClientCtx, _In_ UINT32 seqId);
+    BOOL HandleDdsListUsers(_In_ IPC_CLIENT_CONTEXT* pClientCtx, _In_ UINT32 seqId,
+        _In_reads_bytes_opt_(payloadLen) const BYTE* pPayload, _In_ DWORD payloadLen);
 
     // AD-14 — fire-and-forget post-logon NTSTATUS report from CP::ReportResult.
     BOOL HandleDdsReportLogonResult(_In_ const BYTE* pPayload, _In_ DWORD payloadLen);
 
-    // AD-13 — fire-and-forget cooldown clear from the tray after refresh.
+    // AD-13 — fire-and-forget cooldown clear. The tray cannot reach the
+    // SYSTEM-only pipe; its refresh ends the hold through the new vault entry.
     BOOL HandleDdsClearStale(_In_ const BYTE* pPayload, _In_ DWORD payloadLen);
 
     // --- Legacy Crayonic handlers (kept for backwards compat) ---
@@ -128,6 +132,9 @@ private:
     BOOL HandleCancelAuth(_In_ IPC_CLIENT_CONTEXT* pClientCtx, _In_ UINT32 seqId, _In_ const IPC_REQ_CANCEL_AUTH* pReq);
     BOOL HandleEnrollUser(_In_ IPC_CLIENT_CONTEXT* pClientCtx, _In_ UINT32 seqId, _In_ const IPC_REQ_ENROLL_USER* pReq);
     BOOL HandleUnenrollUser(_In_ IPC_CLIENT_CONTEXT* pClientCtx, _In_ UINT32 seqId, _In_ const IPC_REQ_UNENROLL_USER* pReq);
+
+    bool IsActiveSignIn(_In_opt_ const IPC_CLIENT_CONTEXT* pClientCtx, _In_ UINT32 seqId) const;
+    bool EndIfSignInIsOver(_In_ const AuthOperation* pOp);
 
     // DDS auth worker thread
     static DWORD WINAPI DdsAuthWorkerThread(_In_ LPVOID pParam);
@@ -140,13 +147,18 @@ private:
     bool RunCtapFallbackFill(_In_ AuthOperation* pOp,
                              _In_ const IPC_RESP_DDS_AUTH_CHALLENGE* pChallenge);
 
-    // Send auth progress notification to client
-    void SendAuthProgress(_In_ IPC_CLIENT_CONTEXT* pClientCtx, _In_ UINT32 seqId,
-        _In_ UINT32 state, _In_ PCWSTR message);
+    // From the worker, to the client that began the sign-in; nothing is sent when
+    // that client is gone. `logReason` goes to the log only.
+    BOOL SendToSignIn(_In_ const AuthOperation& op, _In_ UINT16 msgType,
+        _In_reads_bytes_(payloadLen) const BYTE* pPayload, _In_ DWORD payloadLen);
+    void SendAuthProgress(_In_ const AuthOperation& op, _In_ UINT32 state, _In_ PCWSTR message);
+    void SendAuthError(_In_ const AuthOperation& op, _In_ UINT32 errorCode, _In_ PCWSTR message);
+    void SendAuthError(_In_ const AuthOperation& op, _In_ UINT32 errorCode,
+        _In_ dds::UserMsg message, _In_ const char* logReason);
 
-    // Send auth error to client
+    // From a request handler, to the client that sent the request.
     void SendAuthError(_In_ IPC_CLIENT_CONTEXT* pClientCtx, _In_ UINT32 seqId,
-        _In_ UINT32 errorCode, _In_ PCWSTR message);
+        _In_ UINT32 errorCode, _In_ dds::UserMsg message, _In_ const char* logReason);
 
     // Determine the host's directory join classification.
     // See docs/windows-ad-coexistence-spec.md §2 for the contract.
@@ -161,21 +173,13 @@ private:
     static constexpr ULONGLONG STALE_COOLDOWN_DEFAULT_MS = 15ULL * 60ULL * 1000ULL;
 
     CRITICAL_SECTION                      m_csCooldown;
-    std::map<std::wstring, ULONGLONG>     m_staleCooldown; // key = lowered base64url credential_id, value = expiry tick (GetTickCount64)
+    dds::StaleCooldownMap                 m_staleCooldown; // guarded by m_csCooldown
     ULONGLONG                             m_staleCooldownMs;
 
-    // Mark `(credential_id)` as stale until now + STALE_COOLDOWN_*_MS.
-    void MarkStaleCooldown(_In_ const std::wstring& credentialId);
+    // Why this key must not be used now (IPC error code), or SUCCESS.
+    UINT32 HeldBackReason(_In_ const std::wstring& credentialId,
+                          _In_ const std::vector<uint8_t>& entryIv);
 
-    // Return TRUE if a non-expired cooldown entry exists for `credential_id`.
-    // Always prunes the entry when expired, so the map cannot grow unbounded.
-    BOOL IsStaleCooldownActive(_In_ const std::wstring& credentialId);
-
-    // Remove any cooldown entry for `credential_id` (no-op if absent).
-    void ClearStaleCooldown(_In_ const std::wstring& credentialId);
-
-    // Translate an NTSTATUS reported by CP::ReportResult into the
-    // canonical IPC error code, or 0 if the status does not indicate a
-    // stale/expired/must-change AD password situation.
-    static UINT32 NtStatusToStaleError(_In_ INT32 ntStatus);
+    std::vector<VaultEntry> UsableEntries(_In_ const VaultEntry& tileEntry,
+                                          _Out_ UINT32& heldBack);
 };

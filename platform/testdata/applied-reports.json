@@ -1,0 +1,143 @@
+{
+  "windows": [
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "testdata/windows",
+      "version": "7",
+      "status": "ok",
+      "kind": "policy",
+      "directives": ["[SET] HKLM\\SOFTWARE\\Policies\\DDS\\Example!Dword"],
+      "error": null,
+      "applied_at": 1700000000,
+      "reason": null
+    },
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "com.example.editor",
+      "version": "5.2.1",
+      "status": "failed",
+      "kind": "software",
+      "directives": [],
+      "error": "The installer returned exit code 1603.",
+      "applied_at": 1700000000,
+      "reason": null
+    },
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "testdata/windows",
+      "version": "7",
+      "status": "skipped",
+      "kind": "policy",
+      "directives": ["[AUDIT] ENABLE alice"],
+      "error": null,
+      "applied_at": 1700000000,
+      "reason": "audit_due_to_ad_coexistence:would_apply"
+    },
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "_reconciliation",
+      "version": "1",
+      "status": "ok",
+      "kind": "reconciliation",
+      "directives": ["[DISABLE] bob"],
+      "error": null,
+      "applied_at": 1700000000,
+      "reason": null
+    },
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "_host_state",
+      "version": "1",
+      "status": "skipped",
+      "kind": "hoststate",
+      "directives": [],
+      "error": null,
+      "applied_at": 1700000000,
+      "reason": "unsupported_entra"
+    }
+  ],
+  "macos": [
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "testdata/macos",
+      "version": "7",
+      "status": "ok",
+      "kind": "policy",
+      "directives": ["[CREATE] alice"],
+      "error": null,
+      "applied_at": 1700000000
+    },
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "com.example.editor",
+      "version": "5.2.1",
+      "status": "failed",
+      "kind": "software",
+      "directives": [],
+      "error": "The downloaded file does not match the expected checksum.",
+      "applied_at": 1700000000
+    },
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "testdata/macos",
+      "version": "7",
+      "status": "skipped",
+      "kind": "policy",
+      "directives": [],
+      "error": null,
+      "applied_at": 1700000000
+    },
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "_reconciliation",
+      "version": "1",
+      "status": "ok",
+      "kind": "reconciliation",
+      "directives": ["[DISABLE] bob"],
+      "error": null,
+      "applied_at": 1700000000
+    }
+  ],
+  "linux": [
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "testdata/linux",
+      "version": "7",
+      "status": "ok",
+      "kind": "policy",
+      "directives": ["user:create:alice"],
+      "error": null,
+      "applied_at": 1700000000
+    },
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "testdata/linux",
+      "version": "7",
+      "status": "failed",
+      "kind": "policy",
+      "directives": [],
+      "error": "useradd returned exit code 9.",
+      "applied_at": 1700000000
+    },
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "testdata/linux",
+      "version": "7",
+      "status": "skipped",
+      "kind": "policy",
+      "directives": [],
+      "error": null,
+      "applied_at": 1700000000
+    },
+    {
+      "device_urn": "urn:vouchsafe:pc-1.examplehash",
+      "target_id": "_reconciliation",
+      "version": "1",
+      "status": "ok",
+      "kind": "reconciliation",
+      "directives": ["user:disable:bob"],
+      "error": null,
+      "applied_at": 1700000000
+    }
+  ]
+}

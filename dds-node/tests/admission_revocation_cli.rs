@@ -11,6 +11,8 @@
 //! a revocation file on disk could DoS the local node by revoking its
 //! own peer id.
 
+mod cli_support;
+
 use std::process::{Command, Stdio};
 
 fn dds_node_bin() -> Command {
@@ -87,25 +89,26 @@ fn revoke_admission_cli_round_trip() {
 
     // 1. Admin issues a revocation.
     let rev_out = tmp.path().join("rev.cbor");
-    let status = dds_node_bin()
-        .args([
-            "revoke-admission",
-            "--domain-key",
-            domain_dir.join("domain_key.bin").to_str().unwrap(),
-            "--domain",
-            domain_dir.join("domain.toml").to_str().unwrap(),
-            "--peer-id",
-            "12D3KooWRevokedPeer",
-            "--reason",
-            "key compromise drill",
-            "--out",
-            rev_out.to_str().unwrap(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success(), "revoke-admission should succeed");
+    let (ok, stdout, _) = run_capture(dds_node_bin().args([
+        "revoke-admission",
+        "--domain-key",
+        domain_dir.join("domain_key.bin").to_str().unwrap(),
+        "--domain",
+        domain_dir.join("domain.toml").to_str().unwrap(),
+        "--peer-id",
+        "12D3KooWSAJVd6p5UZwBSLFyhXsniqHeZqUdHnEEjCR7bzPSeWsG",
+        "--reason",
+        "key compromise drill",
+        "--out",
+        rev_out.to_str().unwrap(),
+    ]));
+    assert!(ok, "revoke-admission should succeed");
+    // See h12_revocation_piggyback.rs: the machines tell each other.
+    assert!(
+        stdout.contains("on one machine that stays in the"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("gets the revocation by itself"), "{stdout}");
     assert!(rev_out.exists(), "revocation file should be written");
 
     // 2. Operator imports into the local node.
@@ -159,7 +162,7 @@ fn revoke_admission_cli_round_trip() {
     )
     .unwrap();
     assert_eq!(store.len(), 1, "exactly one entry after two imports");
-    assert!(store.is_revoked("12D3KooWRevokedPeer"));
+    assert!(store.is_revoked("12D3KooWSAJVd6p5UZwBSLFyhXsniqHeZqUdHnEEjCR7bzPSeWsG"));
 }
 
 #[test]
@@ -186,7 +189,7 @@ fn import_rejects_revocation_signed_by_foreign_domain() {
             "--domain",
             foreign_dir.join("domain.toml").to_str().unwrap(),
             "--peer-id",
-            "12D3KooWVictim",
+            "12D3KooWLqP1qM7vwx2YfP1B5xTQ7AkBSGqdEo5XKdRLtrtRWyGp",
             "--out",
             foreign_rev.to_str().unwrap(),
         ])
@@ -263,8 +266,11 @@ fn list_revocations_human_and_json_outputs() {
 
     // Issue + import two revocations with distinct peer ids.
     for (peer, reason) in [
-        ("12D3KooWPeerOne", Some("key compromise")),
-        ("12D3KooWPeerTwo", None),
+        (
+            "12D3KooWKLwu2GAU4CQcwDxTzM7nJjnx4aszd2fmXF5n7ThhNgg4",
+            Some("key compromise"),
+        ),
+        ("12D3KooWAgEkv7mdbDm4zSnWhauNoXNhrGzojJxU7d9z4SYqgiNC", None),
     ] {
         let rev_out = tmp.path().join(format!("{peer}.cbor"));
         let mut cmd = dds_node_bin();
@@ -313,8 +319,14 @@ fn list_revocations_human_and_json_outputs() {
     ]));
     assert!(ok);
     assert!(stdout.contains("entries:  2"), "stdout was: {stdout}");
-    assert!(stdout.contains("12D3KooWPeerOne"), "stdout was: {stdout}");
-    assert!(stdout.contains("12D3KooWPeerTwo"), "stdout was: {stdout}");
+    assert!(
+        stdout.contains("12D3KooWKLwu2GAU4CQcwDxTzM7nJjnx4aszd2fmXF5n7ThhNgg4"),
+        "stdout was: {stdout}"
+    );
+    assert!(
+        stdout.contains("12D3KooWAgEkv7mdbDm4zSnWhauNoXNhrGzojJxU7d9z4SYqgiNC"),
+        "stdout was: {stdout}"
+    );
     assert!(stdout.contains("key compromise"), "stdout was: {stdout}");
 
     // JSON output is one object per line, parseable by hand.
@@ -335,12 +347,12 @@ fn list_revocations_human_and_json_outputs() {
     // The line for peer-one carries the reason; peer-two does not.
     let one = lines
         .iter()
-        .find(|l| l.contains("12D3KooWPeerOne"))
+        .find(|l| l.contains("12D3KooWKLwu2GAU4CQcwDxTzM7nJjnx4aszd2fmXF5n7ThhNgg4"))
         .unwrap();
     assert!(one.contains("\"reason\":\"key compromise\""), "line: {one}");
     let two = lines
         .iter()
-        .find(|l| l.contains("12D3KooWPeerTwo"))
+        .find(|l| l.contains("12D3KooWAgEkv7mdbDm4zSnWhauNoXNhrGzojJxU7d9z4SYqgiNC"))
         .unwrap();
     assert!(!two.contains("\"reason\""), "line: {two}");
 }
@@ -369,7 +381,7 @@ fn list_revocations_json_escapes_special_chars_in_reason() {
             "--domain",
             domain_dir.join("domain.toml").to_str().unwrap(),
             "--peer-id",
-            "12D3KooWPeerNasty",
+            "12D3KooWMBebLQp2hZPyCBS9mTyjQC6WPabZnFFSBKTZAfDzkqXi",
             "--reason",
             nasty,
             "--out",
@@ -517,7 +529,7 @@ pq_pubkey = "{pq_pubkey}"
             "--domain",
             domain_dir.join("domain.toml").to_str().unwrap(),
             "--peer-id",
-            "12D3KooWExplicitCfgPeer",
+            "12D3KooWR3uHRJ6nkHKD8rMmhZbaxNokaPWsfpeDiUwaykhvN4VW",
             "--reason",
             "explicit-cfg drill",
             "--out",
@@ -561,7 +573,7 @@ pq_pubkey = "{pq_pubkey}"
         "list-revocations with --config must succeed. stdout: {stdout}, stderr: {stderr}"
     );
     assert!(
-        stdout.contains("12D3KooWExplicitCfgPeer"),
+        stdout.contains("12D3KooWR3uHRJ6nkHKD8rMmhZbaxNokaPWsfpeDiUwaykhvN4VW"),
         "list-revocations stdout should include the revoked peer; got: {stdout}"
     );
 
@@ -579,4 +591,58 @@ pq_pubkey = "{pq_pubkey}"
         stderr.contains("does not exist") || stderr.contains("--config"),
         "stderr should explain missing config path; got: {stderr}"
     );
+}
+
+#[test]
+fn revoke_rejects_invalid_peer_id() {
+    use cli_support::*;
+    let lab = Lab::new();
+    let domain = lab.domain("dom", "acme.test", "");
+    let out = lab.path("rev.cbor");
+    let error = run(&[
+        "revoke-admission",
+        "--domain-key",
+        s(&domain.join("domain_key.bin")),
+        "--domain",
+        s(&domain.join("domain.toml")),
+        "--peer-id",
+        "12D3KooWcutOff",
+        "--out",
+        s(&out),
+    ])
+    .error(2);
+    assert_eq!(
+        error,
+        "\"12D3KooWcutOff\" is not a valid peer ID. Copy the whole peer_id line printed by \
+         gen-node-key on the other machine; it starts with 12D3KooW."
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn import_finds_config_in_parent_of_data_dir() {
+    // Where `provision` and all packages put it.
+    use cli_support::*;
+    let lab = Lab::new();
+    let domain = lab.domain("dom", "acme.test", "");
+    let node = lab.node("n1", &lab.bundle(&domain, ""));
+    let revocation = lab.path("rev.cbor");
+    let victim = libp2p::PeerId::random().to_string();
+    run(&[
+        "revoke-admission",
+        "--domain-key",
+        s(&domain.join("domain_key.bin")),
+        "--domain",
+        s(&domain.join("domain.toml")),
+        "--peer-id",
+        &victim,
+        "--out",
+        s(&revocation),
+    ])
+    .ok();
+    let data = node.data();
+    let args = ["import-revocation", "--data-dir", s(&data), "--in"];
+    run(&[&args[..], &[s(&revocation)]].concat()).ok();
+    let list = run(&["list-revocations", "--data-dir", s(&data)]).ok();
+    assert!(list.stdout.contains(&victim), "{}", list.stdout);
 }

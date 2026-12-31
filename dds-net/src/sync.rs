@@ -258,8 +258,12 @@ pub struct SyncResult {
     /// trips a categorical reason in [`Self::rejected_by_reason`] also
     /// pushes a string here, but the converse does not hold (decode
     /// failures, store side-effect failures, and DAG missing-deps go
-    /// only to `errors`).
+    /// only to `errors`). A token this node holds already is not an
+    /// error; it is only counted in [`Self::already_held`].
     pub errors: Vec<String>,
+    /// Tokens that had arrived before, usually by gossip. The normal case,
+    /// although `rejected_by_reason` counts them as `duplicate_jti` too.
+    pub already_held: usize,
     /// Per-reason post-apply rejection tally. Bumped exactly once per
     /// rejected payload — matches the cardinality of
     /// `dds_sync_payloads_rejected_total{reason=signature|duplicate_jti|graph}`
@@ -570,7 +574,13 @@ pub fn apply_sync_payloads_with_graph(
                 // at the source instead — accepted ops are now PERSISTED
                 // (see the merge loop below) so a restart rebuilds them
                 // into the DAG and the node stops re-requesting them.
-                result.record_reject(classify_trust_error(&e), format!("trust graph add: {e}"));
+                let reason = classify_trust_error(&e);
+                if reason == SyncRejectReason::DuplicateJti && trust_graph.holds_token(token) {
+                    result.already_held += 1;
+                    *result.rejected_by_reason.entry(reason).or_insert(0) += 1;
+                } else {
+                    result.record_reject(reason, format!("trust graph add: {e}"));
+                }
                 false
             }
         };
@@ -579,8 +589,12 @@ pub fn apply_sync_payloads_with_graph(
             // Persist to the store with put-if-absent semantics. Even
             // after the graph accepts, never overwrite an existing JTI
             // — defense in depth against any race where the graph
-            // state lags the store.
-            if !store.has_token(&token.payload.jti) {
+            // state lags the store. A row that is no valid token is
+            // damaged; this is how it gets repaired.
+            let held = store
+                .get_token(&token.payload.jti)
+                .is_ok_and(|held| held.verify_signature().is_ok());
+            if !held {
                 match store.put_token(token) {
                     Ok(()) => result.tokens_stored += 1,
                     Err(e) => {
@@ -1593,6 +1607,41 @@ mod tests {
             None,
             "duplicate_jti must not also tick the generic graph bucket"
         );
+    }
+
+    /// The same token by gossip and by sync is the normal case, not an
+    /// error. A different token under the same JTI still is one.
+    #[test]
+    fn a_token_that_arrives_twice_is_not_an_error() {
+        let alice = make_identity("alice");
+        let token = make_attest_token(&alice);
+        let mut dag = CausalDag::new();
+        let mut store = MemoryBackend::new();
+        let mut graph = TrustGraph::new();
+        graph.add_token(token.clone()).unwrap();
+
+        let mut apply = |token: &Token| {
+            apply_sync_payloads_with_graph(
+                &[SyncPayload {
+                    op_bytes: serialize_op(&make_op("op-1", vec![])),
+                    token_bytes: token.to_cbor().unwrap(),
+                }],
+                &mut dag,
+                &mut store,
+                &mut graph,
+            )
+        };
+        let again = apply(&token);
+        assert!(again.errors.is_empty(), "{:?}", again.errors);
+        assert_eq!((again.already_held, again.tokens_stored), (1, 0));
+        // Still visible in the metric, and still not merged.
+        assert_eq!(again.rejected_by_reason[&SyncRejectReason::DuplicateJti], 1);
+        assert!(again.merged_op_ids.is_empty());
+
+        let mut payload = token.payload.clone();
+        payload.iat += 1;
+        let other = apply(&Token::sign(payload, &alice.signing_key).unwrap());
+        assert_eq!((other.already_held, other.errors.len()), (0, 1));
     }
 
     /// An unauthorized revoke (signed by someone other than the

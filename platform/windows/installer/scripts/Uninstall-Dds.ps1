@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Fully uninstall the DDS Windows Platform from this machine, including
     the Credential Provider that MSI uninstall leaves behind on purpose.
@@ -20,14 +20,15 @@
       - HKLM\SOFTWARE\DDS (entire subtree)
       - C:\Program Files\DDS\config\node.toml          (NeverOverwrite+Permanent)
       - C:\Program Files\DDS\config\appsettings.json   (NeverOverwrite+Permanent)
-        These two block 'Join domain' on a fresh install because
-        DdsConsole.ps1 (Run-JoinUnseal) errors with "admission.cbor or
-        node.toml already exists" when the install-dir node.toml
-        survives the previous uninstall.
+        A surviving node.toml would tie a fresh install to the old domain.
       - C:\ProgramData\DDS (node identity, vault, FIDO2 state, audit logs)
       - %LOCALAPPDATA%\DDS
       - %TEMP%\dds-bootstrap-*.log, dds-console-*.log, dds-deviceenroll-*.log,
         dds-enroll-*.log, dds-join-*.log  (wizard transcripts)
+
+    If this PC holds the domain signing key (domain_key.bin), it is first
+    copied to %ProgramData%\DDS-domain-key-<domain>-<time>, a folder only
+    administrators can open, and left there.
 
     The script's own uninstall logs (%TEMP%\dds-uninstall-*.log) are kept
     so a failed uninstall remains debuggable.
@@ -52,6 +53,10 @@
 
 .PARAMETER DataRoot
     DDS data dir. Defaults to "C:\ProgramData\DDS".
+
+.OUTPUTS
+    Exit code 0 = DDS is removed, 1 = failed or something is left, 3 = cancelled
+    before anything was changed.
 #>
 [CmdletBinding()]
 param(
@@ -75,16 +80,28 @@ $CredProvDll   = Join-Path $env:SystemRoot 'System32\DdsCredentialProvider.dll'
 
 $UserAppData = Join-Path $env:LOCALAPPDATA 'DDS'
 
+. (Join-Path $PSScriptRoot "DdsSetup.Logic.ps1")
+
 # Self-elevate
 $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal $identity
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    $argList += @("-InstallRoot", $InstallRoot, "-DataRoot", $DataRoot)
     if ($Force)    { $argList += "-Force" }
     if ($KeepData) { $argList += "-KeepData" }
-    Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait
-    exit
+    $elevated = Start-Process powershell.exe -Verb RunAs -ArgumentList (Join-ProcessArguments $argList) -Wait -PassThru
+    exit $elevated.ExitCode
 }
+
+trap {
+    Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
+    if (-not $Force) { Read-Host "Press Enter to close" }
+    exit 1
+}
+
+$hasDomainKey = Test-Path (Join-Path $DataRoot "node-data\domain_key.bin")
+$domainName   = Get-TomlString -Path (Join-Path $DataRoot "node-data\domain.toml") -Key 'name'
 
 # Resolve every installed ProductCode under the DDS UpgradeCode. Using
 # the COM Installer object so the script survives version bumps without
@@ -102,6 +119,10 @@ if ($productCodes.Count -eq 0) {
         $name = try { $installer.ProductInfo($pc, 'ProductName') } catch { '<unknown>' }
         $ver  = try { $installer.ProductInfo($pc, 'VersionString') } catch { '<unknown>' }
         Write-Host "  - $name $ver  $pc"
+        # Up to 1.8.4 the MSI deletes the data itself and knows no KEEPDATA.
+        if ($KeepData -and $ver -match '^\d+\.\d+\.\d+' -and [version]$Matches[0] -le [version]'1.8.4') {
+            throw "Nothing was removed. DDS $ver always deletes its data when it is uninstalled, so -KeepData cannot work. Update DDS first, or copy $DataRoot and $InstallRoot\config to a safe place and run this again without -KeepData."
+        }
     }
 }
 Write-Host "Will stop services: DdsPolicyAgent, DdsAuthBridge, DdsNode"
@@ -120,14 +141,25 @@ if (-not $KeepData) {
 } else {
     Write-Host "Install dir, data dir, registry subtree, and TEMP transcripts preserved (-KeepData)." -ForegroundColor Cyan
 }
+if ($hasDomainKey -and -not $KeepData) {
+    Write-Host ""
+    Write-Host (Get-DomainKeyWarning -DomainName $domainName) -ForegroundColor Red
+    Write-Host "A copy of the key is saved first, in the folder $env:ProgramData\DDS-domain-key-..."
+}
 Write-Host ""
 
 if (-not $Force) {
-    $resp = Read-Host "Type 'WIPE' to confirm"
+    $resp = Read-Host "Type 'WIPE' to confirm, anything else to cancel"
     if ($resp -ne 'WIPE') {
-        Write-Host "Aborted." -ForegroundColor Cyan
-        exit 0
+        Write-Host "Cancelled. Nothing on this PC was changed." -ForegroundColor Cyan
+        exit 3
     }
+}
+
+$keyBackup = ''
+if (-not $KeepData) {
+    $keyBackup = Backup-DomainKey -DataRoot $DataRoot
+    if ($keyBackup) { Write-Host "The domain signing key was saved to $keyBackup" -ForegroundColor Green }
 }
 
 # Kill the per-user Tray Agent. It is launched via HKLM Run key (not a
@@ -155,9 +187,9 @@ foreach ($pc in $productCodes) {
     $log = Join-Path $env:TEMP "dds-uninstall-$($pc.Trim('{','}')).log"
     Write-Host "Uninstalling $pc ..." -ForegroundColor Yellow
     Write-Host "  log: $log"
-    $p = Start-Process -FilePath 'msiexec.exe' `
-        -ArgumentList @('/x', $pc, '/qn', '/norestart', '/l*v', "`"$log`"") `
-        -Wait -PassThru
+    $msiArgs = @('/x', $pc, '/qn', '/norestart', '/l*v', $log)
+    if ($KeepData) { $msiArgs += 'KEEPDATA=1' }
+    $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList (Join-ProcessArguments $msiArgs) -Wait -PassThru
     if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
         throw "msiexec /x $pc exited $($p.ExitCode). See $log."
     }
@@ -222,9 +254,8 @@ catch {
 
 if (-not $KeepData) {
     # Install dir — msiexec leaves config\node.toml and config\appsettings.json
-    # behind (NeverOverwrite+Permanent) and DdsConsole's Run-JoinUnseal
-    # treats a surviving node.toml as "machine already part of a domain"
-    # and refuses to join a new one. Nuke the whole tree so a fresh
+    # behind (NeverOverwrite+Permanent), and a surviving node.toml would tie
+    # a fresh install to the old domain. Nuke the whole tree so a fresh
     # install starts from zero.
     Write-Host "Removing install dir + permanent config..." -ForegroundColor Yellow
     if (Test-Path $InstallRoot) {
@@ -253,6 +284,8 @@ if (-not $KeepData) {
         'dds-deviceenroll-*.log',
         'dds-enroll-*.log',
         'dds-enroll-out-*.log',
+        # Up to 1.8.4 the console could leave a Windows password in these.
+        'dds-enroll-pw-*.tmp',
         'dds-join-*.log'
     )
     foreach ($pat in $patterns) {
@@ -280,8 +313,10 @@ if ($leftServices -or $leftInstall -or $leftData -or $leftCpReg) {
 }
 
 Write-Host ""
+if ($keyBackup) { Write-Host "Domain signing key: $keyBackup (move it to a safe place)" -ForegroundColor Cyan }
 if ($rebootRequired) {
     Write-Host "DDS uninstalled. REBOOT REQUIRED to finalize Credential Provider DLL removal." -ForegroundColor Yellow
 } else {
     Write-Host "DDS fully uninstalled. Ready for fresh MSI install." -ForegroundColor Green
 }
+exit 0

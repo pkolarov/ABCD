@@ -40,6 +40,10 @@ public sealed class ProcessCommandRunner : ICommandRunner
 {
     private const int DefaultTimeoutMs = 5 * 60 * 1000; // 5 minutes
 
+    // A script may leave a program running that keeps its output open. Once
+    // the script itself is done, wait only this long for the rest.
+    private const int OutputGraceMs = 10 * 1000;
+
     private readonly ILogger<ProcessCommandRunner> _log;
 
     public ProcessCommandRunner(ILogger<ProcessCommandRunner> log) => _log = log;
@@ -74,22 +78,41 @@ public sealed class ProcessCommandRunner : ICommandRunner
             process.StandardInput.Close();
         }
 
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = process.StandardError.ReadToEndAsync(ct);
+        var stdout = new StringBuilder();
+        var stderr = new StringBuilder();
+        var taken = false;
+
+        // Reads on after the result was taken, so that a program left running
+        // is not blocked, but keeps nothing of it.
+        async Task CollectAsync(StreamReader reader, StringBuilder text)
+        {
+            var buffer = new char[4096];
+            int read;
+            while ((read = await reader.ReadAsync(buffer).ConfigureAwait(false)) > 0)
+            {
+                lock (text)
+                    if (!taken)
+                        text.Append(buffer, 0, read);
+            }
+        }
+
+        Task[] output = [CollectAsync(process.StandardOutput, stdout), CollectAsync(process.StandardError, stderr)];
 
         bool exited = process.WaitForExit(DefaultTimeoutMs);
         if (!exited)
         {
             try { process.Kill(entireProcessTree: true); } catch { /* best-effort */ }
-            Task.WhenAll(stdoutTask, stderrTask).GetAwaiter().GetResult();
             throw new CommandExecutionException(
                 $"{fileName} did not exit within {DefaultTimeoutMs / 1000} s and was killed");
         }
 
-        var stdout = stdoutTask.GetAwaiter().GetResult();
-        var stderr = stderrTask.GetAwaiter().GetResult();
-
-        return new CommandResult(process.ExitCode, stdout, stderr);
+        Task.WaitAll(output, OutputGraceMs, ct);
+        lock (stdout)
+        lock (stderr)
+        {
+            taken = true;
+            return new CommandResult(process.ExitCode, stdout.ToString(), stderr.ToString());
+        }
     }
 
     private static ProcessStartInfo BuildStartInfo(

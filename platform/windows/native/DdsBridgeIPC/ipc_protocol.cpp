@@ -70,7 +70,7 @@ BOOL IpcDeserializeHeader(
     // SECURITY: validate payload length against remaining buffer WITHOUT
     // overflowing. Previously: sizeof(hdr) + length could wrap and pass
     // the check, allowing a crafted header to claim a multi-GB payload
-    // inside a 10-byte buffer. Pinned by Tests/test_ipc_fuzz.cpp.
+    // inside a 10-byte buffer. Pinned by Tests/test_ipc_messages.cpp.
     const DWORD maxPayload = bufferLen - (DWORD)sizeof(IPC_MESSAGE_HEADER);
     if (pHeader->length > maxPayload)
     {
@@ -78,7 +78,7 @@ BOOL IpcDeserializeHeader(
     }
     // Defense-in-depth: reject any payload larger than the pipe buffer,
     // regardless of what the caller allocated.
-    if (pHeader->length > IPC_PIPE::BUFFER_SIZE)
+    if (pHeader->length > IPC_PIPE::RESPONSE_BUFFER_SIZE)
     {
         return FALSE;
     }

@@ -384,6 +384,50 @@ fn stamp_agent_pubkey_keep_existing_stamps_empty_pin() {
 }
 
 // ---------------------------------------------------------------------------
+// The agent's address for the node
+// ---------------------------------------------------------------------------
+
+/// An upgrade keeps the agent's settings, also the address of early
+/// versions, where a node with a pipe or a socket does not listen.
+#[test]
+fn stamp_agent_pubkey_repairs_the_old_node_address_on_an_upgrade() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (data_dir, config_dir) = (tmp.path().join("data"), tmp.path().join("config"));
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let settings = config_dir.join("appsettings.json");
+    std::fs::write(
+        &settings,
+        r#"{"DdsPolicyAgent":{"PinnedNodePubkeyB64":"cGs=","NodeBaseUrl":"http://127.0.0.1:5551"}}"#,
+    )
+    .unwrap();
+    let upgrade = |api_addr: &str| {
+        let config = format!(
+            "org_hash = \"x\"\n[network]\napi_addr = \"{api_addr}\"\n\
+             [domain]\nname = \"x\"\nid = \"x\"\npubkey = \"x\"\n"
+        );
+        std::fs::write(config_dir.join("node.toml"), config).unwrap();
+        let out = dds_node_bin()
+            .args(["stamp-agent-pubkey", "--keep-existing", "--data-dir"])
+            .arg(&data_dir)
+            .arg("--config-dir")
+            .arg(&config_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = std::fs::read_to_string(&settings).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["DdsPolicyAgent"]["PinnedNodePubkeyB64"], "cGs=");
+        v["DdsPolicyAgent"]["NodeBaseUrl"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(upgrade("127.0.0.1:5551"), "http://127.0.0.1:5551");
+    assert_eq!(upgrade("pipe:dds-api"), "pipe:dds-api");
+    assert_eq!(upgrade("pipe:other"), "pipe:dds-api", "not an old default");
+}
+
+// ---------------------------------------------------------------------------
 // Arg-parse error paths
 // ---------------------------------------------------------------------------
 

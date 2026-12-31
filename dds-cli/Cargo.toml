@@ -13,6 +13,8 @@ path = "src/main.rs"
 [features]
 default = ["pq"]
 pq = ["dds-core/pq"]
+# Lets `dds export` use a domain key that is protected with a security key.
+fido2 = ["dds-node/fido2"]
 
 [dependencies]
 dds-core = { workspace = true }
@@ -26,7 +28,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
-tokio = { version = "1", features = ["rt", "macros", "net"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "time"] }
 base64 = "0.22"
 toml = "0.8"
 ciborium = { workspace = true }
@@ -34,8 +36,11 @@ serde_bytes = { workspace = true }
 sha2 = { workspace = true }
 hex = "0.4"
 dds-domain = { path = "../dds-domain" }
+dds-net = { workspace = true }
 dds-node = { path = "../dds-node" }
 ed25519-dalek = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"
+# For the node that tests/real_node.rs runs in its own process.
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

@@ -5,13 +5,13 @@
 #include "ctap2_protocol.h"
 #include "ctap2_pin_protocol.h"
 #include "../FileLog.h"
+#include "../../DdsCommon/KeyRules.h"
 
 #include <bcrypt.h>
 
 #pragma comment(lib, "bcrypt.lib")
 
 static const uint8_t CTAP2_NO_CREDENTIALS = 0x2E;
-static const uint8_t CTAP2_PIN_REQUIRED   = 0x36;
 
 bool CtapAuthenticator::PrfTransformSalt(const std::vector<uint8_t>& rawSalt, uint8_t out32[32])
 {
@@ -98,23 +98,66 @@ static uint8_t AssertOne(CCtapHidDevice& dev, const std::string& rpId,
     return 0x00;
 }
 
-CtapAssertion CtapAuthenticator::GetAssertionWithHmac(
-    const std::string& rpId,
-    const uint8_t clientDataHash[32],
-    const std::vector<std::pair<std::vector<uint8_t>, std::vector<uint8_t>>>& creds,
-    DWORD timeoutMs,
-    HANDLE hCancel)
+using CtapCredList = std::vector<std::pair<std::vector<uint8_t>, std::vector<uint8_t>>>;
+
+static DWORD RemainingMs(ULONGLONG deadline)
+{
+    const ULONGLONG now = GetTickCount64();
+    return now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
+}
+
+// Asks one key, without a touch, whether it holds any of the credentials.
+static dds::KeyProbe ProbeDevice(const std::wstring& path, const std::string& rpId,
+                                 const uint8_t clientDataHash[32],
+                                 const CtapCredList& creds, HANDLE hCancel)
+{
+    CCtapHidDevice dev;
+    std::string err;
+    dev.SetCancelEvent(hCancel);
+    if (!dev.Open(path, err))
+        return dds::KeyProbe::Unknown;
+
+    for (const auto& c : creds)
+    {
+        if (c.first.empty())
+            continue;
+        Ctap2GetAssertionRequest req;
+        req.rpId = rpId;
+        req.clientDataHash.assign(clientDataHash, clientDataHash + 32);
+        Ctap2GetAssertionRequest::AllowListEntry ale; ale.type = "public-key"; ale.id = c.first;
+        req.allowList.push_back(ale);
+        req.hasOptionUP = true; req.optionUP = false;
+
+        std::vector<uint8_t> cmd, resp;
+        if (!CCtap2Protocol::BuildGetAssertionCommand(req, cmd) ||
+            !dev.Cbor(cmd, resp, 3000, err) || resp.empty())
+            return dds::KeyProbe::Unknown;
+
+        const dds::KeyProbe probe = dds::ProbeFromCtapStatus(resp[0]);
+        if (probe != dds::KeyProbe::NoMatch)
+            return probe;
+    }
+    return dds::KeyProbe::NoMatch;
+}
+
+static CtapAssertion AssertOnDevice(const std::wstring& path, const std::string& rpId,
+                                    const uint8_t clientDataHash[32],
+                                    const CtapCredList& creds,
+                                    ULONGLONG deadline, HANDLE hCancel)
 {
     CtapAssertion result;
 
-    if (creds.empty()) { result.error = "no credentials offered"; return result; }
-
     CCtapHidDevice dev;
     std::string err;
-    if (!dev.OpenFirst(err)) { result.error = err; return result; }
     dev.SetCancelEvent(hCancel);
+    if (!dev.Open(path, err))
+    {
+        result.cancelled = dev.WasCancelled();
+        result.ioError = !result.cancelled;
+        result.error = err;
+        return result;
+    }
 
-    bool anyPresent = false;
     for (const auto& c : creds)
     {
         // Honor cancellation between credential attempts.
@@ -126,12 +169,16 @@ CtapAssertion CtapAuthenticator::GetAssertionWithHmac(
         if (credId.empty() || rawSalt.size() != 32)
             continue;
 
+        const DWORD remaining = RemainingMs(deadline);
+        if (remaining == 0)
+        { result.timedOut = true; result.error = "no touch within timeout"; return result; }
+
         uint8_t prfSalt[32];
-        if (!PrfTransformSalt(rawSalt, prfSalt)) { result.error = "PRF salt transform failed"; return result; }
+        if (!CtapAuthenticator::PrfTransformSalt(rawSalt, prfSalt)) { result.error = "PRF salt transform failed"; return result; }
 
         bool timedOut = false;
         std::string e2;
-        uint8_t st = AssertOne(dev, rpId, clientDataHash, credId, prfSalt, timeoutMs, result, timedOut, e2);
+        uint8_t st = AssertOne(dev, rpId, clientDataHash, credId, prfSalt, remaining, result, timedOut, e2);
         SecureZeroMemory(prfSalt, sizeof(prfSalt));
 
         // A cancel during the HID wait surfaces as a transport failure (0xFF);
@@ -154,22 +201,61 @@ CtapAssertion CtapAuthenticator::GetAssertionWithHmac(
         if (st == 0xFF)
         {
             if (timedOut) { result.timedOut = true; result.error = "no touch within timeout"; return result; }
+            result.ioError = dev.IoFailed();
             result.error = e2.empty() ? "CTAP transport error" : e2;
             return result;
         }
-        if (st == CTAP2_PIN_REQUIRED)
-        {
-            result.error = "authenticator requires a PIN/UV token (not supported by the fallback)";
-            return result;
-        }
-        // Any other CTAP error status — report it.
+        // Any other CTAP error status — report it. PIN_REQUIRED means the key
+        // wants a PIN/UV token, which the fallback cannot supply.
+        result.ctapStatus = st;
         char b[64]; sprintf_s(b, "CTAP status 0x%02X (%s)", st, CCtap2Protocol::StatusToString(st));
         result.error = b;
         return result;
     }
 
-    (void)anyPresent;
     result.noCredentialPresent = true;
     result.error = "none of the offered credentials is on the inserted authenticator";
+    return result;
+}
+
+CtapAssertion CtapAuthenticator::GetAssertionWithHmac(
+    const std::string& rpId,
+    const uint8_t clientDataHash[32],
+    const std::vector<std::pair<std::vector<uint8_t>, std::vector<uint8_t>>>& creds,
+    DWORD timeoutMs,
+    HANDLE hCancel)
+{
+    CtapAssertion none;
+
+    if (creds.empty()) { none.error = "no credentials offered"; return none; }
+
+    const std::vector<std::wstring> paths = CCtapHidDevice::ListFidoPaths();
+    if (paths.empty())
+    {
+        none.noDevice = true;
+        none.error = "no FIDO2 USB-HID authenticator found";
+        return none;
+    }
+
+    // One key: use it. Several: find out first which one is meant.
+    std::vector<dds::KeyProbe> probes(paths.size(), dds::KeyProbe::Unknown);
+    if (paths.size() > 1)
+    {
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            if (hCancel && WaitForSingleObject(hCancel, 0) == WAIT_OBJECT_0)
+            { none.cancelled = true; none.error = "cancelled"; return none; }
+            probes[i] = ProbeDevice(paths[i], rpId, clientDataHash, creds, hCancel);
+            FileLog::Writef("ctap-fallback: key %zu of %zu: probe=%d\n",
+                            i + 1, paths.size(), static_cast<int>(probes[i]));
+        }
+    }
+
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    CtapAssertion result = dds::TryKeysInOrder<CtapAssertion>(
+        dds::KeysToTry(probes),
+        [&](size_t i) { return AssertOnDevice(paths[i], rpId, clientDataHash, creds, deadline, hCancel); });
+    if (!result.success && result.error.empty())
+        result.error = "none of the offered credentials is on an inserted authenticator";
     return result;
 }

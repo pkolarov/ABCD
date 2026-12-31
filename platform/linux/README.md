@@ -1,3 +1,20 @@
+# Linux Platform
+
+Installing and running DDS on Linux:
+
+- package and commands: [packaging/debian/README.Debian](packaging/debian/README.Debian)
+- release packages: `.github/workflows/linux.yml` builds, installs and upgrades them
+- building and checking on Debian, Ubuntu and Alpine: [e2e/README.md](e2e/README.md)
+- node keys protected by a TPM: [packaging/SEALED-PASSPHRASE.md](packaging/SEALED-PASSPHRASE.md)
+- tests of the operator commands and the packaging, without root, network or
+  security key: `bash platform/linux/tests/run-tests.sh`
+
+What goes where on a machine is defined once, in
+[packaging/install-files.sh](packaging/install-files.sh).
+
+The rest of this document is the original plan for the Linux platform. It is kept
+for its reasoning; where it differs from the above, the above is current.
+
 # Linux Platform Implementation Plan
 
 `platform/linux/` is the planning home for the Linux platform slice. The goal is
@@ -112,7 +129,7 @@ Initial packaging targets:
 
 Installed paths:
 
-- `/usr/local/bin/dds-node` or distribution package path for the node binary
+- `/usr/bin/dds-node` for the node binary, `/usr/bin/dds` and `/usr/bin/dds-fido2`
 - `/usr/local/lib/dds/DdsPolicyAgent.Linux/` for the agent payload
 - `/var/lib/dds/dds.toml` for node configuration (written by `dds-node provision`)
 - `/etc/dds/policy-agent.json` for agent configuration
@@ -336,7 +353,8 @@ Initial `AgentConfig` fields:
 - `StateDir`, defaulting to `/var/lib/dds/policy-agent`
 - `PinnedNodePubkeyB64`
 - `EnvelopeMaxClockSkewSeconds`, defaulting to `300`
-- `AuditOnly`, defaulting to `true`
+- `AuditOnly`, `false` in the shipped configuration. `true`, or no value at all, stops
+  every change on the machine, also for policies marked `Enforce`
 
 The initial applied-state file lives at:
 

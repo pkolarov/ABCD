@@ -1,117 +1,134 @@
 #!/bin/zsh
-# DDS Admit Node — issue an admission certificate for a second node.
+# DDS Admit Node — issue an admission certificate for one machine by hand.
 #
-# Run on the bootstrap (macOS) machine:
+# Run on the machine that holds the domain key:
 #   sudo dds-admit-node
 #
-# Then copy the admission.cbor and domain.toml to the second node.
+# This is the manual way, for a machine that must not receive the join
+# file (it carries the locked domain key). The normal way is one file and
+# one command: sudo dds-domain, "Add another machine to this domain".
 set -euo pipefail
 
-DDS_ROOT="/Library/Application Support/DDS"
-NODE_DATA="${DDS_ROOT}/node-data"
-NODE_BIN="/usr/local/bin/dds-node"
+DDS_COMMON="${0:A:h}/../lib/dds/dds-common.sh"
+[[ -r "${DDS_COMMON}" ]] || DDS_COMMON="${0:A:h}/dds-common.sh"
+[[ -r "${DDS_COMMON}" ]] || { echo "Error: DDS is not completely installed. Install the DDS package again." >&2; exit 1; }
+source "${DDS_COMMON}"
 
-# ---- Preflight ----
-if [[ $EUID -ne 0 ]]; then
-  echo "Error: run with sudo" >&2
+DOMAIN_KEY="${NODE_DATA}/domain_key.bin"
+DOMAIN_TOML="${NODE_DATA}/domain.toml"
+
+require_root
+trap remove_private_files EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+[[ -f "${DOMAIN_KEY}" ]] || die "The domain key is not on this Mac. Run this on the machine where the domain was started."
+[[ -f "${DOMAIN_TOML}" ]] || die "${DOMAIN_TOML} is missing. Put it back from your backup."
+
+say ""
+say "=== DDS Admit Node ==="
+say ""
+say "This is the manual way to add one machine. The easy way is: sudo dds-domain,"
+say "'Add another machine to this domain'."
+say ""
+say "On the new machine, with DDS installed, run (this is the path on a Mac):"
+say "  sudo dds-node gen-node-key --data-dir \"${NODE_DATA}\" > join-request.txt"
+say "Copy join-request.txt to this Mac. Or keep the text it prints: a peer_id and a"
+say "kem_pubkey_hex are needed here."
+say ""
+
+PEER_ID="" KEM_HEX=""
+while true; do
+  ask "Path to join-request.txt, or the peer_id (12D3KooW...): "
+  if [[ "${REPLY}" =~ '^12D3KooW[1-9A-HJ-NP-Za-km-z]+$' ]]; then
+    PEER_ID="${REPLY}"
+    # PQ-DEFAULT-2: without the KEM pubkey this certificate can't carry
+    # one and encrypted-gossip (enc-v3) peers cannot deliver epoch keys to
+    # the new node until it self-repairs at first start.
+    while true; do
+      ask_long "kem_pubkey_hex of the new machine (Enter if it printed none): "
+      KEM_HEX="${REPLY}"
+      [[ "${KEM_HEX}" =~ '^([0-9a-fA-F][0-9a-fA-F])*$' ]] && break
+      say "That is not complete. It is one long line of the digits 0-9 and a-f."
+    done
+    break
+  fi
+  file="${REPLY/#\~/${HOME}}"
+  if [[ -n "${file}" && -r "${file}" ]]; then
+    PEER_ID="$(awk '/peer_id:/ { print $2 }' "${file}" | tail -n 1)"
+    KEM_HEX="$(awk '/kem_pubkey_hex:/ { print $2 }' "${file}" | tail -n 1)"
+    if [[ "${PEER_ID}" =~ '^12D3KooW[1-9A-HJ-NP-Za-km-z]+$' && "${KEM_HEX}" =~ '^([0-9a-fA-F][0-9a-fA-F])*$' ]]; then
+      say "Read from the file: ${PEER_ID}"
+      break
+    fi
+    say "That file has no complete peer_id. Make it again on the new machine."
+    continue
+  fi
+  say "That is neither a file nor a peer ID (12D3KooW and then only letters and digits)."
+done
+
+while true; do
+  ask "Validity in days [365]: "
+  TTL_DAYS="${REPLY:-365}"
+  [[ "${TTL_DAYS}" =~ '^[1-9][0-9]{0,4}$' ]] && break
+  say "Type a number of days, for example 365."
+done
+
+OUT_DIR="${DDS_ROOT}/join-${PEER_ID[-8,-1]}"
+mkdir -p "${OUT_DIR}"
+chmod 700 "${OUT_DIR}"
+
+say ""
+say "Issuing the certificate. This needs $(domain_key_words)."
+ADMIT_ARGS=(
+  admit
+  --domain-key "${DOMAIN_KEY}"
+  --domain "${DOMAIN_TOML}"
+  --peer-id "${PEER_ID}"
+  --out "${OUT_DIR}/admission.cbor"
+  --ttl-days "${TTL_DAYS}"
+)
+[[ -z "${KEM_HEX}" ]] || ADMIT_ARGS+=(--kem-pubkey "${KEM_HEX}")
+if ! with_domain_key "${NODE_BIN}" "${ADMIT_ARGS[@]}"; then
+  say "" >&2
+  err "Nothing was issued."
   exit 1
 fi
 
-[[ -f "${NODE_DATA}/domain_key.bin" ]] || { echo "Error: domain key not found. Run dds-bootstrap-domain first." >&2; exit 1; }
-[[ -f "${NODE_DATA}/domain.toml" ]] || { echo "Error: domain.toml not found." >&2; exit 1; }
+# The new machine also needs a configuration, with the first admin in it:
+# without one it would trust nobody.
+ADMIN_URN="$(first_admin)"
+cp "${DOMAIN_TOML}" "${OUT_DIR}/domain.toml"
+node_toml "$(toml_string "${DOMAIN_TOML}" name)" "$(toml_string "${DOMAIN_TOML}" id)" \
+  "$(toml_string "${DOMAIN_TOML}" pubkey)" "$(toml_string "${DOMAIN_TOML}" pq_pubkey)" \
+  "$(toml_string "${DDS_TOML}" org_hash)" "${ADMIN_URN}" > "${OUT_DIR}/dds.toml"
 
-echo ""
-echo "=== DDS Admit Node ==="
-echo ""
-echo "This issues an admission certificate for a new node to join the domain."
-echo "You will need the new node's Peer ID."
-echo ""
-echo "To get the Peer ID on the remote machine:"
-echo "  dds-node gen-node-key --data-dir <DATA_DIR>"
-echo ""
+cat <<EOF
 
-printf "Peer ID of the new node (12D3KooW...): "
-read PEER_ID
-[[ -n "${PEER_ID}" ]] || { echo "Peer ID required" >&2; exit 1; }
+============================================================
+  Admission Certificate Issued
+============================================================
 
-# Validate format
-[[ "${PEER_ID}" == 12D3KooW* ]] || echo "Warning: Peer ID doesn't start with 12D3KooW — are you sure?"
+  Peer ID:   ${PEER_ID}
+  Valid for: ${TTL_DAYS} days
+  Files:     ${OUT_DIR}
 
-# PQ-DEFAULT-2: on a hybrid domain, the new node's own `gen-node-key` run
-# also printed a `kem_pubkey_hex:` line alongside peer_id. Without it here,
-# this admission cert can't carry a KEM pubkey and encrypted-gossip
-# (enc-v3) peers can never deliver epoch-key releases to the new node
-# until it self-repairs at first start (see the same PQ-DEFAULT-2 fix in
-# dds-bootstrap-domain). Optional — leave blank on a non-hybrid domain.
-printf "KEM pubkey hex from the new node's gen-node-key output (blank if none): "
-read KEM_HEX
+  Copy the three files to the new Mac and run there, in the folder with them:
+    sudo install -m 600 admission.cbor domain.toml "${NODE_DATA}/"
+    sudo install -m 600 dds.toml "${DDS_TOML}"
+    sudo launchctl enable system/com.dds.node
+    sudo launchctl bootstrap system ${DAEMON_DIR}/com.dds.node.plist
+  Then run  sudo dds-status  there. If it shows no connected machine after a minute, the
+  machines do not find each other by themselves. Then, on the NEW machine:
+$(say_how_to_connect | sed 's/^/  /')
 
-printf "Validity in days [365]: "
-read TTL_DAYS
-[[ -n "${TTL_DAYS}" ]] || TTL_DAYS="365"
+  On Linux or Windows the data folder and the paths in dds.toml are different:
+  use the easy way there.
 
-OUT_FILE="${DDS_ROOT}/admission-${PEER_ID:0:12}.cbor"
-printf "Output file [${OUT_FILE}]: "
-read USER_OUT
-[[ -n "${USER_OUT}" ]] && OUT_FILE="${USER_OUT}"
-
-echo ""
-# Check if domain key is FIDO2-protected (version 3) by checking file header
-# If FIDO2-protected, no passphrase needed — just touch the key
-DOMAIN_KEY_VERSION="$(python3 -c "
-import sys
-with open('${NODE_DATA}/domain_key.bin', 'rb') as f:
-    data = f.read(20)
-# Look for CBOR map with 'v' key = 3 (FIDO2)
-# Simple heuristic: if file contains 'credential_id' it's FIDO2
-print('fido2' if b'credential_id' in open('${NODE_DATA}/domain_key.bin','rb').read() else 'passphrase')
-" 2>/dev/null || echo "passphrase")"
-
-if [[ "${DOMAIN_KEY_VERSION}" == "fido2" ]]; then
-  echo "Domain key is FIDO2-protected — you will need to touch your key."
-else
-  echo "Domain key passphrase:"
-  read -s DOMAIN_PASSPHRASE
-  echo ""
-  export DDS_DOMAIN_PASSPHRASE="${DOMAIN_PASSPHRASE}"
-fi
-
-echo "Issuing admission certificate..."
-ADMIT_ARGS=(
-  admit
-  --domain-key "${NODE_DATA}/domain_key.bin"
-  --domain "${NODE_DATA}/domain.toml"
-  --peer-id "${PEER_ID}"
-  --out "${OUT_FILE}"
-  --ttl-days "${TTL_DAYS}"
-)
-[[ -n "${KEM_HEX}" ]] && ADMIT_ARGS+=(--kem-pubkey "${KEM_HEX}")
-"${NODE_BIN}" "${ADMIT_ARGS[@]}"
-
-# Get this node's info for bootstrap peer
-source "${DDS_ROOT}/bootstrap.env" 2>/dev/null || true
-
-echo ""
-echo "============================================================"
-echo "  Admission Certificate Issued"
-echo "============================================================"
-echo ""
-echo "  Peer ID:   ${PEER_ID}"
-echo "  Valid for: ${TTL_DAYS} days"
-echo "  Cert file: ${OUT_FILE}"
-echo ""
-echo "  Copy these files to the new node:"
-echo "    1. ${NODE_DATA}/domain.toml"
-echo "    2. ${OUT_FILE}"
-echo ""
-echo "  Nodes on the same LAN will auto-discover each other via mDNS."
-echo "  No manual address configuration needed."
-echo ""
-echo "  Windows quick-start:"
-echo "    1. Copy domain.toml → C:\\ProgramData\\DDS\\node-data\\"
-echo "    2. Copy admission cert → C:\\ProgramData\\DDS\\node-data\\admission.cbor"
-echo "    3. Edit C:\\ProgramData\\DDS\\dds.toml with domain info from domain.toml"
-echo "    4. Start DdsNode service"
-echo "    5. Wait ~60s for mDNS discovery + gossip sync"
-echo "    6. Check: curl http://localhost:5551/v1/enrolled-users"
-echo ""
+  This makes the machine a member of the domain. It is not registered as a
+  device, so no policy reaches it; the easy way does that too.
+EOF
+[[ -n "${ADMIN_URN}" ]] || say "
+  WARNING: the domain has no admin yet, so the new machine will trust nobody.
+  Run sudo dds-enroll-admin first, then this again."

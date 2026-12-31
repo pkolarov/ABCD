@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using DDS.PolicyAgent.MacOS.Config;
 using DDS.PolicyAgent.MacOS.Runtime;
+using DDS.PolicyAgent.MacOS.State;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -162,35 +163,32 @@ public sealed class PreferenceEnforcer : IEnforcer
     public Task<EnforcementOutcome> ApplyAsync(
         JsonElement directive,
         EnforcementMode mode,
+        IManagedInventory inventory,
         CancellationToken ct = default)
     {
         if (directive.ValueKind != JsonValueKind.Array)
             return Task.FromResult(new EnforcementOutcome(EnforcementStatus.Skipped));
 
-        var changes = new List<string>();
-        string? firstError = null;
-        var overallStatus = EnforcementStatus.Ok;
+        var section = new SectionResult();
 
         foreach (var item in directive.EnumerateArray())
         {
             try
             {
-                changes.Add(ApplyOne(item, mode));
+                section.Applied(ApplyOne(item, mode, inventory));
             }
             catch (Exception ex)
             {
                 var desc = DescribeDirective(item);
                 _log.LogError(ex, "Preference enforcer failed on {Directive}", desc);
-                changes.Add($"FAILED: {desc} — {ex.Message}");
-                firstError ??= ex.Message;
-                overallStatus = EnforcementStatus.Failed;
+                section.Failed(desc, ex.Message);
             }
         }
 
-        return Task.FromResult(new EnforcementOutcome(overallStatus, firstError, changes));
+        return Task.FromResult(section.ToOutcome());
     }
 
-    private string ApplyOne(JsonElement item, EnforcementMode mode)
+    private string ApplyOne(JsonElement item, EnforcementMode mode, IManagedInventory inventory)
     {
         var domain = item.GetProperty("domain").GetString() ?? throw new InvalidOperationException("missing domain");
         var key = item.GetProperty("key").GetString() ?? throw new InvalidOperationException("missing key");
@@ -213,10 +211,17 @@ public sealed class PreferenceEnforcer : IEnforcer
                 if (!item.TryGetProperty("value", out var value))
                     throw new InvalidOperationException("Set action requires value");
                 var valueJson = NormalizeJson(value.GetRawText());
+                var managedKey = ExtractManagedKey(item)!;
                 var current = _ops.GetValueJson(domain, key, scope);
                 if (current == valueJson)
-                    return $"[NO-OP] {desc} (already set)";
+                {
+                    // Only a value DDS wrote is taken away again later.
+                    return inventory.IsManaged(ManagedCategory.Preferences, managedKey)
+                        ? $"[NO-OP] {desc} (already set)"
+                        : $"[NO-OP] {desc} (already set before; DDS will not remove it later)";
+                }
                 _ops.SetValueJson(domain, key, scope, valueJson);
+                inventory.AddManagedItem(ManagedCategory.Preferences, managedKey);
                 _log.LogInformation("Preferences: {Action}", desc);
                 return desc;
 
@@ -282,8 +287,12 @@ public sealed class PreferenceEnforcer : IEnforcer
     /// Remove preference values that were previously managed by DDS
     /// but are no longer present in the current policy.
     /// </summary>
+    /// <param name="failedKeys">
+    /// Receives the items that could not be cleaned up; the caller keeps
+    /// them in the inventory so the next poll tries again.
+    /// </param>
     public List<string> ReconcileStaleItems(
-        IReadOnlySet<string> staleKeys, EnforcementMode mode)
+        IReadOnlySet<string> staleKeys, EnforcementMode mode, ICollection<string>? failedKeys = null)
     {
         var changes = new List<string>();
         foreach (var managedKey in staleKeys)
@@ -327,6 +336,7 @@ public sealed class PreferenceEnforcer : IEnforcer
             {
                 _log.LogError(ex, "Preference reconcile failed for {Key}", managedKey);
                 changes.Add($"FAILED: Reconcile-Delete {managedKey} — {ex.Message}");
+                failedKeys?.Add(managedKey);
             }
         }
         return changes;

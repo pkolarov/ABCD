@@ -19,6 +19,7 @@ pub mod crypto;
 pub mod envelope;
 pub mod identity;
 pub mod policy;
+pub mod text;
 pub mod token;
 pub mod trust;
 

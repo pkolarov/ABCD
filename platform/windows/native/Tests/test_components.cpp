@@ -224,7 +224,7 @@ static void Test_VaultSerializationRoundtrip()
         auto results = vault2.FindByUserSid(L"S-1-5-21-1234567890-1234567890-1234567890-1001");
         TEST_ASSERT(results.size() == 1, "Expected 1 entry for SID 1001");
 
-        const VaultEntry* e = results[0];
+        const VaultEntry* e = &results[0];
         TEST_ASSERT(e->displayName == L"Test User 1", "displayName mismatch");
         TEST_ASSERT(e->credentialId.size() == 5, "credentialId size mismatch");
         TEST_ASSERT(e->credentialId[0] == 0x01, "credentialId[0] mismatch");
@@ -239,7 +239,7 @@ static void Test_VaultSerializationRoundtrip()
         // Test FindByCredentialId
         std::vector<uint8_t> searchId = {0x0A, 0x0B, 0x0C};
         auto found = vault2.FindByCredentialId(searchId);
-        TEST_ASSERT(found != nullptr, "FindByCredentialId failed");
+        TEST_ASSERT(found.has_value(), "FindByCredentialId failed");
         TEST_ASSERT(found->displayName == L"Test User 2", "Wrong entry found by credId");
     }
 

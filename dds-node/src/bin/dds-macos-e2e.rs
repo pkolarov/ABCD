@@ -371,6 +371,7 @@ async fn publish_fixture(
         },
         trusted_roots: Vec::new(),
         bootstrap_admin_urn: None,
+        promoted_roots: Vec::new(),
         identity_path: None,
         expiry_scan_interval_secs: 60,
         unanchored_identity_ttl_days: 30,
@@ -421,6 +422,7 @@ async fn publish_fixture(
 
     let value_json: serde_json::Value = serde_json::from_str(&spec.preference_value_json)?;
     let policy = MacOsPolicyDocument {
+        published_at: None,
         policy_id: spec.policy_id.clone(),
         display_name: "DDS macOS Two-Machine E2E".to_string(),
         version: spec.policy_version,
@@ -465,6 +467,7 @@ async fn publish_fixture(
     };
 
     let software = SoftwareAssignment {
+        published_at: None,
         package_id: spec.package_id.clone(),
         display_name: spec.package_display_name.clone(),
         version: spec.package_version.clone(),

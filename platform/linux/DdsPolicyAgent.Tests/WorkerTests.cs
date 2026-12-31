@@ -16,6 +16,10 @@ namespace DDS.PolicyAgent.Linux.Tests;
 sealed class TestDdsNodeClient : IDdsNodeClient
 {
     public List<ApplicableLinuxPolicy> NextPolicies { get; set; } = [];
+    public List<ApplicableLinuxSoftware> NextSoftware { get; set; } = [];
+    public Exception? NextPoliciesError { get; set; }
+    public Exception? NextSoftwareError { get; set; }
+    public Exception? ReportError { get; set; }
     public List<AppliedReport> ReceivedReports { get; } = [];
     public bool GetPoliciesWasCalled { get; private set; }
 
@@ -23,12 +27,20 @@ sealed class TestDdsNodeClient : IDdsNodeClient
         string deviceUrn, CancellationToken ct = default)
     {
         GetPoliciesWasCalled = true;
+        if (NextPoliciesError is not null) throw NextPoliciesError;
         return Task.FromResult(NextPolicies);
     }
+
+    public Task<List<ApplicableLinuxSoftware>> GetSoftwareAsync(
+        string deviceUrn, CancellationToken ct = default)
+        => NextSoftwareError is null
+            ? Task.FromResult(NextSoftware)
+            : throw NextSoftwareError;
 
     public Task ReportAppliedAsync(
         AppliedReport report, CancellationToken ct = default)
     {
+        if (ReportError is not null) throw ReportError;
         ReceivedReports.Add(report);
         return Task.CompletedTask;
     }
@@ -47,6 +59,10 @@ sealed class ThrowingReportClient : IDdsNodeClient
         string deviceUrn, CancellationToken ct = default)
         => Task.FromResult(NextPolicies);
 
+    public Task<List<ApplicableLinuxSoftware>> GetSoftwareAsync(
+        string deviceUrn, CancellationToken ct = default)
+        => Task.FromResult(new List<ApplicableLinuxSoftware>());
+
     public Task ReportAppliedAsync(AppliedReport report, CancellationToken ct = default)
     {
         ReportAttempts++;
@@ -60,31 +76,6 @@ sealed class ThrowingCommandRunner : ICommandRunner
 {
     public Task<CommandResult> RunAsync(string fileName, IReadOnlyList<string> arguments, CancellationToken ct = default)
         => throw new InvalidOperationException($"simulated failure running {fileName} {string.Join(" ", arguments)}");
-}
-
-sealed class TestAppliedStateStore : IAppliedStateStore
-{
-    private readonly Dictionary<string, (string Version, string Hash, string Status)> _entries = new();
-
-    public AppliedState Load() => new();
-
-    public bool HasChanged(string targetId, string contentHash)
-        => !_entries.TryGetValue(targetId, out var e) || e.Hash != contentHash;
-
-    public void RecordApplied(string targetId, string version, string contentHash, string status)
-        => _entries[targetId] = (version, contentHash, status);
-
-    public void RecordManagedUsername(string username) { }
-    public void RecordManagedPath(string path) { }
-    public void RecordManagedPackage(string packageName) { }
-    public void RecordManagedSudoersFilename(string filename) { }
-    public void RecordManagedSystemdDropin(string dropinKey) { }
-    public void RemoveManagedUsername(string username) { }
-    public void RemoveManagedPath(string path) { }
-    public void RemoveManagedPackage(string packageName) { }
-    public void RemoveManagedSudoersFilename(string filename) { }
-    public void RemoveManagedSystemdDropin(string dropinKey) { }
-    public void SetManagedGroups(IEnumerable<string> groups) { }
 }
 
 /// State store whose Load() returns a pre-populated managed set and records
@@ -108,29 +99,44 @@ sealed class TrackingAppliedStateStore : IAppliedStateStore
         => _state = initialState;
 
     public AppliedState Load() => _state;
-    public bool HasChanged(string _, string __) => true;
+    public bool HasChanged(string _, string __, bool auditMode = false) => true;
 
     /// Per-policy applied-state (hash/status) records — distinct from the managed
     /// inventory. This state SHOULD update even in audit mode so a processed
     /// policy is not re-evaluated needlessly.
     public List<(string TargetId, string Version, string Hash, string Status)> AppliedRecords { get; } = [];
-    public void RecordApplied(string targetId, string version, string hash, string status)
+    public void RecordApplied(
+        string targetId, string version, string hash, string status, string? lastError = null,
+        IReadOnlyCollection<string>? completedRestarts = null,
+        IReadOnlyCollection<string>? failedDirectives = null,
+        Dictionary<string, string>? overruledBy = null)
         => AppliedRecords.Add((targetId, version, hash, status));
+    public bool HasSoftwareChanged(string _, string __) => true;
+    public void RecordSoftware(string _, string __, string ___, string ____, string? _____) { }
+    public void KeepOnlyPolicies(IReadOnlySet<string> policyIds) { }
+    public void KeepOnlySoftware(IReadOnlySet<string> packageIds) { }
+    public void RemovePolicy(string policyId) { }
+    public bool IsFrom184(string policyId, string version) => false;
+    public void RecordSshSettingsWritten() { }
 
-    public List<IEnumerable<string>> SetGroupsCalls { get; } = [];
+    public List<string> AddedGroups       { get; } = [];
+    public List<string> RemovedGroups     { get; } = [];
+    public List<string> DisabledUsernames { get; } = [];
 
     public void RecordManagedUsername(string u)        => AddedUsernames.Add(u);
+    public void RecordDisabledUsername(string u)       => DisabledUsernames.Add(u);
     public void RecordManagedPath(string p)            => AddedPaths.Add(p);
     public void RecordManagedPackage(string n)         => AddedPackages.Add(n);
     public void RecordManagedSudoersFilename(string f) => AddedSudoersFilenames.Add(f);
     public void RecordManagedSystemdDropin(string k)   => AddedSystemdDropinKeys.Add(k);
+    public void RecordManagedGroup(string k)           => AddedGroups.Add(k);
 
     public void RemoveManagedUsername(string u)        => RemovedUsernames.Add(u);
     public void RemoveManagedPath(string p)            => RemovedPaths.Add(p);
     public void RemoveManagedPackage(string n)         => RemovedPackages.Add(n);
     public void RemoveManagedSudoersFilename(string f) => RemovedSudoersFilenames.Add(f);
     public void RemoveManagedSystemdDropin(string k)   => RemovedSystemdDropinKeys.Add(k);
-    public void SetManagedGroups(IEnumerable<string> groups) => SetGroupsCalls.Add(groups.ToList());
+    public void RemoveManagedGroup(string k)           => RemovedGroups.Add(k);
 }
 
 // ---- helpers ----
@@ -148,7 +154,7 @@ file static class WorkerFactory
         string? systemdDropinBase = null)
     {
         client ??= new TestDdsNodeClient();
-        store  ??= new TestAppliedStateStore();
+        store  ??= new AppliedStateStore(TempDir.ForThisRun());
         runner ??= new NullCommandRunner();
         return new Worker(
             client,
@@ -187,6 +193,16 @@ public sealed class ContentHashTests
         var h2 = Worker.ContentHash(doc.RootElement);
         Assert.Equal(h1, h2);
         Assert.StartsWith("sha256:", h1);
+    }
+
+    [Fact]
+    public void ContentHash_leaves_out_when_the_policy_was_published()
+    {
+        static string Hash(string json) => Worker.ContentHash(JsonDocument.Parse(json).RootElement);
+        var old = Hash("""{"policy_id":"p","name":"Büro \u00e4","linux":{"a":[1, 2]}}""");
+        Assert.Equal(old, Hash("""{"policy_id":"p","published_at":1767000000,"name":"Büro \u00e4","linux":{"a":[1, 2]}}"""));
+        Assert.Equal(old, Hash("""{"policy_id":"p","name":"Büro \u00e4","linux":{"a":[1, 2]},"published_at":1}"""));
+        Assert.NotEqual(old, Hash("""{"policy_id":"p","name":"Büro \u00e4","linux":{"a":[1, 2],"published_at":1}}"""));
     }
 
     [Fact]
@@ -280,6 +296,7 @@ public sealed class WorkerTests
             {
                 DeviceUrn = "urn:dds:device:test",
                 PinnedNodePubkeyB64 = Convert.ToBase64String(new byte[32]),
+                AuditOnly = false,
             },
             client);
 
@@ -399,7 +416,7 @@ public sealed class WorkerTests
 
         var runner = new NullCommandRunner();
         // Make `id -u` report the user as absent so the Create path runs useradd.
-        runner.ExitCodeOverrides["id"] = 1;
+        if (action == "Create") runner.ExitCodeOverrides["id"] = 1;
         var enforcer = new UserEnforcer(runner, auditOnly: false, NullLogger.Instance);
 
         await enforcer.ApplyAsync(
@@ -497,7 +514,7 @@ public sealed class WorkerTests
     // =========================================================
 
     [Fact]
-    public async Task Reconciliation_StaleUser_IsDisabledAndRemovedFromManagedSet()
+    public async Task Reconciliation_StaleUser_IsDisabledAndRemembered()
     {
         // "alice" was managed in a previous cycle but is absent from current policies.
         var initialState = new DDS.PolicyAgent.Linux.State.AppliedState();
@@ -517,9 +534,10 @@ public sealed class WorkerTests
 
         await worker.PollOnceAsync(CancellationToken.None);
 
-        Assert.Contains("alice", store.RemovedUsernames);
+        // Out of the managed set, but remembered so a later Create enables it again.
+        Assert.Equal(["alice"], store.DisabledUsernames);
         Assert.Contains(runner.Invocations,
-            i => i.FileName == "passwd" && i.Arguments.Contains("alice"));
+            i => i.FileName == "usermod" && i.Arguments == "-L -e 1 alice");
     }
 
     [Fact]
@@ -582,9 +600,9 @@ public sealed class WorkerTests
 
         await worker.PollOnceAsync(CancellationToken.None);
 
-        // Account must be disabled (passwd -l called).
+        // Account must be disabled (password locked and account expired).
         Assert.Contains(runner.Invocations,
-            i => i.FileName == "passwd" && i.Arguments.Contains("alice"));
+            i => i.FileName == "usermod" && i.Arguments == "-L -e 1 alice");
         // Reconciliation report must be sent.
         var report = client.ReceivedReports
             .SingleOrDefault(r => r.TargetId == "_reconciliation");
@@ -1445,7 +1463,7 @@ public sealed class WorkerTests
     public async Task GroupMembership_ReconcileRemovesStaleKey()
     {
         // Pre-state: "alice:sudo" was previously managed. Current policy has no groups.
-        // Expected: gpasswd -d alice sudo is called; SetManagedGroups called with empty set.
+        // Expected: gpasswd -d alice sudo is called and the membership leaves the inventory.
         var staleState = new DDS.PolicyAgent.Linux.State.AppliedState();
         staleState.ManagedGroups.Add("alice:sudo");
 
@@ -1473,14 +1491,13 @@ public sealed class WorkerTests
 
         Assert.Contains(runner.Invocations,
             i => i.FileName == "gpasswd" && i.Arguments.Contains("alice") && i.Arguments.Contains("sudo"));
-        Assert.Single(store.SetGroupsCalls);
-        Assert.Empty(store.SetGroupsCalls[0]);
+        Assert.Equal(["alice:sudo"], store.RemovedGroups);
     }
 
     [Fact]
     public async Task GroupMembership_DesiredGroupPersisted()
     {
-        // Policy declares alice in group sudo — SetManagedGroups should be called with "alice:sudo".
+        // Policy declares alice in group sudo and DDS adds her, so DDS manages that membership.
         var store  = new TrackingAppliedStateStore(new DDS.PolicyAgent.Linux.State.AppliedState());
         var client = new TestDdsNodeClient
         {
@@ -1496,16 +1513,14 @@ public sealed class WorkerTests
             {
                 DeviceUrn = "urn:dds:device:test",
                 PinnedNodePubkeyB64 = Convert.ToBase64String(new byte[32]),
-                // Enforce mode: the desired group set is persisted. (In audit mode it
-                // is NOT — nothing was applied — so this must run under enforce.)
+                // Enforce mode: in audit mode nothing is applied, so nothing is managed.
                 AuditOnly = false,
             },
             client, store);
 
         await worker.PollOnceAsync(CancellationToken.None);
 
-        Assert.Single(store.SetGroupsCalls);
-        Assert.Contains("alice:sudo", store.SetGroupsCalls[0]);
+        Assert.Equal(["alice:sudo"], store.AddedGroups);
     }
 
     [Fact]
@@ -1541,10 +1556,8 @@ public sealed class WorkerTests
 
         await worker.PollOnceAsync(CancellationToken.None);
 
-        // SetManagedGroups must be called with an empty set: the Delete directive
-        // must not contribute "alice:sudo" to the desired set.
-        Assert.Single(store.SetGroupsCalls);
-        Assert.Empty(store.SetGroupsCalls[0]);
+        // The Delete directive must not contribute "alice:sudo" to the desired set.
+        Assert.Equal(["alice:sudo"], store.RemovedGroups);
 
         // The stale group reconciliation must have attempted gpasswd -d alice sudo.
         Assert.Contains(runner.Invocations,
@@ -1556,6 +1569,8 @@ public sealed class WorkerTests
     {
         // A Create directive that succeeds should register the username in the managed set.
         var store = new TrackingAppliedStateStore(new DDS.PolicyAgent.Linux.State.AppliedState());
+        var runner = new NullCommandRunner();
+        runner.ExitCodeOverrides["id"] = 1; // the account does not exist yet
         var client = new TestDdsNodeClient
         {
             NextPolicies =
@@ -1574,7 +1589,7 @@ public sealed class WorkerTests
                 // is a dry run and must NOT record — see Apply_CreateUser_AuditOnly.)
                 AuditOnly = false,
             },
-            client, store);
+            client, store, runner);
 
         await worker.PollOnceAsync(CancellationToken.None);
 
@@ -2102,10 +2117,11 @@ public sealed class WorkerTests
 
         // gpasswd must not be invoked in audit mode.
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "gpasswd");
-        // Dry run: the managed group set must be left intact — SetManagedGroups
-        // must NOT be called, or the still-present "alice:sudo" membership would
-        // be dropped from tracking even though it was never actually removed.
-        Assert.Empty(store.SetGroupsCalls);
+        // Dry run: the managed group set must be left intact, or the still-present
+        // "alice:sudo" membership would be dropped from tracking even though it was
+        // never actually removed.
+        Assert.Empty(store.RemovedGroups);
+        Assert.Empty(store.AddedGroups);
 
         var reconciliation = client.ReceivedReports
             .SingleOrDefault(r => r.TargetId == "_reconciliation");
@@ -2139,9 +2155,7 @@ public sealed class WorkerTests
         // gpasswd must be invoked in enforce mode.
         Assert.Contains(runner.Invocations,
             i => i.FileName == "gpasswd" && i.Arguments.Contains("alice") && i.Arguments.Contains("sudo"));
-        // SetManagedGroups is called with the empty desired set.
-        Assert.Single(store.SetGroupsCalls);
-        Assert.Empty(store.SetGroupsCalls[0]);
+        Assert.Equal(["alice:sudo"], store.RemovedGroups);
 
         var reconciliation = client.ReceivedReports
             .SingleOrDefault(r => r.TargetId == "_reconciliation");
@@ -2153,9 +2167,9 @@ public sealed class WorkerTests
     // =========================================================
     // Per-document enforcement mode (per-document `enforcement` field)
     //
-    // A document's own `enforcement` field must override the agent-global
-    // AuditOnly default in either direction, matching macOS/Windows. An
-    // absent field falls back to the agent-global default.
+    // AuditOnly on the device is a veto: nothing is changed, whatever the
+    // document says. Without it the document decides, and an absent field
+    // means enforce.
     // =========================================================
 
     [Fact]
@@ -2196,18 +2210,18 @@ public sealed class WorkerTests
         var report = client.ReceivedReports.SingleOrDefault(r => r.TargetId == "policy-doc-audit");
         Assert.NotNull(report);
         Assert.Contains("[AUDIT] user:create:dave", report.Directives);
+        Assert.Equal("skipped", report.Status);
+        Assert.Equal("Nothing was changed on this device: this policy is in audit mode.", report.Error);
 
         // Applied-state (hash/status) IS updated even though nothing was applied.
         Assert.Contains(store.AppliedRecords, r => r.TargetId == "policy-doc-audit");
     }
 
     [Fact]
-    public async Task PerDocumentEnforce_IsEnforced_UnderAuditAgent()
+    public async Task PerDocumentEnforce_DoesNotOverrideDeviceAuditOnly()
     {
-        // Vice-versa: the agent default is AUDIT, but the policy is authored
-        // enforcement:"Enforce". The document's field wins: the Create runs for
-        // real (command runner invoked), the report directive is un-prefixed, and
-        // the user is recorded as managed.
+        // The device is set to "only log". A policy authored enforcement:"Enforce"
+        // must not change it: no command runs and nothing is recorded as managed.
         var store  = new TrackingAppliedStateStore(new DDS.PolicyAgent.Linux.State.AppliedState());
         var runner = new NullCommandRunner();
         var client = new TestDdsNodeClient
@@ -2224,22 +2238,20 @@ public sealed class WorkerTests
             {
                 DeviceUrn = "urn:dds:device:test",
                 PinnedNodePubkeyB64 = Convert.ToBase64String(new byte[32]),
-                AuditOnly = true,   // agent default is AUDIT
+                AuditOnly = true,   // device-wide veto
             },
             client, store, runner);
 
         await worker.PollOnceAsync(CancellationToken.None);
 
-        // Enforced: the command runner was invoked (at minimum the existence probe).
-        Assert.NotEmpty(runner.Invocations);
-        // Recorded as managed so a future Delete is authorized.
-        Assert.Contains("carol", store.AddedUsernames);
+        Assert.Empty(runner.Invocations);
+        Assert.Empty(store.AddedUsernames);
 
-        // Report directive is NOT [AUDIT]-prefixed.
         var report = client.ReceivedReports.SingleOrDefault(r => r.TargetId == "policy-doc-enforce");
         Assert.NotNull(report);
-        Assert.Contains("user:create:carol", report.Directives);
-        Assert.DoesNotContain(report.Directives, d => d.Contains("[AUDIT]"));
+        Assert.Equal(["[AUDIT] user:create:carol"], report.Directives);
+        Assert.Equal("skipped", report.Status);
+        Assert.Equal("Nothing was changed on this device: AuditOnly is on in /etc/dds/policy-agent.json.", report.Error);
     }
 
     [Fact]
@@ -2250,6 +2262,7 @@ public sealed class WorkerTests
         // is applied and tracked, ghost is a dry run and not tracked.
         var store  = new TrackingAppliedStateStore(new DDS.PolicyAgent.Linux.State.AppliedState());
         var runner = new NullCommandRunner();
+        runner.ExitCodeOverrides["id"] = 1; // neither account exists yet
         var client = new TestDdsNodeClient
         {
             NextPolicies =

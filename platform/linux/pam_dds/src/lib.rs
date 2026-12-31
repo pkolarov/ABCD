@@ -14,12 +14,18 @@
 //!    local `dds-node` HTTP API and writes a JSON result object to stdout.
 //! 4. If the helper exits with code 0 and the stdout is valid JSON, the
 //!    module returns `PAM_SUCCESS`; otherwise `PAM_AUTH_ERR`.
+//! 5. While this runs, the person sees when to touch the key and, if it did
+//!    not work, why. The detail goes to the system log (`authpriv`).
 //!
 //! ## PAM configuration snippet
 //!
 //! ```text
-//! auth required pam_dds.so node_sock=/var/lib/dds/dds.sock helper=/usr/lib/dds/dds-pam-helper
+//! auth sufficient pam_dds.so node_sock=/var/lib/dds/dds.sock helper=/usr/lib/dds/dds-pam-helper
 //! ```
+//!
+//! `sufficient`, in front of the password module: with `required` nobody can
+//! log in, not even an administrator to repair it, while the DDS service is
+//! stopped.
 //!
 //! Supported module arguments:
 //!
@@ -28,10 +34,14 @@
 //! | `node_sock=PATH` | `/var/lib/dds/dds.sock` | Path to the dds-node Unix socket |
 //! | `helper=PATH` | auto-detected | Path to `dds-pam-helper` binary |
 //! | `device_urn=URN` | `DeviceUrn` from `/etc/dds/policy-agent.json` | Device URN for the node's account-authorization check (F4) |
-//! | `debug` | off | Log debug information via `syslog(3)` |
+//! | `debug` | off | Also log starts and successful logins via `syslog(3)`; failures are always logged |
 
+#[cfg(unix)]
+pub mod conversation;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(unix)]
+pub mod login;
 
 // Re-export the PAM entry points so they appear at the crate root.
 #[cfg(target_os = "linux")]
@@ -115,6 +125,66 @@ impl ModuleArgs {
     }
 }
 
+/// With [`TOUCH_LINE_ENV`] set, the helper prints this line before its outcome
+/// when it waits for a touch.
+pub const TOUCH_LINE: &str = "touch";
+
+/// Set by the PAM module. Without it stdout stays a single JSON object, which
+/// SSH wrapper scripts parse as a whole. A variable and not an option, because
+/// an older helper refuses options that it does not know.
+pub const TOUCH_LINE_ENV: &str = "DDS_PAM_TOUCH_LINE";
+
+/// Why a login did not work, for the person in front of the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Problem {
+    NoKey,
+    WrongKey,
+    NotTouched,
+    NodeDown,
+    NodeSilent,
+    /// The program does not run as root, for example a screen lock.
+    NoAccess,
+    /// The account is not mapped to a registered person.
+    NotSetUp,
+    /// Something is missing on this machine.
+    Incomplete,
+    /// Also anything a newer helper reports.
+    #[serde(other)]
+    Other,
+}
+
+impl Problem {
+    pub fn text(self, user: &str) -> String {
+        match self {
+            Problem::NoKey => "No security key found. Plug it in and try again.".into(),
+            Problem::WrongKey => format!("That security key is not registered for {user}."),
+            Problem::NotTouched => "The security key was not touched in time. Try again.".into(),
+            Problem::NodeDown => "The DDS service on this machine is not running. Contact your \
+                 administrator."
+                .into(),
+            Problem::NodeSilent => {
+                "The DDS service on this machine does not answer. Try again; if \
+                 it stays like this, contact your administrator."
+                    .into()
+            }
+            Problem::NoAccess => "This program may not use the DDS service on this machine. \
+                 Contact your administrator."
+                .into(),
+            Problem::NotSetUp => format!(
+                "{user} is not set up for security-key login on this machine. Contact your \
+                 administrator."
+            ),
+            Problem::Incomplete => "Security-key login is not installed completely on this \
+                 machine. Contact your administrator."
+                .into(),
+            Problem::Other => "Security-key login did not work. Try again; if it stays like this, \
+                 contact your administrator."
+                .into(),
+        }
+    }
+}
+
 /// Outcome returned by the helper subprocess, serialised as JSON on stdout.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct HelperOutcome {
@@ -129,6 +199,9 @@ pub struct HelperOutcome {
     /// outcome without it is treated as a failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorized_user: Option<String>,
+    /// What to tell the person; `error` is the detail for the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<Problem>,
 }
 
 impl HelperOutcome {
@@ -198,15 +271,6 @@ mod tests {
             a.resolve_helper(),
             Some(std::path::PathBuf::from("/custom/helper"))
         );
-    }
-
-    #[test]
-    fn resolve_helper_returns_none_when_no_candidates_exist() {
-        // None of the HELPER_SEARCH_PATHS exist in a typical CI environment.
-        let a = ModuleArgs::default();
-        // We can't assert None universally (a dev box might have dds installed)
-        // but we can verify the type is correct.
-        let _ = a.resolve_helper();
     }
 
     #[test]

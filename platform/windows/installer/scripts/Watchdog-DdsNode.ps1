@@ -1,8 +1,21 @@
 <#
 .SYNOPSIS
-    External backstop watchdog for the DdsNode service (watchdog plan Step 7).
+    External backstop watchdog for the DDS services (watchdog plan Step 7).
 
 .DESCRIPTION
+    It does two things on every run.
+
+    1. It starts DDS services that ended with an error. Windows does not do
+    that: when dds-node cannot start at boot, for example because a disk or the
+    network was not ready, it stays stopped, and Windows does not even try the
+    two services that depend on it. A service that a person stopped or disabled
+    is left alone, and so is a PC that has not joined a domain yet. A start that
+    worked is logged as a Warning (EventId 1003); why a start failed is in
+    %ProgramData%\DDS\logs\dds-node.log, and the DDS Console shows it.
+
+    2. It restarts dds-node when a peer stays connected but not admitted, as
+    described below.
+
     Registered as a SYSTEM Scheduled Task ("DDS Node Watchdog", every 5
     minutes) by DdsBundle.wxs's CA_RegisterWatchdogTask. Polls the node's
     own `/v1/status` (via `dds.exe stats --format json` over the pipe
@@ -360,10 +373,54 @@ function Invoke-WatchdogDecision {
     }
 }
 
+# -- Services that ended with an error ----------------------------------
+
+function Select-ServicesToStart {
+    # Names of the automatic DDS services that are stopped because of an error,
+    # in the order to start them. $Services: Win32_Service objects. The exit
+    # code is 0 when a person stopped the service, and 1068 when dds-node, which
+    # it depends on, did not start.
+    param([object[]]$Services)
+    foreach ($name in @('DdsNode', 'DdsAuthBridge', 'DdsPolicyAgent')) {
+        $svc = @($Services | Where-Object { $_.Name -eq $name }) | Select-Object -First 1
+        if ($null -eq $svc) { continue }
+        if ($svc.State -eq 'Stopped' -and $svc.StartMode -eq 'Auto' -and $svc.ExitCode -ne 0) { $name; continue }
+        # Starting one of the others would start dds-node as well, against the
+        # wish of the person who stopped it.
+        if ($name -eq 'DdsNode' -and $svc.State -ne 'Running') { return }
+    }
+}
+
+function Start-FailedServices {
+    param(
+        [string[]]$Names,
+        [scriptblock]$StartAction = { param($svc) Start-Service -Name $svc -ErrorAction Stop },
+        [scriptblock]$EventWriter = { param($msg, $type, $id) Write-WatchdogEvent -Message $msg -EntryType $type -EventId $id }
+    )
+    foreach ($name in $Names) {
+        try { & $StartAction $name }
+        catch {
+            # The next run tries again. The others need dds-node.
+            if ($name -eq 'DdsNode') { return }
+            continue
+        }
+        & $EventWriter "The service $name had stopped with an error. The watchdog started it again." ([System.Diagnostics.EventLogEntryType]::Warning) 1003
+    }
+}
+
 # -- Main body ----------------------------------------------------------
 # Skipped when the script is dot-sourced (InvocationName '.') so the test
 # suite can load the functions above without polling or restarting anything.
 if ($MyInvocation.InvocationName -ne '.') {
+
+    try {
+        . (Join-Path $PSScriptRoot "DdsSetup.Logic.ps1")
+        if (Test-NodeTomlHasDomain -Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'config\node.toml')) {
+            Start-FailedServices -Names @(Select-ServicesToStart -Services @(Get-CimInstance Win32_Service -Filter "Name LIKE 'Dds%'"))
+        }
+    } catch {
+        Write-WatchdogEvent -Message "The DDS services could not be checked: $($_.Exception.Message)" -EntryType Error -EventId 1004
+    }
 
     if (-not (Test-Path -LiteralPath $ddsExe)) {
         # Nothing to poll with. A missing binary is an installer/staging

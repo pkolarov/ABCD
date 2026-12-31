@@ -3,6 +3,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using DDS.PolicyAgent.Client;
 using DDS.PolicyAgent.Config;
 using DDS.PolicyAgent.Enforcers;
@@ -31,7 +32,7 @@ namespace DDS.PolicyAgent;
 /// to a heartbeat-only loop reporting <c>unsupported_entra</c>.
 /// </para>
 /// </summary>
-public sealed class Worker : BackgroundService
+public sealed partial class Worker : BackgroundService
 {
     private readonly IDdsNodeClient _client;
     private readonly IAppliedStateStore _stateStore;
@@ -52,6 +53,14 @@ public sealed class Worker : BackgroundService
     /// enforcing.
     /// </summary>
     private JoinState? _previousJoinState;
+
+    private string? _lastPollError;
+
+    // The last report of each target that the node accepted. The node keeps
+    // every report for good in its audit log, so a policy that fails for a
+    // week must not send one every minute.
+    private readonly Dictionary<string, (string Content, DateTimeOffset At)> _reported = new(StringComparer.Ordinal);
+    internal TimeSpan RepeatReportsAfter { get; init; } = TimeSpan.FromHours(1);
 
     // Accept concrete enforcer types so the DI container resolves them
     // directly and we can call reconciliation methods.
@@ -101,30 +110,11 @@ public sealed class Worker : BackgroundService
         {
             try
             {
-                // AD-04/AD-06: re-probe join state every cycle so
-                // workgroup → AD or workgroup → Entra transitions take
-                // effect on the next poll, not at the next service
-                // restart. The probe is cheap (cached in
-                // WindowsJoinStateProbe) so this is essentially free.
-                _joinState.Refresh();
-                var hostState = _joinState.Detect();
-
-                if (hostState == JoinState.EntraOnlyJoined)
-                {
-                    await EmitEntraHeartbeatAsync(stoppingToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await PollAndApplyAsync(hostState, stoppingToken).ConfigureAwait(false);
-                }
+                await RunPollCycleAsync(stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
-            }
-            catch (Exception ex)
-            {
-                _log.LogWarning(ex, "Poll cycle failed — will retry next interval");
             }
 
             await Task.Delay(
@@ -133,6 +123,48 @@ public sealed class Worker : BackgroundService
         }
 
         _log.LogInformation("DDS Policy Agent stopping");
+    }
+
+    /// <summary>
+    /// One poll. A failure is logged as one line that says what to do.
+    /// The same failure is logged once, not every minute.
+    /// </summary>
+    internal async Task RunPollCycleAsync(CancellationToken ct)
+    {
+        try
+        {
+            // AD-04/AD-06: re-probe join state every cycle so
+            // workgroup → AD or workgroup → Entra transitions take
+            // effect on the next poll, not at the next service
+            // restart. The probe is cheap (cached in
+            // WindowsJoinStateProbe) so this is essentially free.
+            _joinState.Refresh();
+            var hostState = _joinState.Detect();
+
+            if (hostState == JoinState.EntraOnlyJoined)
+            {
+                await EmitEntraHeartbeatAsync(ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await PollAndApplyAsync(hostState, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            var text = PollErrorText.Describe(ex, _config);
+            _log.LogDebug(ex, "Poll failed");
+            if (text != _lastPollError)
+                _log.LogWarning("{Problem}", text);
+            _lastPollError = text;
+            return;
+        }
+
+        if (_lastPollError is not null)
+        {
+            _log.LogInformation("Policies were read from dds-node again.");
+            _lastPollError = null;
+        }
     }
 
     /// <summary>
@@ -164,10 +196,15 @@ public sealed class Worker : BackgroundService
 
     private async Task EmitEntraHeartbeatAsync(CancellationToken ct)
     {
-        // AD-06: one heartbeat report per cycle, no enforcer dispatch,
+        // AD-06: a heartbeat report once an hour, no enforcer dispatch,
         // no reconciliation. Operators see clear evidence that the
-        // agent is alive and refusing on Entra-only hosts.
-        var apply = new ApplyBundleResult("unsupported", [], null);
+        // agent is alive and refusing on Entra-only hosts. The node only
+        // accepts ok, failed and skipped; it refuses a report with any
+        // other status.
+        var apply = new ApplyBundleResult(
+            "skipped", [],
+            "This PC is joined to Microsoft Entra ID only. DDS policies are not supported on "
+            + "such PCs, so nothing was applied.");
         _previousJoinState = JoinState.EntraOnlyJoined;
         await ReportAsync(
             "_host_state", "1", apply, AppliedReason.UnsupportedEntra,
@@ -196,12 +233,8 @@ public sealed class Worker : BackgroundService
         }
 
         // Collect desired managed items across all policies for reconciliation
-        var desiredRegistryKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var desiredAccounts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var desiredGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var desiredSoftware = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var desiredServices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var desiredPasswordPolicy = new HashSet<string>(StringComparer.Ordinal);
+        var desired = new DesiredItems();
+        var enforced = new DesiredItems(); // the same without audit documents
 
         // --- policies ---
         var policies = await _client
@@ -209,19 +242,15 @@ public sealed class Worker : BackgroundService
             .ConfigureAwait(false);
         _log.LogDebug("Received {Count} applicable policies", policies.Count);
 
-        foreach (var p in policies)
+        var policyIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in policies.Where(p => !IsSwitchedOff(p.Document)))
         {
             var hash = ContentHash(p.Document);
-            var policyId = p.Document.TryGetProperty("policy_id", out var id)
-                ? id.GetString() ?? p.Jti
-                : p.Jti;
-            var version = p.Document.TryGetProperty("version", out var v)
-                ? v.ToString()
-                : "0";
+            var policyId = ReadText(p.Document, "policy_id") ?? p.Jti;
+            var version = ReadText(p.Document, "version") ?? "0";
+            policyIds.Add(policyId);
 
-            var requestedEnforcement = p.Document.TryGetProperty("enforcement", out var e)
-                ? ParseMode(e.GetString())
-                : EnforcementMode.Enforce;
+            var requestedEnforcement = ParseMode(ReadText(p.Document, "enforcement"));
             var effective = EffectiveMode(requestedEnforcement, hostState);
             if (effective == EnforcementMode.Audit) sawAuditDocument = true;
 
@@ -229,7 +258,15 @@ public sealed class Worker : BackgroundService
             if (p.Document.TryGetProperty("windows", out var win)
                 && win.ValueKind == JsonValueKind.Object)
             {
-                ExtractDesiredItems(win, desiredRegistryKeys, desiredAccounts, desiredGroups, desiredServices, desiredPasswordPolicy);
+                foreach (var section in desired.AddFrom(win))
+                {
+                    _log.LogWarning(
+                        "Policy {Id} v{V}: the {Section} section cannot be read. Nothing of that "
+                        + "kind is cleaned up until the policy is corrected.",
+                        policyId, version, section);
+                }
+                if (effective == EnforcementMode.Enforce)
+                    enforced.AddFrom(win);
             }
 
             // AD-04: a transition since the last apply must force a one-shot
@@ -261,7 +298,8 @@ public sealed class Worker : BackgroundService
             await ReportAsync(policyId, version, apply, reason,
                 AppliedKind.Policy, ct).ConfigureAwait(false);
             _stateStore.RecordApplied(
-                policyId, version, hash, apply.Status, isSoftware: false, hostState);
+                policyId, version, hash, StateStatus(apply, effective), isSoftware: false, hostState,
+                apply.Error);
         }
 
         // --- software ---
@@ -270,20 +308,26 @@ public sealed class Worker : BackgroundService
             .ConfigureAwait(false);
         _log.LogDebug("Received {Count} applicable software assignments", software.Count);
 
-        foreach (var s in software)
+        var packageIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var s in software.Where(s => !IsSwitchedOff(s.Document)))
         {
             var hash = ContentHash(s.Document);
-            var pkgId = s.Document.TryGetProperty("package_id", out var id)
-                ? id.GetString() ?? s.Jti
-                : s.Jti;
-            var version = s.Document.TryGetProperty("version", out var v)
-                ? v.GetString() ?? "0"
-                : "0";
+            var pkgId = ReadText(s.Document, "package_id") ?? s.Jti;
+            var version = ReadText(s.Document, "version") ?? "0";
+            packageIds.Add(pkgId);
 
             // Track desired software for reconciliation
-            var managedKey = SoftwareInstaller.ExtractManagedKey(s.Document);
-            if (managedKey is not null)
-                desiredSoftware.Add(managedKey);
+            desired.For(ManagedCategory.Software).Add(pkgId);
+
+            // Read the per-document enforcement field (mirrors the macOS fix in pass 116).
+            // Then layer host-state on top via EffectiveMode so AD/Hybrid/Unknown always
+            // short-circuit to audit regardless of the document-level field. This comes
+            // before the "unchanged" check: an unchanged audit assignment still freezes
+            // the cleanup below.
+            var requestedSoftware = ParseMode(ReadText(s.Document, "enforcement"));
+            var effectiveSoftware = EffectiveMode(requestedSoftware, hostState);
+            if (effectiveSoftware == EnforcementMode.Audit) sawAuditDocument = true;
+            else enforced.For(ManagedCategory.Software).Add(pkgId);
 
             var contentChanged = _stateStore.HasChanged(pkgId, hash);
             var hostStateChanged = HostStateChangedSinceApply(pkgId, isSoftware: true, hostState);
@@ -293,16 +337,8 @@ public sealed class Worker : BackgroundService
                 continue;
             }
 
-            // Read the per-document enforcement field (mirrors the macOS fix in pass 116).
-            // Then layer host-state on top via EffectiveMode so AD/Hybrid/Unknown always
-            // short-circuit to audit regardless of the document-level field.
-            var requestedSoftware = s.Document.TryGetProperty("enforcement", out var swE)
-                ? ParseMode(swE.GetString())
-                : EnforcementMode.Enforce;
-            var effectiveSoftware = EffectiveMode(requestedSoftware, hostState);
-            if (effectiveSoftware == EnforcementMode.Audit) sawAuditDocument = true;
-            var outcome = await _softwareInstaller
-                .ApplyAsync(s.Document, effectiveSoftware, ct)
+            var outcome = await RunSectionAsync("software", () => _softwareInstaller
+                .ApplyAsync(s.Document, effectiveSoftware, _stateStore, ct))
                 .ConfigureAwait(false);
 
             // B-3: capture the real status from the installer so a
@@ -313,8 +349,14 @@ public sealed class Worker : BackgroundService
             await ReportAsync(pkgId, version, apply, reason,
                 AppliedKind.Software, ct).ConfigureAwait(false);
             _stateStore.RecordApplied(
-                pkgId, version, hash, apply.Status, isSoftware: true, hostState);
+                pkgId, version, hash, StateStatus(apply, effectiveSoftware), isSoftware: true, hostState,
+                apply.Error);
         }
+
+        // On a domain-joined PC every document is audited, so the two sets
+        // tell nothing apart there. Nothing is cleaned up on it either.
+        if (!hostForcedAudit)
+            CheckInventoryOfOlderAgent(desired, enforced);
 
         // --- reconciliation pass ---
         // Freeze the reconcile pass when the host forces audit OR any applicable
@@ -325,11 +367,45 @@ public sealed class Worker : BackgroundService
         var reconcileReason = modeReason
             ?? (sawAuditDocument ? AppliedReason.AuditDueToDocumentEnforcement : null);
         await ReconcileAsync(
-            desiredRegistryKeys, desiredAccounts, desiredGroups,
-            desiredSoftware, desiredServices, desiredPasswordPolicy,
-            hostState, reconcileAudit, reconcileReason, ct).ConfigureAwait(false);
+            desired, hostState, reconcileAudit, reconcileReason, ct).ConfigureAwait(false);
 
+        _stateStore.ForgetMissing(policyIds, isSoftware: false);
+        _stateStore.ForgetMissing(packageIds, isSoftware: true);
+        ForgetReports(policyIds, packageIds);
         _previousJoinState = hostState;
+    }
+
+    /// <summary>
+    /// v1.8.4 and older recorded everything an audit policy asked for as if
+    /// DDS had put it on the machine. When the trial ends, that would
+    /// disable accounts and delete settings that were there before DDS.
+    /// </summary>
+    private void CheckInventoryOfOlderAgent(DesiredItems desired, DesiredItems enforced)
+    {
+        var state = _stateStore.Load();
+        if (state.InventoryChecked)
+            return;
+
+        foreach (var (category, items) in state.ManagedItems)
+        {
+            if (desired.IsIncomplete(category))
+                continue;
+            var triedOut = items
+                .Where(item => item.Value.LastOutcome == "audit"
+                    && desired.For(category).Contains(item.Key)
+                    && !enforced.For(category).Contains(item.Key))
+                .Select(item => item.Key)
+                .ToList();
+            foreach (var key in triedOut)
+            {
+                items.Remove(key);
+                _log.LogInformation(
+                    "{Item} ({Category}) is only named by an audit policy, so DDS will not clean it up later",
+                    key, category);
+            }
+        }
+        state.InventoryChecked = true;
+        _stateStore.Save(state);
     }
 
     private bool HostStateChangedSinceApply(string targetId, bool isSoftware, JoinState current)
@@ -355,62 +431,6 @@ public sealed class Worker : BackgroundService
     }
 
     /// <summary>
-    /// Extract desired managed-item keys from a Windows policy bundle
-    /// for reconciliation tracking.
-    /// </summary>
-    private static void ExtractDesiredItems(
-        JsonElement win,
-        HashSet<string> registryKeys,
-        HashSet<string> accounts,
-        HashSet<string> groups,
-        HashSet<string> services,
-        HashSet<string> passwordPolicy)
-    {
-        if (win.TryGetProperty("registry", out var reg) && reg.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in reg.EnumerateArray())
-            {
-                var action = item.TryGetProperty("action", out var a) ? a.GetString() : null;
-                if (action == "Set")
-                {
-                    var key = RegistryEnforcer.ExtractManagedKey(item);
-                    if (key is not null) registryKeys.Add(key);
-                }
-            }
-        }
-
-        if (win.TryGetProperty("local_accounts", out var acct) && acct.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in acct.EnumerateArray())
-            {
-                var action = item.TryGetProperty("action", out var a) ? a.GetString() : null;
-                var key = AccountEnforcer.ExtractManagedKey(item);
-                if (key is not null) accounts.Add(key);
-
-                // Delete directives must not contribute to desiredGroups — the user is being
-                // removed, so its group memberships are stale and must be cleaned up.
-                if (action != "Delete")
-                {
-                    foreach (var g in AccountEnforcer.ExtractManagedGroups(item))
-                        groups.Add(g);
-                }
-            }
-        }
-
-        if (win.TryGetProperty("services", out var svc) && svc.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in svc.EnumerateArray())
-            {
-                var key = ServiceEnforcer.ExtractManagedKey(item);
-                if (key is not null) services.Add(key);
-            }
-        }
-
-        if (win.TryGetProperty("password_policy", out var pp) && pp.ValueKind == JsonValueKind.Object)
-            passwordPolicy.Add("_applied");
-    }
-
-    /// <summary>
     /// Compare the current desired state with previously managed items.
     /// In <paramref name="auditMode"/> the inventory is updated but
     /// stale items are kept and marked frozen rather than removed —
@@ -418,22 +438,68 @@ public sealed class Worker : BackgroundService
     /// silent unwind could damage the host.
     /// </summary>
     private async Task ReconcileAsync(
-        HashSet<string> desiredRegistry,
-        HashSet<string> desiredAccounts,
-        HashSet<string> desiredGroups,
-        HashSet<string> desiredSoftware,
-        HashSet<string> desiredServices,
-        HashSet<string> desiredPasswordPolicy,
+        DesiredItems desired,
         JoinState hostState,
         bool auditMode,
         string? modeReason,
         CancellationToken ct)
     {
-        var reconcileChanges = new List<string>();
-        var effectiveMode = auditMode ? EnforcementMode.Audit : EnforcementMode.Enforce;
+        var changes = new List<string>();
+        var mode = auditMode ? EnforcementMode.Audit : EnforcementMode.Enforce;
 
-        // Registry reconciliation.
-        //
+        void Reconcile(
+            string category, string description,
+            Func<IReadOnlySet<string>, ICollection<string>, List<string>> cleanUp,
+            bool reportOnly = false)
+            => changes.AddRange(ReconcileCategory(
+                category, desired, hostState, auditMode, modeReason, description, cleanUp, reportOnly));
+
+        Reconcile(ManagedCategory.Registry, "registry entries to clean up",
+            (stale, failed) => _registryEnforcer.ReconcileStaleItems(stale, mode, failed));
+        Reconcile(ManagedCategory.Accounts, "accounts to disable",
+            (stale, failed) => _accountEnforcer.ReconcileStaleAccounts(stale, mode, failed, _stateStore));
+        Reconcile(ManagedCategory.AccountGroups, "group memberships to remove",
+            (stale, failed) => _accountEnforcer.ReconcileStaleGroups(stale, mode, failed));
+        Reconcile(ManagedCategory.Software, "software packages to uninstall",
+            (stale, failed) => _softwareInstaller.ReconcileStalePackages(stale, mode, failed, _stateStore));
+
+        // Service configuration and password policy are only reported: DDS
+        // does not record what was set before, so it cannot put it back.
+        Reconcile(ManagedCategory.Services, "service settings to review by hand",
+            (stale, _) => _serviceEnforcer.ReconcileStaleServices(stale, mode), reportOnly: true);
+        Reconcile(ManagedCategory.PasswordPolicy, "password policy to review by hand",
+            (_, _) => _passwordPolicyEnforcer.ReconcileStalePolicy(mode), reportOnly: true);
+
+        if (changes.Count == 0)
+        {
+            _reported.Remove(ReportKey(AppliedKind.Reconciliation, "_reconciliation"));
+            return;
+        }
+
+        var firstFailure = changes.FirstOrDefault(
+            c => c.StartsWith("FAILED:", StringComparison.Ordinal));
+        _log.LogInformation("Reconciliation finished: {Count} entries", changes.Count);
+        await ReportAsync(
+            "_reconciliation", "1",
+            new ApplyBundleResult(firstFailure is null ? "ok" : "failed", changes, firstFailure),
+            modeReason, AppliedKind.Reconciliation, ct).ConfigureAwait(false);
+    }
+
+    private List<string> ReconcileCategory(
+        string category,
+        DesiredItems desired,
+        JoinState hostState,
+        bool auditMode,
+        string? modeReason,
+        string description,
+        Func<IReadOnlySet<string>, ICollection<string>, List<string>> cleanUp,
+        bool reportOnly)
+    {
+        // A policy whose entries cannot be read may still want any of
+        // these items, so nothing in this category counts as withdrawn.
+        if (desired.IsIncomplete(category))
+            return [];
+
         // **L-15 (pre-prod review 2026-07-24)**: diff on the prefix-free
         // body, not the raw string. Managed registry keys now carry an
         // explicit `K:` / `V:` discriminator; a raw set difference across
@@ -444,121 +510,44 @@ public sealed class Worker : BackgroundService
         // previous string is what gets handed to the reconciler, so
         // `ParseManagedKey` still applies precise semantics to prefixed
         // entries and the legacy heuristic to old ones.
-        var prevRegistry = _stateStore.GetManagedItems("registry");
-        var desiredRegistryBodies = new HashSet<string>(
-            desiredRegistry.Select(RegistryEnforcer.ManagedKeyBody),
+        static string Identity(string category, string key)
+            => category == ManagedCategory.Registry ? RegistryEnforcer.ManagedKeyBody(key) : key;
+
+        var previous = _stateStore.GetManagedItems(category);
+        var previousIds = new HashSet<string>(
+            previous.Select(k => Identity(category, k)), StringComparer.OrdinalIgnoreCase);
+        var desiredIds = new HashSet<string>(
+            desired.For(category).Select(k => Identity(category, k)), StringComparer.OrdinalIgnoreCase);
+        var stale = new HashSet<string>(
+            previous.Where(k => !desiredIds.Contains(Identity(category, k))),
             StringComparer.OrdinalIgnoreCase);
-        var staleRegistry = new HashSet<string>(
-            prevRegistry.Where(p =>
-                !desiredRegistryBodies.Contains(RegistryEnforcer.ManagedKeyBody(p))),
-            StringComparer.OrdinalIgnoreCase);
-        if (staleRegistry.Count > 0 && !auditMode)
+
+        List<string> changes = [];
+        var failed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (stale.Count > 0 && (!auditMode || reportOnly))
         {
             // AD-05: only invoke the destructive reconciler in workgroup
             // mode. Audit mode logs the would-be cleanup via the record
             // store's audit_frozen marker and skips the write.
-            _log.LogInformation("Reconciliation: {Count} stale registry entries to clean up", staleRegistry.Count);
-            var changes = _registryEnforcer.ReconcileStaleItems(staleRegistry, effectiveMode);
-            reconcileChanges.AddRange(changes);
+            _log.LogInformation("Reconciliation: {Count} {What}", stale.Count, description);
+            changes = cleanUp(stale, failed);
         }
-        else if (staleRegistry.Count > 0)
+        else if (stale.Count > 0)
         {
             _log.LogInformation(
-                "Reconciliation (audit-frozen): {Count} stale registry entries left in place ({Reason})",
-                staleRegistry.Count, modeReason);
+                "Reconciliation (audit-frozen): {Count} {What}, left in place ({Reason})",
+                stale.Count, description, modeReason);
         }
-        _stateStore.RecordManagedItems("registry", desiredRegistry, hostState, auditMode, modeReason);
 
-        // Account reconciliation
-        var prevAccounts = _stateStore.GetManagedItems("accounts");
-        var staleAccounts = new HashSet<string>(prevAccounts, StringComparer.OrdinalIgnoreCase);
-        staleAccounts.ExceptWith(desiredAccounts);
-        if (staleAccounts.Count > 0 && !auditMode)
-        {
-            _log.LogInformation("Reconciliation: {Count} stale accounts to disable", staleAccounts.Count);
-            var changes = _accountEnforcer.ReconcileStaleAccounts(staleAccounts, effectiveMode);
-            reconcileChanges.AddRange(changes);
-        }
-        else if (staleAccounts.Count > 0)
-        {
-            _log.LogInformation(
-                "Reconciliation (audit-frozen): {Count} stale accounts left in place ({Reason})",
-                staleAccounts.Count, modeReason);
-        }
-        _stateStore.RecordManagedItems("accounts", desiredAccounts, hostState, auditMode, modeReason);
-
-        // Group membership reconciliation
-        var prevGroups = _stateStore.GetManagedItems("account_groups");
-        var staleGroups = new HashSet<string>(prevGroups, StringComparer.OrdinalIgnoreCase);
-        staleGroups.ExceptWith(desiredGroups);
-        if (staleGroups.Count > 0 && !auditMode)
-        {
-            _log.LogInformation("Reconciliation: {Count} stale group memberships to remove", staleGroups.Count);
-            var changes = _accountEnforcer.ReconcileStaleGroups(staleGroups, effectiveMode);
-            reconcileChanges.AddRange(changes);
-        }
-        else if (staleGroups.Count > 0)
-        {
-            _log.LogInformation(
-                "Reconciliation (audit-frozen): {Count} stale group memberships left in place ({Reason})",
-                staleGroups.Count, modeReason);
-        }
-        _stateStore.RecordManagedItems("account_groups", desiredGroups, hostState, auditMode, modeReason);
-
-        // Software reconciliation
-        var prevSoftware = _stateStore.GetManagedItems("software_managed");
-        var staleSoftware = new HashSet<string>(prevSoftware, StringComparer.OrdinalIgnoreCase);
-        staleSoftware.ExceptWith(desiredSoftware);
-        if (staleSoftware.Count > 0 && !auditMode)
-        {
-            _log.LogInformation("Reconciliation: {Count} stale software packages to uninstall", staleSoftware.Count);
-            var changes = _softwareInstaller.ReconcileStalePackages(staleSoftware, effectiveMode);
-            reconcileChanges.AddRange(changes);
-        }
-        else if (staleSoftware.Count > 0)
-        {
-            _log.LogInformation(
-                "Reconciliation (audit-frozen): {Count} stale software packages left in place ({Reason})",
-                staleSoftware.Count, modeReason);
-        }
-        _stateStore.RecordManagedItems("software_managed", desiredSoftware, hostState, auditMode, modeReason);
-
-        // Service reconciliation (audit-log only — no auto-revert of service configuration)
-        var prevServices = _stateStore.GetManagedItems("services");
-        var staleServices = new HashSet<string>(prevServices, StringComparer.OrdinalIgnoreCase);
-        staleServices.ExceptWith(desiredServices);
-        if (staleServices.Count > 0)
-        {
-            _log.LogInformation(
-                "Reconciliation: {Count} stale service directives noted (operators must review manually)",
-                staleServices.Count);
-            var changes = _serviceEnforcer.ReconcileStaleServices(staleServices, effectiveMode);
-            reconcileChanges.AddRange(changes);
-        }
-        _stateStore.RecordManagedItems("services", desiredServices, hostState, auditMode, modeReason);
-
-        // Password policy reconciliation (manual-review only — DDS cannot auto-revert knobs
-        // because the pre-apply baseline is not recorded).
-        var prevPasswordPolicy = _stateStore.GetManagedItems("password_policy");
-        var stalePasswordPolicy = new HashSet<string>(prevPasswordPolicy, StringComparer.Ordinal);
-        stalePasswordPolicy.ExceptWith(desiredPasswordPolicy);
-        if (stalePasswordPolicy.Count > 0)
-        {
-            _log.LogInformation(
-                "Reconciliation: password_policy removed from all policies — knobs may be orphaned");
-            var changes = _passwordPolicyEnforcer.ReconcileStalePolicy(effectiveMode);
-            reconcileChanges.AddRange(changes);
-        }
-        _stateStore.RecordManagedItems("password_policy", desiredPasswordPolicy, hostState, auditMode, modeReason);
-
-        if (reconcileChanges.Count > 0)
-        {
-            _log.LogInformation("Reconciliation complete: {Count} actions taken", reconcileChanges.Count);
-            await ReportAsync(
-                "_reconciliation", "1",
-                new ApplyBundleResult("ok", reconcileChanges, null),
-                modeReason, AppliedKind.Reconciliation, ct).ConfigureAwait(false);
-        }
+        // The enforcers added what they applied. What a policy wants but
+        // DDS did not put there is not DDS's to clean up later. An item
+        // leaves the inventory only after its cleanup succeeded.
+        var managed = new HashSet<string>(
+            desired.For(category).Where(k => previousIds.Contains(Identity(category, k))),
+            StringComparer.OrdinalIgnoreCase);
+        managed.UnionWith(failed);
+        _stateStore.RecordManagedItems(category, managed, hostState, auditMode, modeReason);
+        return changes;
     }
 
     private async Task<ApplyBundleResult> DispatchWindowsBundle(
@@ -569,34 +558,97 @@ public sealed class Worker : BackgroundService
         if (win.TryGetProperty("registry", out var reg)
             && reg.ValueKind == JsonValueKind.Array)
         {
-            outcomes.Add(await _registryEnforcer.ApplyAsync(reg, mode, ct).ConfigureAwait(false));
+            outcomes.Add(await RunSectionAsync("registry",
+                () => _registryEnforcer.ApplyAsync(reg, mode, _stateStore, ct)).ConfigureAwait(false));
         }
 
         if (win.TryGetProperty("local_accounts", out var acct)
             && acct.ValueKind == JsonValueKind.Array)
         {
-            outcomes.Add(await _accountEnforcer.ApplyAsync(acct, mode, ct).ConfigureAwait(false));
+            outcomes.Add(await RunSectionAsync("local_accounts",
+                () => _accountEnforcer.ApplyAsync(acct, mode, _stateStore, ct)).ConfigureAwait(false));
         }
 
         if (win.TryGetProperty("password_policy", out var pp)
             && pp.ValueKind == JsonValueKind.Object)
         {
-            outcomes.Add(await _passwordPolicyEnforcer.ApplyAsync(pp, mode, ct).ConfigureAwait(false));
+            outcomes.Add(await RunSectionAsync("password_policy",
+                () => _passwordPolicyEnforcer.ApplyAsync(pp, mode, _stateStore, ct)).ConfigureAwait(false));
         }
 
         if (win.TryGetProperty("services", out var svc)
             && svc.ValueKind == JsonValueKind.Array)
         {
-            outcomes.Add(await _serviceEnforcer.ApplyAsync(svc, mode, ct).ConfigureAwait(false));
+            outcomes.Add(await RunSectionAsync("services",
+                () => _serviceEnforcer.ApplyAsync(svc, mode, _stateStore, ct)).ConfigureAwait(false));
         }
 
         return ApplyBundleResult.Aggregate(outcomes);
     }
 
+    /// <summary>
+    /// Run one section of a policy. An error in it is reported as that
+    /// section's failure and does not stop the other sections or policies.
+    /// </summary>
+    private async Task<EnforcementOutcome> RunSectionAsync(
+        string section, Func<Task<EnforcementOutcome>> apply)
+    {
+        try
+        {
+            return await apply().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogError(ex, "Policy section {Section} failed", section);
+            return new EnforcementOutcome(
+                EnforcementStatus.Failed, ex.Message, [$"FAILED: {section} — {ex.Message}"]);
+        }
+    }
+
+    // The node only knows ok, failed and skipped. The local state file
+    // also tells "tried out in audit mode" apart from "applied".
+    private static string StateStatus(ApplyBundleResult apply, EnforcementMode mode)
+        => mode == EnforcementMode.Audit && apply.Status == "ok" ? "audit" : apply.Status;
+
+    private static string? ReadText(JsonElement doc, string name)
+        => doc.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null
+            ? value.ToString()
+            : null;
+
+    private static string ReportKey(string kind, string targetId) => $"{kind}:{targetId}";
+
+    // A target that is gone and comes back is reported again.
+    private void ForgetReports(IEnumerable<string> policyIds, IEnumerable<string> packageIds)
+    {
+        var current = policyIds.Select(id => ReportKey(AppliedKind.Policy, id))
+            .Concat(packageIds.Select(id => ReportKey(AppliedKind.Software, id)))
+            .Append(ReportKey(AppliedKind.Reconciliation, "_reconciliation"));
+        foreach (var gone in _reported.Keys.Except(current).ToList())
+            _reported.Remove(gone);
+    }
+
+    // The random part in the name of a temporary file. It is different each
+    // time, but the problem is the same.
+    [GeneratedRegex("(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")]
+    private static partial Regex RandomFileName();
+
+    /// <summary>
+    /// Tell the node the result. A report that says the same as the last one
+    /// is sent again only once an hour.
+    /// </summary>
     private async Task ReportAsync(
         string targetId, string version, ApplyBundleResult apply,
         string? reason, string kind, CancellationToken ct)
     {
+        var key = ReportKey(kind, targetId);
+        var content = RandomFileName().Replace(
+            string.Join('\n', [version, reason, apply.Status, apply.Error, .. apply.Directives]), string.Empty);
+        if (_reported.TryGetValue(key, out var last) && last.Content == content
+            && DateTimeOffset.UtcNow - last.At < RepeatReportsAfter)
+        {
+            return;
+        }
+
         try
         {
             await _client.ReportAppliedAsync(new AppliedReport
@@ -611,12 +663,22 @@ public sealed class Worker : BackgroundService
                 AppliedAt = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                 Reason = reason,
             }, ct).ConfigureAwait(false);
+            _reported[key] = (content, DateTimeOffset.UtcNow);
         }
         catch (Exception ex)
         {
             _log.LogWarning(ex, "Failed to report applied status for {Target}", targetId);
         }
     }
+
+    /// <summary>
+    /// The enforcement value "Disabled" switches a document off. It is
+    /// treated as withdrawn: not applied, and what DDS set up because of it
+    /// is cleaned up. Current nodes no longer send such documents, older
+    /// ones do.
+    /// </summary>
+    private static bool IsSwitchedOff(JsonElement doc)
+        => ReadText(doc, "enforcement") == "Disabled";
 
     private static EnforcementMode ParseMode(string? s) => s switch
     {

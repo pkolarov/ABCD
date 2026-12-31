@@ -3,6 +3,7 @@
 //
 
 #include "ipc_pipe_client.h"
+#include "../DdsCommon/SignInRules.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -158,13 +159,16 @@ void PipeLog(const char* fmt, ...)
 CIpcPipeClient::CIpcPipeClient()
     : m_hPipe(INVALID_HANDLE_VALUE)
     , m_lastSeqId(0)
+    , m_aborted(0)
 {
     InitializeCriticalSection(&m_cs);
+    InitializeCriticalSection(&m_csWrite);
 }
 
 CIpcPipeClient::~CIpcPipeClient()
 {
     Disconnect();
+    DeleteCriticalSection(&m_csWrite);
     DeleteCriticalSection(&m_cs);
 }
 
@@ -191,6 +195,7 @@ BOOL CIpcPipeClient::Connect(_In_ DWORD timeoutMs)
         const ULONGLONG startTick = GetTickCount64();
         for (;;)
         {
+            if (m_aborted) { err = ERROR_OPERATION_ABORTED; break; }
             const ULONGLONG elapsed = GetTickCount64() - startTick;
             if (elapsed >= timeoutMs) { err = ERROR_SEM_TIMEOUT; break; }
 
@@ -233,27 +238,27 @@ BOOL CIpcPipeClient::Connect(_In_ DWORD timeoutMs)
     // parameter and block synchronously — which froze LogonUI indefinitely
     // whenever the bridge accepted a connection but then stopped responding,
     // forcing the user to reboot.
-    m_hPipe = CreateFileW(
+    HANDLE hPipe = CreateFileW(
         IPC_PIPE::PIPE_NAME,
         GENERIC_READ | GENERIC_WRITE,
         0,                      // No sharing
         NULL,                   // Default security
         OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED,   // Async I/O so timeouts actually work
+        FILE_FLAG_OVERLAPPED |  // Async I/O so timeouts actually work
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, // the server may not act as us
         NULL                    // No template
     );
 
-    if (m_hPipe == INVALID_HANDLE_VALUE)
+    if (hPipe == INVALID_HANDLE_VALUE)
     {
         return FALSE;
     }
 
     // Set pipe to message-read mode
     DWORD dwMode = PIPE_READMODE_MESSAGE;
-    if (!SetNamedPipeHandleState(m_hPipe, &dwMode, NULL, NULL))
+    if (!SetNamedPipeHandleState(hPipe, &dwMode, NULL, NULL))
     {
-        CloseHandle(m_hPipe);
-        m_hPipe = INVALID_HANDLE_VALUE;
+        CloseHandle(hPipe);
         return FALSE;
     }
 
@@ -262,23 +267,57 @@ BOOL CIpcPipeClient::Connect(_In_ DWORD timeoutMs)
     // pre-created the pipe name would be running at a lower privilege; refuse
     // to hand it FIDO2 assertions / plaintext passwords. This runs on every
     // (re)connect so the named-pipe instance race cannot be exploited.
-    if (!ServerIsLocalSystem(m_hPipe))
+    if (!ServerIsLocalSystem(hPipe))
     {
-        CloseHandle(m_hPipe);
-        m_hPipe = INVALID_HANDLE_VALUE;
+        CloseHandle(hPipe);
         return FALSE;
     }
 
+    CsLock writeLock(&m_csWrite);
+    m_hPipe = hPipe;
     return TRUE;
 }
 
 void CIpcPipeClient::Disconnect()
 {
     CsLock lock(&m_cs);
+    ClosePipe();
+}
+
+void CIpcPipeClient::Abort()
+{
+    InterlockedExchange(&m_aborted, 1);
+
+    // Like CancelAuth: m_cs is held by the waiting thread, and m_csWrite is not
+    // waited for. If it is busy the flag alone ends the call at its next step.
+    if (TryEnterCriticalSection(&m_csWrite))
+    {
+        if (m_hPipe != INVALID_HANDLE_VALUE)
+            CancelIoEx(m_hPipe, NULL);
+        LeaveCriticalSection(&m_csWrite);
+    }
+}
+
+// Caller holds m_cs.
+void CIpcPipeClient::ClosePipe()
+{
+    CsLock writeLock(&m_csWrite);
     if (m_hPipe != INVALID_HANDLE_VALUE)
     {
         CloseHandle(m_hPipe);
         m_hPipe = INVALID_HANDLE_VALUE;
+    }
+}
+
+// The bridge restarts on its own after a crash or an upgrade. Without closing
+// the dead handle here IsConnected() stayed TRUE and every later sign-in at the
+// same logon screen failed.
+void CIpcPipeClient::ClosePipeIfDead(_In_ DWORD win32Error)
+{
+    if (dds::PipeNeedsReconnect(win32Error))
+    {
+        PipeLog("pipe closed after error %lu", win32Error);
+        ClosePipe();
     }
 }
 
@@ -287,10 +326,17 @@ BOOL CIpcPipeClient::IsConnected() const
     return m_hPipe != INVALID_HANDLE_VALUE;
 }
 
-BOOL CIpcPipeClient::WriteRaw(_In_reads_bytes_(len) const BYTE* pData, _In_ DWORD len)
+// Caller holds m_csWrite.
+BOOL CIpcPipeClient::WriteUnlocked(
+    _In_reads_bytes_(len) const BYTE* pData,
+    _In_ DWORD len,
+    _In_ DWORD timeoutMs,
+    _Out_ DWORD* pError)
 {
+    *pError = ERROR_SUCCESS;
     if (m_hPipe == INVALID_HANDLE_VALUE || pData == nullptr || len == 0)
     {
+        *pError = ERROR_PIPE_NOT_CONNECTED;
         return FALSE;
     }
 
@@ -301,40 +347,52 @@ BOOL CIpcPipeClient::WriteRaw(_In_reads_bytes_(len) const BYTE* pData, _In_ DWOR
     ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (ov.hEvent == NULL)
     {
+        *pError = GetLastError();
         return FALSE;
     }
 
-    BOOL  result       = FALSE;
+    BOOL  ok           = FALSE;
     DWORD bytesWritten = 0;
-    const DWORD kWriteTimeoutMs = 5000;
 
     if (WriteFile(m_hPipe, pData, len, &bytesWritten, &ov))
     {
-        result = (bytesWritten == len);
+        ok = TRUE;
     }
-    else if (GetLastError() == ERROR_IO_PENDING)
+    else
     {
-        DWORD waitResult = WaitForSingleObject(ov.hEvent, kWriteTimeoutMs);
-        if (waitResult == WAIT_OBJECT_0)
+        *pError = GetLastError();
+        if (*pError == ERROR_IO_PENDING)
         {
-            if (GetOverlappedResult(m_hPipe, &ov, &bytesWritten, FALSE))
-            {
-                result = (bytesWritten == len);
-            }
-        }
-        else
-        {
-            // Timeout — cancel and drain the pending write so the OVERLAPPED
+            // On timeout, cancel and drain the pending write so the OVERLAPPED
             // is safe to free.
-            CancelIoEx(m_hPipe, &ov);
-            GetOverlappedResult(m_hPipe, &ov, &bytesWritten, TRUE);
+            if (WaitForSingleObject(ov.hEvent, timeoutMs) != WAIT_OBJECT_0)
+                CancelIoEx(m_hPipe, &ov);
+            ok = GetOverlappedResult(m_hPipe, &ov, &bytesWritten, TRUE);
+            *pError = ok ? ERROR_SUCCESS : GetLastError();
         }
     }
 
     CloseHandle(ov.hEvent);
-    return result;
+    return ok && bytesWritten == len;
 }
 
+// Caller holds m_cs.
+BOOL CIpcPipeClient::WriteRaw(_In_reads_bytes_(len) const BYTE* pData, _In_ DWORD len)
+{
+    const DWORD kWriteTimeoutMs = 5000;
+    DWORD err = ERROR_SUCCESS;
+    BOOL  ok  = FALSE;
+    {
+        CsLock writeLock(&m_csWrite);
+        ok = WriteUnlocked(pData, len, kWriteTimeoutMs, &err);
+    }
+    if (!ok)
+        ClosePipeIfDead(err);
+    return ok;
+}
+
+// Caller holds m_cs. Returns FALSE on timeout and on error; after an error that
+// ends the connection the pipe is closed as well.
 BOOL CIpcPipeClient::ReadRaw(
     _Out_writes_bytes_(bufferSize) BYTE* pBuffer,
     _In_ DWORD bufferSize,
@@ -347,43 +405,54 @@ BOOL CIpcPipeClient::ReadRaw(
     }
 
     *pBytesRead = 0;
+    if (m_aborted)
+    {
+        ClosePipe();
+        return FALSE;
+    }
 
     // For timeout support, we use overlapped I/O with a wait
     OVERLAPPED ov = {};
     ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (ov.hEvent == NULL)
     {
+        ClosePipe(); // otherwise the callers' wait loops would spin
         return FALSE;
     }
 
-    BOOL result = FALSE;
+    BOOL  result    = FALSE;
+    BOOL  timedOut  = FALSE;
     DWORD bytesRead = 0;
+    DWORD err       = ERROR_SUCCESS;
 
     if (ReadFile(m_hPipe, pBuffer, bufferSize, &bytesRead, &ov))
     {
-        *pBytesRead = bytesRead;
         result = TRUE;
     }
-    else if (GetLastError() == ERROR_IO_PENDING)
+    else
     {
-        DWORD waitResult = WaitForSingleObject(ov.hEvent, timeoutMs);
-        if (waitResult == WAIT_OBJECT_0)
+        err = GetLastError();
+        if (err == ERROR_IO_PENDING)
         {
-            if (GetOverlappedResult(m_hPipe, &ov, &bytesRead, FALSE))
+            // On timeout, cancel the pending read and wait until it is really
+            // over. A message that arrived in between is still delivered.
+            if (WaitForSingleObject(ov.hEvent, timeoutMs) != WAIT_OBJECT_0)
             {
-                *pBytesRead = bytesRead;
-                result = TRUE;
+                timedOut = TRUE;
+                CancelIoEx(m_hPipe, &ov);
             }
-        }
-        else
-        {
-            // Timeout or error -- cancel the pending I/O
-            CancelIoEx(m_hPipe, &ov);
-            GetOverlappedResult(m_hPipe, &ov, &bytesRead, TRUE);
+            result = GetOverlappedResult(m_hPipe, &ov, &bytesRead, TRUE);
+            err = result ? ERROR_SUCCESS : GetLastError();
         }
     }
 
     CloseHandle(ov.hEvent);
+    if (result)
+        *pBytesRead = bytesRead;
+    else if (timedOut)
+        ClosePipeIfDead(err);
+    else
+        ClosePipe(); // a read that fails by itself does not recover
     return result;
 }
 
@@ -424,21 +493,30 @@ BOOL CIpcPipeClient::SendRequest(
         return FALSE;
     }
 
-    // Read response
-    DWORD bytesRead = 0;
-    if (!ReadRaw(pResponseBuffer, responseBufferSize, &bytesRead, timeoutMs))
+    // Read until the reply to this request arrives. A reply to an earlier
+    // request that had already timed out may still be in the pipe; without the
+    // check it was taken for this one and every later answer was one step
+    // behind.
+    const dds::PipeRead outcome = dds::ReadReplyFor(
+        seqId, false, GetTickCount64() + timeoutMs, timeoutMs,
+        [&](uint32_t sliceMs, uint32_t& replySeq) {
+            DWORD bytesRead = 0;
+            if (!ReadRaw(pResponseBuffer, responseBufferSize, &bytesRead, sliceMs))
+                return IsConnected() ? dds::PipeRead::Timeout : dds::PipeRead::Disconnected;
+            const BYTE* pPayload = nullptr;
+            if (!IpcDeserializeHeader(pResponseBuffer, bytesRead, pResponseHeader, &pPayload))
+                return dds::PipeRead::Timeout; // malformed; wait for the next one
+            replySeq = pResponseHeader->seqId;
+            *pResponseBytesRead = bytesRead;
+            return dds::PipeRead::Message;
+        },
+        [] { return static_cast<uint64_t>(GetTickCount64()); });
+
+    if (outcome != dds::PipeRead::Message)
     {
+        *pResponseBytesRead = 0;
         return FALSE;
     }
-
-    // Deserialize response header
-    const BYTE* pPayload = nullptr;
-    if (!IpcDeserializeHeader(pResponseBuffer, bytesRead, pResponseHeader, &pPayload))
-    {
-        return FALSE;
-    }
-
-    *pResponseBytesRead = bytesRead;
     return TRUE;
 }
 
@@ -487,7 +565,9 @@ BOOL CIpcPipeClient::SendMessageWithSeqId(
         return FALSE;
     }
 
-    return WriteRaw(sendBuffer, sendLen);
+    const BOOL sent = WriteRaw(sendBuffer, sendLen);
+    SecureZeroMemory(sendBuffer, sendLen); // may hold the hmac-secret output
+    return sent;
 }
 
 BOOL CIpcPipeClient::ReadMessage(
@@ -671,10 +751,29 @@ BOOL CIpcPipeClient::CancelAuth(_In_ UINT32 targetSeqId)
     IPC_REQ_CANCEL_AUTH req = {};
     req.targetSeqId = targetSeqId;
 
-    return SendRequestNoReply(
-        IPC_MSG::CANCEL_AUTH,
-        reinterpret_cast<const BYTE*>(&req), sizeof(req)
-    );
+    BYTE sendBuffer[sizeof(IPC_MESSAGE_HEADER) + sizeof(req)];
+    const DWORD sendLen = IpcSerializeMessage(
+        sendBuffer, sizeof(sendBuffer),
+        IPC_MSG::CANCEL_AUTH, IpcNextSeqId(),
+        reinterpret_cast<const BYTE*>(&req), sizeof(req));
+    if (sendLen == 0)
+        return FALSE;
+
+    // The thread that waits for the sign-in result holds m_cs for seconds, so
+    // only m_csWrite is taken here, and never waited for: this runs on a
+    // LogonUI thread.
+    for (int attempt = 0; attempt < 5; ++attempt)
+    {
+        if (TryEnterCriticalSection(&m_csWrite))
+        {
+            DWORD err = ERROR_SUCCESS;
+            const BOOL ok = WriteUnlocked(sendBuffer, sendLen, 200, &err);
+            LeaveCriticalSection(&m_csWrite);
+            return ok;
+        }
+        Sleep(10);
+    }
+    return FALSE;
 }
 
 BOOL CIpcPipeClient::GetCert(
@@ -837,7 +936,8 @@ BOOL CIpcPipeClient::StartAuthDds(
 INT32 CIpcPipeClient::ListDdsUsers(
     _In_ PCWSTR pszDeviceUrn,
     _Out_writes_bytes_(responseBufferSize) BYTE* pResponseBuffer,
-    _In_ DWORD responseBufferSize)
+    _In_ DWORD responseBufferSize,
+    _In_ DWORD timeoutMs)
 {
     if (pszDeviceUrn == nullptr || pResponseBuffer == nullptr)
     {
@@ -846,6 +946,7 @@ INT32 CIpcPipeClient::ListDdsUsers(
 
     IPC_REQ_DDS_LIST_USERS req = {};
     wcsncpy_s(req.device_urn, pszDeviceUrn, _TRUNCATE);
+    req.max_response_bytes = responseBufferSize;
 
     IPC_MESSAGE_HEADER responseHeader;
     DWORD bytesRead = 0;
@@ -854,7 +955,7 @@ INT32 CIpcPipeClient::ListDdsUsers(
         IPC_MSG::DDS_LIST_USERS,
         reinterpret_cast<const BYTE*>(&req), sizeof(req),
         &responseHeader, pResponseBuffer, responseBufferSize,
-        &bytesRead, IPC_PIPE::PIPE_STATUS_MS))
+        &bytesRead, timeoutMs))
     {
         return -1;
     }

@@ -17,9 +17,18 @@ Current limits:
 - the agent must run as `root` for account/profile/software/launchd mutation
 - inline pre/post package scripts stay disabled by default
 
+## Operator Script Tests
+
+The scripts in `packaging/` (`dds-domain`, `dds-user`, `dds-account`, `dds-status` and the others) have tests that run them against stubs in a temporary folder. They need no `sudo` and change nothing on the Mac:
+
+```bash
+platform/macos/tests/wizards/run.zsh          # all
+platform/macos/tests/wizards/run.zsh account  # only the tests with "account" in the name
+```
+
 ## Two-Machine E2E
 
-For an actual DDS mesh validation across two Macs, use the dedicated harness in [platform/macos/e2e/README.md](/Users/peter/ABCD/platform/macos/e2e/README.md).
+For an actual DDS mesh validation across two Macs, use the dedicated harness in [platform/macos/e2e/README.md](e2e/README.md).
 
 That path is broader than the single-host smoke flow here. It validates:
 
@@ -39,13 +48,16 @@ Start with a staging config that redirects preferences, launchd plist paths, and
 
 Leave profiles and local accounts for a second pass on a disposable host.
 
-Sample config: [appsettings.e2e.sample.json](/Users/peter/ABCD/platform/macos/appsettings.e2e.sample.json)
+Sample config: [appsettings.e2e.sample.json](appsettings.e2e.sample.json)
+
+Set `PinnedNodePubkeyB64` to the `node_pubkey_b64` that the local node reports at `/v1/node/info`. The agent does not start while it is empty.
 
 You can also override the same values through environment variables:
 
 ```bash
 export DdsPolicyAgent__DeviceUrn='urn:dds:device:macos-e2e'
 export DdsPolicyAgent__NodeBaseUrl='http://127.0.0.1:5551'
+export DdsPolicyAgent__PinnedNodePubkeyB64="$(curl -sSf http://127.0.0.1:5551/v1/node/info | plutil -extract node_pubkey_b64 raw -o - -)"
 export DdsPolicyAgent__StateDir='/tmp/dds-macos-e2e/state'
 export DdsPolicyAgent__ManagedPreferencesDir='/tmp/dds-macos-e2e/managed-prefs'
 export DdsPolicyAgent__UserTemplatePreferencesDir='/tmp/dds-macos-e2e/user-template-prefs'
@@ -87,8 +99,8 @@ sudo dotnet run --project platform/macos/DdsPolicyAgent/DdsPolicyAgent.MacOS.csp
 
 What to verify first:
 
-- [appsettings.json](/Users/peter/ABCD/platform/macos/DdsPolicyAgent/appsettings.json) values are being picked up
-- [AppliedStateStore](/Users/peter/ABCD/platform/macos/DdsPolicyAgent/State/AppliedStateStore.cs) is recording hashes in the configured `StateDir`
+- [appsettings.json](DdsPolicyAgent/appsettings.json) values are being picked up
+- [AppliedStateStore](DdsPolicyAgent/State/AppliedStateStore.cs) is recording hashes in the configured `StateDir`
 - managed plist files appear under the configured preferences root
 - `launchctl bootstrap` / `kickstart` only touch the staged plist paths you assigned
 - package hashes are verified before `installer` runs

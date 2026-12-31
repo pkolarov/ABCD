@@ -35,7 +35,7 @@ pub fn b64url(data: &[u8]) -> String {
 pub fn b64url_decode(s: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(s)
-        .map_err(|e| format!("invalid base64url: {e}"))
+        .map_err(|_| "The credential ID is not valid. Copy it again.".to_string())
 }
 
 /// How (or whether) this authenticator can achieve **User Verification**.
@@ -82,26 +82,136 @@ pub struct Device {
     inner: FidoKeyHid,
 }
 
-/// Attach guidance to a CTAP error when it is the "authenticator waited
-/// for the user and gave up" case. That error is reported identically
-/// whether the operator was slow, the finger wasn't recognised, or the
-/// key is refusing to verify at all, so the raw message ("Timeout waiting
-/// for user interaction") consistently misleads.
-fn timeout_hint(err: &str) -> String {
-    if err.contains("CTAP2_ERR_USER_ACTION_TIMEOUT") || err.contains("0x2F") {
-        format!(
-            "{err}\n\
-             The authenticator waited for user verification and gave up. Common causes:\n\
-             - the fingerprint wasn't recognised — place an enrolled finger flat on the \
-               sensor and hold it, rather than tapping;\n\
-             - the key never lit up: unplug it, plug it back in, and retry;\n\
-             - repeated unrecognised reads can make a key refuse to verify until it is \
-               power-cycled;\n\
-             - no fingerprint enrolled — check with the vendor's tool."
-        )
-    } else {
-        err.to_string()
+/// What went wrong with the security key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyProblem {
+    NoKey,
+    SeveralKeys,
+    CannotOpen,
+    Unplugged,
+    /// The key does not hold the registration that was asked for.
+    WrongKey,
+    WrongPin,
+    /// Too many wrong PINs in a row; the key wants to be plugged in again.
+    Replug,
+    PinLocked,
+    PinMissing,
+    PinTooShort,
+    /// Nobody touched the key, or it did not recognise the finger. Keys
+    /// report both the same way.
+    TimedOut,
+    FingerNotRecognised,
+    Declined,
+    Full,
+    AlreadyRegistered,
+    /// The key did what it should, but the result does not check out.
+    BadAnswer,
+    Other(String),
+}
+
+impl KeyProblem {
+    /// Sort the text of a `ctap-hid-fido2` error, which carries the CTAP
+    /// status as `0x..`.
+    pub fn from_text(err: &str) -> Self {
+        // Not a status of the key: the library could not talk to it.
+        if err.contains("read err") || err.contains("write err") {
+            return Self::Unplugged;
+        }
+        if err.contains("Multiple FIDO devices") {
+            return Self::SeveralKeys;
+        }
+        if err.contains("device not found") {
+            return Self::NoKey;
+        }
+        if err.contains("Failed to open device") {
+            return Self::CannotOpen;
+        }
+        match ctap_status(err) {
+            Some(0x19) => Self::AlreadyRegistered,
+            Some(0x22 | 0x2E) => Self::WrongKey,
+            Some(0x27 | 0x2D) => Self::Declined,
+            Some(0x28) => Self::Full,
+            Some(0x05 | 0x2F | 0x3A) => Self::TimedOut,
+            Some(0x31) => Self::WrongPin,
+            Some(0x32) => Self::PinLocked,
+            Some(0x34 | 0x3C) => Self::Replug,
+            Some(0x35 | 0x36) => Self::PinMissing,
+            Some(0x37) => Self::PinTooShort,
+            Some(0x3F) => Self::FingerNotRecognised,
+            _ => Self::Other(err.to_string()),
+        }
     }
+
+    /// What to tell the person. `admin` is the name of the admin whose key
+    /// is needed, when it is known.
+    pub fn text(&self, admin: Option<&str>) -> String {
+        match self {
+            Self::NoKey => "No security key found. Plug it in and try again.".to_string(),
+            Self::SeveralKeys => {
+                "More than one security key is plugged in. Leave only the one you \
+                 want to use, then try again."
+                    .to_string()
+            }
+            Self::CannotOpen => "The security key is plugged in but cannot be used. Run the \
+                 command with sudo, and close other programs that may be using the key."
+                .to_string(),
+            Self::Unplugged => "The security key stopped answering. Leave it plugged in until the \
+                 command is done, then try again."
+                .to_string(),
+            Self::WrongKey => format!(
+                "This security key is not the one registered for {}. Plug in the right key and \
+                 try again.",
+                match admin {
+                    Some(name) => format!("admin \"{name}\""),
+                    None => "this admin".to_string(),
+                }
+            ),
+            Self::WrongPin => "Wrong PIN.".to_string(),
+            Self::Replug => {
+                "The security key wants a break after several failed tries. Unplug it, \
+                 plug it in again and try once more."
+                    .to_string()
+            }
+            Self::PinLocked => "This key's PIN is locked after too many wrong tries. Unplug it, \
+                 plug it in and try again. If it stays locked, the key must be reset, which \
+                 erases everything registered on it."
+                .to_string(),
+            Self::PinMissing => format!("This security key has no PIN. {NEEDS_PIN}"),
+            Self::PinTooShort => {
+                "The security key did not accept this PIN. Use at least 4 characters.".to_string()
+            }
+            Self::TimedOut => "The security key waited too long. When it blinks, touch it; with a \
+                 fingerprint key, hold a registered finger flat on the sensor. If it does not \
+                 blink, unplug it, plug it in and try again."
+                .to_string(),
+            Self::FingerNotRecognised => "The security key did not recognise the finger. Try \
+                 again with a finger that is registered on this key."
+                .to_string(),
+            Self::Declined => "The request was declined on the security key.".to_string(),
+            Self::Full => "This security key has no room for another registration. Remove one \
+                 with the key vendor's tool, or use another key."
+                .to_string(),
+            Self::AlreadyRegistered => "This security key is already registered.".to_string(),
+            Self::BadAnswer => "The security key gave an answer that does not check out. Unplug \
+                 it, plug it in and try again; if this repeats, use another key."
+                .to_string(),
+            Self::Other(detail) => format!(
+                "The security key reported a problem. Unplug it, plug it in and try again. \
+                 (key said: {detail})"
+            ),
+        }
+    }
+}
+
+/// Why a PIN matters, and how to get one.
+pub const NEEDS_PIN: &str = "Approving people needs one. Set a PIN with the key vendor's tool (for \
+     a YubiKey: ykman fido access change-pin), then try again.";
+
+/// The CTAP status in a library error, e.g. 0x2E in "… err = 0x2E CTAP2_…".
+fn ctap_status(err: &str) -> Option<u8> {
+    let (_, rest) = err.split_once("0x")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
+    u8::from_str_radix(&digits, 16).ok()
 }
 
 /// Result of a successful `MakeCredential` ceremony.
@@ -138,17 +248,46 @@ pub struct AssertionOutcome {
     pub client_data_hash: Vec<u8>,
 }
 
-impl Device {
-    pub fn open() -> Result<Self, String> {
-        let inner = FidoKeyHidFactory::create(&Cfg::init()).map_err(|e| {
-            format!(
-                "failed to open FIDO2 authenticator: {e}\n\
-                 Plug in a FIDO2 security key (YubiKey, SoloKey, etc.)."
-            )
-        })?;
-        Ok(Self { inner })
-    }
+/// What the ceremonies need from a security key. A trait so that their
+/// decisions can be tested without one.
+pub trait Key {
+    fn uv_capability(&self) -> Result<UvCapability, KeyProblem>;
+    /// Tries left before the PIN locks, when the key tells.
+    fn pin_tries_left(&self) -> Option<i32>;
+    fn set_new_pin(&self, pin: &str) -> Result<(), KeyProblem>;
+    fn make_credential(
+        &self,
+        rp_id: &str,
+        user: UserEntity<'_>,
+        request_hmac_secret: bool,
+        uv: UvMethod<'_>,
+    ) -> Result<EnrollmentOutcome, KeyProblem>;
+    fn get_assertion(
+        &self,
+        rp_id: &str,
+        credential_id: &[u8],
+        challenge_b64url: &str,
+        uv: UvMethod<'_>,
+    ) -> Result<AssertionOutcome, KeyProblem>;
+}
 
+/// Whom a new credential is for. Keys with a display show it.
+#[derive(Clone, Copy)]
+pub struct UserEntity<'a> {
+    pub id: &'a [u8],
+    pub name: &'a str,
+    pub display_name: &'a str,
+}
+
+impl Device {
+    pub fn open() -> Result<Self, KeyProblem> {
+        FidoKeyHidFactory::create(&Cfg::init())
+            .map(|inner| Self { inner })
+            .map_err(|e| KeyProblem::from_text(&e.to_string()))
+    }
+}
+
+impl Key for Device {
     /// Determine how this authenticator can achieve User Verification, by
     /// reading `authenticatorGetInfo`'s `options` map (no touch required).
     ///
@@ -156,11 +295,11 @@ impl Device {
     /// on-device (biometric) needs no PIN from us, and some such keys do
     /// not implement `clientPin` at all. Only if built-in UV is absent do
     /// we fall back to interpreting `clientPin`.
-    pub fn uv_capability(&self) -> Result<UvCapability, String> {
+    fn uv_capability(&self) -> Result<UvCapability, KeyProblem> {
         let info = self
             .inner
             .get_info()
-            .map_err(|e| format!("GetInfo failed: {e}"))?;
+            .map_err(|e| KeyProblem::from_text(&e.to_string()))?;
         let builtin_uv = info.options.iter().any(|(k, v)| k == "uv" && *v);
         if builtin_uv {
             // NB: do *not* gate this on `get_uv_retries()`. It is tempting
@@ -172,8 +311,8 @@ impl Device {
             // all. Blocking on that reading locks out a working key, which
             // is a far worse failure than the timeout it was meant to
             // explain. If UV genuinely can't proceed the ceremony returns
-            // CTAP2_ERR_USER_ACTION_TIMEOUT, and `timeout_hint()` turns
-            // that into guidance after the fact.
+            // CTAP2_ERR_USER_ACTION_TIMEOUT, and `KeyProblem::TimedOut`
+            // turns that into guidance after the fact.
             return Ok(UvCapability::BuiltIn);
         }
         Ok(match info.options.iter().find(|(k, _)| k == "clientPin") {
@@ -181,6 +320,10 @@ impl Device {
             Some((_, false)) => UvCapability::PinNotSet,
             None => UvCapability::Unavailable,
         })
+    }
+
+    fn pin_tries_left(&self) -> Option<i32> {
+        self.inner.get_pin_retries().ok()
     }
 
     /// Set a PIN on an authenticator that doesn't have one yet. Without
@@ -191,10 +334,10 @@ impl Device {
     /// (not exposed here — out of scope, changing an existing PIN isn't
     /// part of any ceremony this tool drives). Not needed at all on a
     /// `BuiltIn` (biometric) authenticator.
-    pub fn set_new_pin(&self, pin: &str) -> Result<(), String> {
+    fn set_new_pin(&self, pin: &str) -> Result<(), KeyProblem> {
         self.inner
             .set_new_pin(pin)
-            .map_err(|e| format!("failed to set a new PIN on the authenticator: {e}"))
+            .map_err(|e| KeyProblem::from_text(&e.to_string()))
     }
 
     /// Registration ceremony. The server does not gate
@@ -224,18 +367,19 @@ impl Device {
     /// - **`false` for admin credentials.** Matches
     ///   `DdsTrayAgent/AdminFlow.cpp:186` (`false /*no hmac-secret*/`):
     ///   admins vouch, they never unseal a vault.
-    pub fn make_credential(
+    fn make_credential(
         &self,
         rp_id: &str,
-        user_id: &[u8],
-        user_name: &str,
-        display_name: &str,
+        user: UserEntity<'_>,
         request_hmac_secret: bool,
         uv: UvMethod<'_>,
-    ) -> Result<EnrollmentOutcome, String> {
+    ) -> Result<EnrollmentOutcome, KeyProblem> {
         let challenge = verifier::create_challenge();
-        let user_entity =
-            PublicKeyCredentialUserEntity::new(Some(user_id), Some(user_name), Some(display_name));
+        let user_entity = PublicKeyCredentialUserEntity::new(
+            Some(user.id),
+            Some(user.name),
+            Some(user.display_name),
+        );
         let mut builder =
             MakeCredentialArgsBuilder::new(rp_id, &challenge).user_entity(&user_entity);
         // The builder starts at `uv: Some(true)`; BuiltIn means "leave it".
@@ -254,11 +398,11 @@ impl Device {
         let attestation = self
             .inner
             .make_credential_with_args(&args)
-            .map_err(|e| timeout_hint(&format!("makeCredential failed: {e}")))?;
+            .map_err(|e| KeyProblem::from_text(&e.to_string()))?;
 
         let verify_result = verifier::verify_attestation(rp_id, &challenge, &attestation);
         if !verify_result.is_success {
-            return Err("local attestation verification failed".to_string());
+            return Err(KeyProblem::BadAnswer);
         }
 
         let attestation_object = rebuild_attestation_cbor(
@@ -284,13 +428,13 @@ impl Device {
     /// only makes sense on an authenticator that reports neither route
     /// ([`UvCapability::Unavailable`]), where the server will reject the
     /// result — a real hardware limitation, not a bug in this tool.
-    pub fn get_assertion(
+    fn get_assertion(
         &self,
         rp_id: &str,
         credential_id: &[u8],
         challenge_b64url: &str,
         uv: UvMethod<'_>,
-    ) -> Result<AssertionOutcome, String> {
+    ) -> Result<AssertionOutcome, KeyProblem> {
         // Must match `expected_origin = format!("https://{rp_id}")` and
         // the exact field order in `verify_assertion_common`
         // (dds-node/src/service.rs) byte for byte — this JSON's SHA-256
@@ -315,11 +459,8 @@ impl Device {
         let assertions = self
             .inner
             .get_assertion_with_args(&args)
-            .map_err(|e| timeout_hint(&format!("getAssertion failed: {e}")))?;
-        let assertion = assertions
-            .into_iter()
-            .next()
-            .ok_or_else(|| "getAssertion returned no assertions".to_string())?;
+            .map_err(|e| KeyProblem::from_text(&e.to_string()))?;
+        let assertion = assertions.into_iter().next().ok_or(KeyProblem::BadAnswer)?;
 
         Ok(AssertionOutcome {
             authenticator_data: assertion.auth_data,
@@ -464,6 +605,72 @@ mod tests {
     //! "bad attestation signature" (HTTP 401 `auth_failed`).
     use super::*;
     use ciborium::value::Value;
+
+    #[test]
+    fn every_key_error_becomes_a_sentence_that_says_what_to_do() {
+        let ctap = |status: &str| format!("response_status err = {status} CTAP2_ERR_X  Text.");
+        for (err, problem, says) in [
+            (
+                ctap("0x2E"),
+                KeyProblem::WrongKey,
+                "not the one registered for admin \"ann\"",
+            ),
+            (ctap("0x31"), KeyProblem::WrongPin, "Wrong PIN"),
+            (ctap("0x32"), KeyProblem::PinLocked, "erases everything"),
+            (
+                ctap("0x34"),
+                KeyProblem::Replug,
+                "Unplug it, plug it in again",
+            ),
+            (
+                ctap("0x36"),
+                KeyProblem::PinMissing,
+                "ykman fido access change-pin",
+            ),
+            (ctap("0x2F"), KeyProblem::TimedOut, "touch it"),
+            (ctap("0x3A"), KeyProblem::TimedOut, "touch it"),
+            (ctap("0x27"), KeyProblem::Declined, "declined"),
+            (ctap("0x28"), KeyProblem::Full, "another key"),
+            (
+                ctap("0x19"),
+                KeyProblem::AlreadyRegistered,
+                "already registered",
+            ),
+            (
+                "FIDO device not found.".into(),
+                KeyProblem::NoKey,
+                "Plug it in",
+            ),
+            (
+                "Multiple FIDO devices found.".into(),
+                KeyProblem::SeveralKeys,
+                "Leave only the one you want to use",
+            ),
+            (
+                "Failed to open device.".into(),
+                KeyProblem::CannotOpen,
+                "sudo",
+            ),
+            (
+                "read err = 0xFE".into(),
+                KeyProblem::Unplugged,
+                "Leave it plugged in",
+            ),
+        ] {
+            let found = KeyProblem::from_text(&err);
+            assert_eq!(found, problem, "{err}");
+            let text = found.text(Some("ann"));
+            assert!(text.contains(says), "{err}: {text}");
+            assert!(!text.contains("CTAP") && !text.contains("0x"), "{text}");
+        }
+        // Something new is still shown, so support can tell what it was.
+        let text = KeyProblem::from_text(&ctap("0x7F")).text(None);
+        assert!(
+            text.contains("0x7F") && text.contains("try again"),
+            "{text}"
+        );
+        assert!(!KeyProblem::SeveralKeys.text(None).contains("Plug in a"));
+    }
 
     fn decode(bytes: &[u8]) -> Value {
         ciborium::de::from_reader(bytes).expect("rebuilt attestation must be valid CBOR")

@@ -2,88 +2,109 @@
 
 ## Option A: One-File Provisioning (Recommended)
 
-After bootstrapping, a `provision.dds` file is created automatically.
-Copy it to a USB stick. On the new machine, plug in the USB stick and
+On the first Mac run `sudo dds-domain` and choose **Add another machine
+to this domain**. It checks that the join file `provision.dds` is current
+and shows its path, the fingerprint and the steps for the new machine.
+
+The file is made when the first admin is created (`sudo dds-enroll-admin`),
+not when the domain is started: a machine that joins without an admin
+would trust nobody. Files made by older versions have no admin in them;
+`sudo dds-enroll-admin --update-bundle` makes a new one.
+
+Copy the file to a USB stick. On the new machine, plug in the USB stick and
 the admin's FIDO2 key, then:
 
 **macOS:**
 
 ```bash
 sudo dds-node provision /Volumes/USB/provision.dds
-# Touch FIDO2 key → node provisioned, started, enrolled
+# Compare the fingerprint, touch the security key or type the domain passphrase
 ```
 
-**Windows (admin cmd):**
+**Linux:** the same with the path of the file, for example
+`sudo dds-node provision /media/usb/provision.dds`.
+
+**Windows (terminal opened as administrator):**
 
 ```cmd
-dds-node.exe provision E:\provision.dds
-REM Touch FIDO2 key → node provisioned, started, enrolled
+dds-node.exe provision --no-start E:\provision.dds
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\DDS\bin\Enroll-DdsDevice.ps1"
 ```
 
-That's it. One file, one command, one touch. The node auto-discovers
-other nodes on the LAN via mDNS, and enrolled users sync via gossip.
+Or double-click the .dds file.
+
+If setup is interrupted on macOS or Linux, finish it with
+`sudo dds-node provision --resume`.
+
+Machines in the same network usually find each other within a minute. If
+`sudo dds-status` on the new machine shows no connected machine after that,
+or the machines are in different networks, set `bootstrap_peers` in the
+`dds.toml` of the new machine (see Option B) and restart its node. TCP port
+4001 of the other machine must be open.
+
+Delete the copies of `provision.dds` afterwards: it contains the locked
+domain key.
 
 ---
 
 ## Option B: Manual Provisioning
 
-For environments where the provision bundle approach doesn't fit.
-
-### On the first (macOS) node
+For a machine that must not receive `provision.dds`, because that file
+carries the locked domain key.
 
 ### 1. Generate a node key on the second machine
 
 **macOS:**
 ```bash
-sudo dds-node gen-node-key --data-dir "/Library/Application Support/DDS/node-data"
-# Note the peer_id output
+sudo dds-node gen-node-key --data-dir "/Library/Application Support/DDS/node-data" > join-request.txt
 ```
 
 **Windows (in admin cmd):**
 ```cmd
-dds-node.exe gen-node-key --data-dir "C:\ProgramData\DDS\node-data"
-REM Note the peer_id output
+dds-node.exe gen-node-key --data-dir "C:\ProgramData\DDS\node-data" > join-request.txt
 ```
 
-### 3. Admit the second node (on the first macOS node)
+Copy `join-request.txt` to the first Mac. It holds the `peer_id` and the
+`kem_pubkey_hex` of the new machine, and nothing secret.
+
+### 2. Admit the second node (on the first Mac)
 
 ```bash
 sudo dds-admit-node
-# Enter the second node's Peer ID when prompted
-# Enter domain key passphrase
+# Give it the path to join-request.txt, or type the peer_id and kem_pubkey_hex
+# Touch the security key, or enter the domain passphrase
 ```
 
-This creates an admission certificate file.
+This writes three files to
+`/Library/Application Support/DDS/join-<last 8 characters of the peer ID>/`:
+`admission.cbor`, `domain.toml` and a `dds.toml` for a Mac with the first
+admin already in `trusted_roots`.
 
-### 4. Copy files to the second machine
-
-Copy these from the first node to the second:
-- `domain.toml` — from `/Library/Application Support/DDS/node-data/`
-- `admission-<peer>.cbor` — from `/Library/Application Support/DDS/`
+### 3. Copy the three files to the second machine
 
 ## On the second node
 
 ### macOS
 
 ```bash
-# Copy files
-sudo cp domain.toml "/Library/Application Support/DDS/node-data/"
-sudo cp admission-XXXX.cbor "/Library/Application Support/DDS/node-data/admission.cbor"
+# In the folder with the three files
+sudo install -m 600 admission.cbor domain.toml "/Library/Application Support/DDS/node-data/"
+sudo install -m 600 dds.toml "/Library/Application Support/DDS/dds.toml"
 
-# Edit dds.toml — set bootstrap_peers to point to the first node
+# Only if the two machines do not find each other: set bootstrap_peers to the
+# address and the peer ID (sudo dds-status shows it) of the first machine
 sudo nano "/Library/Application Support/DDS/dds.toml"
-# Set: bootstrap_peers = ["/ip4/192.168.1.10/tcp/4001/p2p/12D3KooWXXXXXX"]
-# ALSO copy trusted_roots and bootstrap_admin_urn verbatim from the
-# FIRST node's dds.toml — they do NOT sync via gossip (the bootstrap
-# admin's trust anchor comes from a local-only ceremony), and a node
-# left at trusted_roots = [] never resolves "vouched" for that admin.
-# (The provision-bundle join path seeds these automatically; only this
-# manual path needs the copy.)
+# bootstrap_peers = ["/ip4/192.168.1.10/tcp/4001/p2p/12D3KooWXXXXXX"]
 
 # Start node
 sudo launchctl enable system/com.dds.node
 sudo launchctl bootstrap system /Library/LaunchDaemons/com.dds.node.plist
 ```
+
+The Mac is now a member of the domain. It is not registered as a device,
+so no policy reaches it. To register it and start the policy agent, run
+`sudo dds-node provision --resume`. The one-file way (Option A) does all of
+this at once.
 
 ### Windows
 
@@ -93,46 +114,40 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/com.dds.node.plist
    C:\ProgramData\DDS\node-data\admission.cbor
    ```
 
-2. **Edit node config** (`C:\ProgramData\DDS\dds.toml`):
+2. **Write `C:\ProgramData\DDS\dds.toml`.** Copy `org_hash`, `trusted_roots`
+   and `bootstrap_admin_urn` from the first node, and put no comment behind
+   them. Without the last two this machine trusts no admin, because they do not
+   arrive over the network.
 
    ```toml
+   org_hash = "acme"
    data_dir = "C:\\ProgramData\\DDS\\node-data"
-   org_hash = "acme"  # same as first node
-   # Copy BOTH lines below verbatim from the FIRST node's config. They
-   # do NOT sync via gossip: the bootstrap admin's trust anchor is
-   # established by a local-only ceremony (admin_setup) that never
-   # emits a replicable vouch, so a joining node that starts with
-   # trusted_roots = [] stays that way forever and every vouch that
-   # admin issued shows "vouched": false here. (The provision-bundle
-   # join path seeds these automatically; only this manual path needs
-   # the copy.)
-   trusted_roots = ["urn:vouchsafe:..."]        # from first node's config
-   bootstrap_admin_urn = "urn:vouchsafe:..."    # from first node's config
+   trusted_roots = ["urn:vouchsafe:..."]
+   bootstrap_admin_urn = "urn:vouchsafe:..."
 
    [network]
-   listen_addr = "/ip4/0.0.0.0/tcp/4001"
-   bootstrap_peers = []  # mDNS handles LAN discovery
-   mdns_enabled = true
-   api_addr = "127.0.0.1:5551"
+   api_addr = "pipe:dds-api"
 
    [domain]
-   name = "acme.corp"       # from domain.toml
-   id = "dds-dom:XXXX"      # from domain.toml
-   pubkey = "XXXX"           # from domain.toml
+   name = "acme.corp"       # these four from domain.toml
+   id = "dds-dom:XXXX"
+   pubkey = "XXXX"
+   # Leave this out and the node checks only the Ed25519 half of the
+   # admission certificates.
+   pq_pubkey = "XXXX"        # if domain.toml has one
    admission_path = "C:\\ProgramData\\DDS\\node-data\\admission.cbor"
    ```
 
-3. **Start the DdsNode service:**
+3. **Register this PC and start the services** (terminal opened as
+   administrator). The script copies these settings into
+   `C:\Program Files\DDS\config\node.toml`, which the service reads:
+
    ```cmd
-   net start DdsNode
+   powershell -ExecutionPolicy Bypass -File "C:\Program Files\DDS\bin\Enroll-DdsDevice.ps1"
    ```
 
-4. **Enroll this Windows machine:**
-   ```cmd
-   curl -X POST http://127.0.0.1:5551/v1/enroll/device ^
-     -H "Content-Type: application/json" ^
-     -d "{\"label\":\"win11-pc\",\"device_id\":\"DDS-WIN-PC\",\"hostname\":\"WIN11-PC\",\"os\":\"Windows 11\",\"os_version\":\"24H2\",\"tags\":[\"windows\"]}"
-   ```
+   If the machines are not in the same LAN, set `bootstrap_peers` in
+   `node.toml` and restart the `DdsNode` service.
 
 ## Verify
 
@@ -153,11 +168,8 @@ sudo dds-status
 refreshes it live; `dds-verify-replication --enroll-test` proves a token actually
 replicates to a peer.
 
-**Windows:** open the DDS console and use the **Health** tab (service status,
-pipe state, peers, log tail).
-
-> Only the manual Option-B config above, which sets `api_addr = "127.0.0.1:5551"`,
-> exposes loopback TCP; the packaged installs deliberately do not.
+**Windows:** DDS Console → **View status / open Tray Agent** → **Check
+replication**, or `dds status` in a terminal opened as administrator.
 
 On any platform this may take up to 60 seconds (anti-entropy sync interval).
 

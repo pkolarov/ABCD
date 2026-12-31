@@ -44,11 +44,13 @@ cd platform\windows\installer
 
 See [DDS Admin Guide — Windows Deployment](docs/DDS-Admin-Guide.md#windows-deployment) for details.
 
+Packages for Windows (`.msi`), macOS (`.pkg`) and Debian/Ubuntu (`.deb`, after version 1.8.4) are attached to each GitHub release. To set up a domain with them, read [Start Here](docs/DDS-Start-Here.md).
+
 ## Documentation
 
 | Document | Audience | Description |
 |---|---|---|
-| **[Start Here](docs/DDS-Start-Here.md)** | **New operators — read first** | Plain-language guide: the four concepts, what you can do from *which machine* and why, recipes for the ~8 everyday tasks, error→fix table |
+| **[Start Here](docs/DDS-Start-Here.md)** | **New operators — read first** | Every administrator job step by step on Linux, macOS and Windows: start a domain, add machines, people and admins, publish and check policies, health, backup, renewal, upgrade; table of messages and what to do |
 | **[DDS Admin Guide](docs/DDS-Admin-Guide.md)** | Administrators | Reference (look things up, don't read front-to-back): domain setup, node deployment, user enrollment, policy, monitoring |
 | **[DDS Developer Guide](docs/DDS-Developer-Guide.md)** | Developers | End-to-end walkthrough of how DDS works under the hood |
 | **[Design Document](docs/DDS-Design-Document.md)** | Architects | Formal specification (§1–§14): identity, CRDTs, P2P, tokens, policy, trust |
@@ -136,8 +138,7 @@ dds-node admit --domain-key ./acme/domain_key.bin --domain ./acme/domain.toml \
     [--admission-pubkey <HEX>] [--out admission.cbor] [--ttl-days 365]
 
 # Revoke / inspect / import an admission revocation
-# (revocations propagate domain-wide via H-12 piggy-back gossip;
-#  the manual import path stays as a force-immediate fallback)
+# (import it on one node and restart that node; connected nodes pass it on)
 dds-node revoke-admission --domain-key ./acme/domain_key.bin --domain ./acme/domain.toml \
     --peer-id 12D3KooW… [--reason "key compromise"] [--out admission_revocation.cbor]
 dds-node import-revocation --data-dir ~/.dds --in admission_revocation.cbor [--config <PATH>]
@@ -148,10 +149,15 @@ dds-node list-revocations --data-dir ~/.dds [--json] [--config <PATH>]
 dds-node restrict-data-dir-acl --data-dir 'C:\ProgramData\DDS'
 
 # Create a single-file provisioning bundle
-dds-node create-provision-bundle --dir ./acme --org acme [--out provision.dds]
+# (--config: dds.toml of this node, so that the bundle carries the first admin)
+dds-node create-provision-bundle --dir ./acme --org acme [--out provision.dds] [--config dds.toml]
 
-# Provision a new node from bundle (one command, one touch)
-dds-node provision bundle.dds [--data-dir ~/.dds] [--no-start]
+# Provision a new node from bundle
+dds-node provision bundle.dds [--data-dir ~/.dds] [--fingerprint <HEX>] [--yes] [--no-start]
+# finish an interrupted setup, or renew the registration in its last 60 days
+dds-node provision --resume [--yes]
+# new certificate for a joined node (365 days, or the old end if that is later)
+dds-node provision --renew bundle.dds [--ttl-days N]
 
 # Start the node
 dds-node run [config.toml]
@@ -160,20 +166,20 @@ dds-node run [config.toml]
 dds-node self-admit --data-dir ~/.dds [--domain-key ./acme/domain_key.bin] \
     [--domain ./acme/domain.toml] [--ttl-days 365] [--force]
 
-# Re-encrypt node and p2p keys under the current envelope / new passphrase
+# Re-encrypt all secret files of a node under a new passphrase
 dds-node rewrap-identity --data-dir ~/.dds [--no-backup]
 
 # Generate HMAC secret for HTTP response-integrity verification
 dds-node gen-hmac-secret --out ~/.dds/node-hmac.key [--force] [--keep-existing]
 
-# Provision the admission signing key (software, secure-enclave, or tpm2)
-dds-node provision-admission-key --data-dir ~/.dds [--backend software|secure-enclave|tpm2(pending)]
+# Provision the admission signing key (secure-enclave: macOS only)
+dds-node provision-admission-key --data-dir ~/.dds [--backend software|secure-enclave]
 
 # Rotate the admission signing key in place (backs up old key by default)
 dds-node rotate-admission-key --data-dir ~/.dds [--no-backup]
 
 # Stamp the Policy Agent's pinned pubkey into its appsettings.json (Windows)
-dds-node stamp-agent-pubkey --data-dir ~/.dds --config-dir 'C:\ProgramData\DDS\config'
+dds-node stamp-agent-pubkey --data-dir 'C:\ProgramData\DDS\node-data' --config-dir 'C:\Program Files\DDS\config'
 
 # (Windows only) Seal a random node passphrase with DPAPI
 dds-node seal-passphrase [--force] [--out 'C:\ProgramData\DDS\node-passphrase.dpapi']
@@ -181,11 +187,11 @@ dds-node seal-passphrase [--force] [--out 'C:\ProgramData\DDS\node-passphrase.dp
 
 ### CLI (`dds-cli`)
 
-The `dds` CLI wraps every `dds-node` HTTP endpoint and also exposes
-offline local-store operations. Remote subcommands share the global
-`--node-url` flag (default `pipe:dds-api` on Windows, `http://127.0.0.1:5551`
-on Linux/macOS — matches the MSI-installed node's `api_addr`). Offline subcommands
-share `--data-dir` (default `.dds`).
+The `dds` CLI talks to the DDS node on this machine and can also read its
+files. It finds an installed node by itself; another address is given with
+`--node-url` or `$DDS_NODE_URL` (`unix:<socket>`, `pipe:<name>` or
+`http(s)://...`). On macOS and Linux run it with `sudo`. Exit codes: 0 done,
+1 failed, 2 wrong usage.
 
 ```bash
 # ---- Offline / local store ----
@@ -193,16 +199,21 @@ dds identity create alice                # Ed25519
 dds identity create quantum-bob --hybrid # Ed25519 + ML-DSA-65
 dds identity show urn:vouchsafe:alice.<hash>
 
-dds group vouch  --as-label admin --user urn:vouchsafe:bob.<hash> --purpose group:backend
-dds group revoke --as-label admin --jti vouch-admin-bob-<uuid>
-
-dds policy check --user urn:vouchsafe:bob.<hash> --resource repo:main --action read
-dds status                               # local store counters
+dds status --local                       # counters from the files, node stopped
+dds debug config ./dds.toml              # check a configuration file
 
 # ---- Remote (requires a running dds-node) ----
-dds status --remote                      # GET  /v1/status
+dds status                               # the running node: machines, admins, what needs attention
+dds admin list                           # trusted admins
 dds policy check --user ... --resource ... --action ... --remote
-                                         # POST /v1/policy/evaluate
+                                         # DENY unless the node has access rules; to see who can sign in: dds cp enrolled-users
+
+# Policies
+dds policy publish-linux --from-file policy.json [--auto-version]   # also publish-macos, publish-windows
+dds policy publish-software --from-file app.json
+dds policy current --platform linux --policy-id ID                  # what is published now
+dds policy publisher-status --platform linux                        # may this node publish?
+dds policy publisher-init   --platform linux
 
 # Enrollment (FIDO2 ceremony: fetch challenge, sign offline, then submit)
 dds enroll challenge                     # GET /v1/enroll/challenge — returns challenge_id + challenge_b64url + expires_at
@@ -214,7 +225,8 @@ dds enroll device --label laptop --device-id <uuid> --hostname lap01 \
     --os windows --os-version 11 \
     [--tpm-ek-hash <hex>] [--org-unit <unit>] [--tag <tag>...]
 
-# Admin bootstrap (first admin / subsequent vouches)
+# Admin bootstrap (first admin / subsequent vouches), for tools that already
+# have the raw security-key data. People use `dds-fido2` or the menus.
 dds admin challenge                      # GET /v1/admin/challenge — returns challenge_id + challenge_b64url + expires_at
 dds admin setup --label root-admin --credential-id <b64url> \
     --attestation-object <b64> --client-data-hash <b64> \
@@ -225,9 +237,10 @@ dds admin vouch --subject-urn urn:vouchsafe:bob.<hash> \
     --client-data-hash <b64> --signature <b64> [--client-data-json <b64>] [--purpose group:admins]
 
 # Audit log
-dds audit list                           # newest first
+dds audit list                           # newest first, 50 entries
 dds audit list --action vouch --limit 50
-dds audit tail [--since <TS>] [--format jsonl|cef|syslog] [--follow-interval 5] [--action <ACT>]
+dds audit tail [--since <TS>] [--format jsonl|cef|syslog] [--follow-interval 5] [--action <ACT>] [--state-file FILE]
+                                         # --state-file: continues where it stopped after a restart
 dds audit verify                         # walk + verify the chain
 dds audit export --since 0 --out audit.jsonl \
     [--until <TS>] [--format jsonl|cef|syslog] [--action <ACT>]  # one-shot range dump
@@ -243,9 +256,11 @@ dds platform macos   applied   --from-file report.json
 dds platform linux   policies  --device-urn ...
 dds platform linux   software  --device-urn ...
 dds platform linux   applied   --from-file report.json
+dds platform devices                     # registered devices
+dds platform bind-device --device-urn URN --uid 998    # Windows: --sid S-1-5-...
 
 # Credential Provider helpers
-dds cp enrolled-users [--device-urn ...]
+dds cp enrolled-users [--all]            # people and whether they may sign in
 dds cp session-challenge                 # GET /v1/session/challenge — returns challenge_id + challenge_b64url + expires_at
 dds cp session-assert --credential-id ... --challenge-id ... --authenticator-data ... \
     --client-data-hash ... --signature ... [--client-data-json ...] \
@@ -253,8 +268,7 @@ dds cp session-assert --credential-id ... --challenge-id ... --authenticator-dat
 
 # Debugging
 dds debug ping                           # reachability check
-dds debug stats                          # pretty-printed NodeStatus
-dds debug config ./config.toml           # offline TOML validation
+dds debug confirm-replication --jti ID   # does another machine have this change?
 dds debug node-info                      # GET /v1/node/info — URN, Ed25519 pubkey, peer ID, admin-setup gate
 
 # Operational snapshots (observability-plan.md Phase F)
@@ -268,7 +282,8 @@ dds pq status                            # hybrid KEM pubkey, epoch_id, peer cov
 dds pq list-pubkeys                      # per-peer KEM pubkey hashes (100% = enc-v3 ready)
 dds pq rotate                            # manual epoch-key rotation (admin-gated)
 
-# Air-gapped sync (USB stick / courier)
+# Air-gapped sync (USB stick / courier). The node must be stopped; export
+# needs the domain key.
 dds --data-dir ./node-a export --out sync.ddsdump   # package tokens + CRDT ops + revocations
 dds --data-dir ./node-b import --in  sync.ddsdump   # idempotent merge into sibling node
 dds --data-dir ./node-b import --in  sync.ddsdump --dry-run   # preview only
@@ -276,6 +291,18 @@ dds --data-dir ./node-b import --in  sync.ddsdump --allow-unsigned  # M-16: migr
 dds --data-dir ./node-a export --out sync.ddsdump \
     --encrypt-to <hex-kem-pubkey>        # Z-5: encrypt for a specific recipient
 ```
+
+### Security keys (`dds-fido2`)
+
+```bash
+dds-fido2 new-user --label alice --display-name "Alice Smith"          # register a person
+dds-fido2 vouch --subject-urn URN --purpose dds:session                # approve
+dds-fido2 revoke-vouch --subject-urn URN [--purpose dds:session]       # take approvals back
+dds-fido2 list-admins                                                  # admin keys saved on this machine
+```
+
+The packages for macOS and Linux also install menus: `dds-domain`,
+`dds-user`, `dds-account` and `dds-status`. Windows has the DDS Console.
 
 ### HTTP API (`dds-node`)
 
@@ -286,8 +313,8 @@ reads:
 
 | `api_addr` | Transport | Peer auth |
 |---|---|---|
-| `127.0.0.1:5551` | loopback TCP (Linux/macOS dev default) | none |
-| `unix:/var/run/dds/api.sock` | Unix domain socket | `SO_PEERCRED` / `getpeereid` |
+| `127.0.0.1:5551` | loopback TCP (when `api_addr` is not set) | none; admin endpoints are refused unless `trust_loopback_tcp_admin = true` |
+| `unix:/var/lib/dds/dds.sock` | Unix domain socket (Linux package; macOS: `unix:/Library/Application Support/DDS/dds.sock`) | `SO_PEERCRED` / `getpeereid` |
 | `pipe:dds-api` | Windows named pipe (`\\.\pipe\dds-api`); **Windows MSI default since A-2 (2026-04-25)** | primary user SID |
 
 When `network.api_auth.node_hmac_secret_path` is set, every response
@@ -304,13 +331,22 @@ this secret; locally, run
 | `GET` | `/v1/enrolled-users` | List enrolled users (admin-gated); optional query param: `device_urn=<URN>` |
 | `GET` | `/v1/admin/challenge` | Fresh FIDO2 challenge for admin ceremony (admin-gated) |
 | `POST` | `/v1/admin/setup` | One-time bootstrap: create first trusted root (admin-gated) |
+| `POST` | `/v1/admin/request` | Register another administrator on this machine; no rights until an admin approves it (admin-gated) |
+| `POST` | `/v1/admin/renew` | An administrator renews their own registration for a year, with their security key (admin-gated) |
 | `POST` | `/v1/admin/vouch` | Issue vouch token for a subject (admin-gated) |
+| `POST` | `/v1/admin/revoke-vouch` | Take back this admin's approvals of a subject (admin-gated) |
+| `GET` | `/v1/admin/roots` | List the trusted admins (admin-gated) |
+| `POST` | `/v1/admin/device-binding` | Bind a device to a local account (admin-gated) |
 | `GET` | `/v1/session/challenge` | Fresh single-use session challenge |
 | `POST` | `/v1/session/assert` | Issue session from FIDO2 assertion |
-| `POST` | `/v1/policy/evaluate` | Offline policy evaluation |
+| `POST` | `/v1/policy/evaluate` | Offline policy evaluation (admin-gated) |
+| `POST` | `/v1/policy/publish` | Check, sign and publish a policy or software assignment (admin-gated) |
+| `GET` | `/v1/policy/current` | Live revision of a policy; query params: `platform`, `policy_id` (admin-gated) |
+| `GET` | `/v1/policy/publisher-status` | May this node publish; query param: `platform` (admin-gated) |
+| `POST` | `/v1/policy/publisher-init` | Make this node known, so that an admin can allow it to publish (admin-gated) |
 | `GET` | `/v1/status` | Node diagnostics (peers, DAG, trust) |
 | `GET` | `/v1/node/info` | Node pubkey + peer id (for agent pinning) |
-| `GET` | `/v1/audit/entries` | Signed audit-log slice (admin-gated); query params: `since=<unix-ts>`, `action=<act>`, `limit=<n>` |
+| `GET` | `/v1/audit/entries` | Signed audit-log slice (admin-gated); query params: `since=<unix-ts>`, `action=<act>`, `limit=<n>` (max 5000; without `limit` and `after` the whole log), `after=<chain_hash_hex>` |
 | `POST` | `/v1/pq/rotate` | Rotate PQ epoch key (admin-gated) |
 | `GET` | `/v1/windows/policies` | Windows policy documents for this device; query param: `device_urn=<URN>` |
 | `GET` | `/v1/windows/software` | Windows software assignments for this device; query param: `device_urn=<URN>` |

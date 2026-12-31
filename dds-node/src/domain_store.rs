@@ -23,6 +23,10 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+use crate::config::io_reason;
+
+pub mod unlock;
+
 pub const DOMAIN_PASSPHRASE_ENV: &str = "DDS_DOMAIN_PASSPHRASE";
 
 // AUDIT-2026-06-11 #26: the domain root key is the most sensitive key
@@ -149,17 +153,30 @@ pub enum DomainStoreError {
     Format(String),
     Crypto(String),
     Domain(String),
+    /// The key file is passphrase-protected and no passphrase was given.
+    PassphraseNotSet,
+    /// Decryption failed: wrong passphrase or damaged file; the cipher
+    /// cannot tell which.
+    WrongPassphrase,
 }
 
 impl std::fmt::Display for DomainStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DomainStoreError::Io(e) => write!(f, "io: {e}"),
-            DomainStoreError::Cbor(e) => write!(f, "cbor: {e}"),
-            DomainStoreError::Toml(e) => write!(f, "toml: {e}"),
-            DomainStoreError::Format(e) => write!(f, "format: {e}"),
-            DomainStoreError::Crypto(e) => write!(f, "crypto: {e}"),
-            DomainStoreError::Domain(e) => write!(f, "domain: {e}"),
+            DomainStoreError::Io(e)
+            | DomainStoreError::Toml(e)
+            | DomainStoreError::Crypto(e)
+            | DomainStoreError::Domain(e) => write!(f, "{e}"),
+            // The inner text is a decoder dump; it helps nobody at a prompt.
+            DomainStoreError::Cbor(_) => write!(f, "the file is damaged or incomplete"),
+            DomainStoreError::Format(e) => write!(f, "the file is damaged ({e})"),
+            DomainStoreError::PassphraseNotSet => write!(
+                f,
+                "The domain key is protected by a passphrase, but {DOMAIN_PASSPHRASE_ENV} is not set."
+            ),
+            DomainStoreError::WrongPassphrase => {
+                write!(f, "Wrong passphrase, or the domain key file is damaged.")
+            }
         }
     }
 }
@@ -237,10 +254,11 @@ impl DomainFile {
 }
 
 pub fn save_domain_file(path: &Path, domain: &Domain) -> Result<(), DomainStoreError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| DomainStoreError::Io(e.to_string()))?;
+    // The file is public. Only a directory made here gets the owner-only
+    // mode; an existing one keeps the mode its owner chose.
+    if create_parent_dir(path)? {
+        tighten_parent_dir_perms(path);
     }
-    tighten_parent_dir_perms(path);
     let f = DomainFile::from_domain(domain);
     let s = toml::to_string_pretty(&f).map_err(|e| DomainStoreError::Toml(e.to_string()))?;
     atomic_write_owner_only(path, s.as_bytes())?;
@@ -248,15 +266,24 @@ pub fn save_domain_file(path: &Path, domain: &Domain) -> Result<(), DomainStoreE
 }
 
 pub fn load_domain_file(path: &Path) -> Result<Domain, DomainStoreError> {
-    let s = std::fs::read_to_string(path).map_err(|e| DomainStoreError::Io(e.to_string()))?;
-    let f: DomainFile = toml::from_str(&s).map_err(|e| DomainStoreError::Toml(e.to_string()))?;
-    f.into_domain()
+    let s = read_error_with_path(path, std::fs::read_to_string(path))?;
+    let f: DomainFile = toml::from_str(&s).map_err(|e| {
+        DomainStoreError::Toml(format!(
+            "Cannot read {}: {}",
+            path.display(),
+            crate::config::toml_reason(&s, &e)
+        ))
+    })?;
+    f.into_domain().map_err(|e| {
+        DomainStoreError::Domain(format!(
+            "{} is not a usable domain file: {e}",
+            path.display()
+        ))
+    })
 }
 
 pub fn save_domain_key(path: &Path, key: &DomainKey) -> Result<(), DomainStoreError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| DomainStoreError::Io(e.to_string()))?;
-    }
+    create_parent_dir(path)?;
     tighten_parent_dir_perms(path);
     let secret = key.signing_key.to_bytes();
     let name = key.name.clone();
@@ -501,16 +528,50 @@ fn set_owner_only_permissions(path: &Path) {
 /// is the protected DACL applied by the MSI custom action
 /// `CA_RestrictDataDirAcl` and the per-file DACL via
 /// [`crate::file_acl::restrict_to_owner`], so this helper is a no-op.
+///
+/// A shared directory (sticky bit set, like `/tmp`) is left alone: closing
+/// it would break every other program on the machine, and the file itself
+/// is owner-only either way.
 fn tighten_parent_dir_perms(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        let shared = std::fs::metadata(parent)
+            .map(|m| m.permissions().mode() & 0o1000 != 0)
+            .unwrap_or(false);
+        if !shared {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = path;
     }
+}
+
+/// Create the directory a file goes into. Returns true when it did not
+/// exist before.
+fn create_parent_dir(path: &Path) -> Result<bool, DomainStoreError> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(false);
+    };
+    if parent.is_dir() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(parent).map_err(|e| {
+        DomainStoreError::Io(format!(
+            "Cannot create {}: {}",
+            parent.display(),
+            io_reason(&e)
+        ))
+    })?;
+    Ok(true)
+}
+
+fn read_error_with_path<T>(path: &Path, r: std::io::Result<T>) -> Result<T, DomainStoreError> {
+    r.map_err(|e| {
+        DomainStoreError::Io(format!("Cannot read {}: {}", path.display(), io_reason(&e)))
+    })
 }
 
 /// L-3 (security review): atomic write — `tempfile::NamedTempFile` in
@@ -524,30 +585,104 @@ fn tighten_parent_dir_perms(path: &Path) {
 /// `save_domain_key`, `save_admission_cert`,
 /// `save_domain_key_fido2`) which previously used a non-atomic
 /// `std::fs::write`.
-fn atomic_write_owner_only(path: &Path, buf: &[u8]) -> Result<(), DomainStoreError> {
+pub(crate) fn atomic_write_owner_only(path: &Path, buf: &[u8]) -> Result<(), DomainStoreError> {
+    let cannot_write = |e: std::io::Error| {
+        DomainStoreError::Io(format!(
+            "Cannot write {}: {}",
+            path.display(),
+            io_reason(&e)
+        ))
+    };
     let parent = path
         .parent()
-        .ok_or_else(|| DomainStoreError::Io("path has no parent".into()))?;
-    let tmp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| DomainStoreError::Io(format!("tempfile: {e}")))?;
-    std::fs::write(tmp.path(), buf)
-        .map_err(|e| DomainStoreError::Io(format!("tempfile write: {e}")))?;
+        .ok_or_else(|| DomainStoreError::Io(format!("{} is not a file name", path.display())))?;
+    let tmp = tempfile::NamedTempFile::new_in(parent).map_err(cannot_write)?;
+    std::fs::write(tmp.path(), buf).map_err(cannot_write)?;
     set_owner_only_permissions(tmp.path());
-    tmp.persist(path)
-        .map_err(|e| DomainStoreError::Io(format!("rename: {e}")))?;
+    tmp.persist(path).map_err(|e| cannot_write(e.error))?;
     set_owner_only_permissions(path);
     Ok(())
 }
 
 pub fn load_domain_key(path: &Path) -> Result<DomainKey, DomainStoreError> {
-    let bytes = std::fs::read(path).map_err(|e| DomainStoreError::Io(e.to_string()))?;
+    let bytes = read_domain_key_file(path)?;
     load_domain_key_from_bytes(&bytes)
+}
+
+/// The raw content of a domain key file, for [`unlock::unlock_domain_key`].
+pub fn read_domain_key_file(path: &Path) -> Result<Vec<u8>, DomainStoreError> {
+    read_error_with_path(path, std::fs::read(path))
 }
 
 /// Load a domain key from raw CBOR bytes (already in memory).
 /// Used by the provisioning flow to decrypt a domain key embedded
 /// in a provision bundle without writing it to disk first.
+///
+/// Takes the passphrase from the environment only. Commands run by a
+/// person use [`unlock::unlock_domain_key`], which can ask.
 pub fn load_domain_key_from_bytes(bytes: &[u8]) -> Result<DomainKey, DomainStoreError> {
+    let pass = std::env::var(DOMAIN_PASSPHRASE_ENV)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(zeroize::Zeroizing::new);
+    open_domain_key(
+        bytes,
+        pass.as_deref().map(String::as_str),
+        &unlock::Terminal,
+    )
+}
+
+/// What stands between a copy of a domain key file and the signing key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyProtection {
+    /// Whoever has the file has the domain.
+    None,
+    Passphrase,
+    SecurityKey,
+}
+
+/// Read only the version of a domain key, to know what has to be asked for
+/// before trying to open it.
+pub fn key_protection(bytes: &[u8]) -> Result<KeyProtection, DomainStoreError> {
+    let value: CborValue =
+        ciborium::from_reader(bytes).map_err(|e| DomainStoreError::Cbor(e.to_string()))?;
+    let version = value
+        .as_map()
+        .ok_or_else(|| DomainStoreError::Format("not a map".into()))?
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("v"))
+        .and_then(|(_, v)| v.as_integer())
+        .and_then(|i| u8::try_from(i).ok());
+    match version {
+        Some(VERSION_PLAIN | VERSION_PLAIN_HYBRID) => Ok(KeyProtection::None),
+        Some(VERSION_ENCRYPTED | VERSION_ENCRYPTED_HYBRID) => Ok(KeyProtection::Passphrase),
+        Some(VERSION_FIDO2) => Ok(KeyProtection::SecurityKey),
+        other => Err(DomainStoreError::Format(format!(
+            "unknown version {other:?}"
+        ))),
+    }
+}
+
+/// True when this program can talk to security keys at all.
+pub const SECURITY_KEY_SUPPORT: bool = cfg!(feature = "fido2");
+
+fn require_security_key_support() -> Result<(), DomainStoreError> {
+    if SECURITY_KEY_SUPPORT {
+        return Ok(());
+    }
+    Err(DomainStoreError::Crypto(
+        "The domain key is protected by a security key, but this program was built \
+         without security key support. Use the official package."
+            .into(),
+    ))
+}
+
+#[cfg_attr(not(feature = "fido2"), allow(unused_variables))]
+fn open_domain_key(
+    bytes: &[u8],
+    passphrase: Option<&str>,
+    operator: &dyn unlock::Operator,
+) -> Result<DomainKey, DomainStoreError> {
     let value: CborValue =
         ciborium::from_reader(bytes).map_err(|e| DomainStoreError::Cbor(e.to_string()))?;
     let map = value
@@ -625,11 +760,7 @@ pub fn load_domain_key_from_bytes(bytes: &[u8]) -> Result<DomainKey, DomainStore
                 .map_err(|e| DomainStoreError::Crypto(e.to_string()));
         }
         Some(v) if v == VERSION_ENCRYPTED_HYBRID as i64 => {
-            let pass = std::env::var(DOMAIN_PASSPHRASE_ENV).map_err(|_| {
-                DomainStoreError::Crypto(format!(
-                    "hybrid domain key encrypted but {DOMAIN_PASSPHRASE_ENV} not set"
-                ))
-            })?;
+            let pass = passphrase.ok_or(DomainStoreError::PassphraseNotSet)?;
             let salt = salt.ok_or_else(|| DomainStoreError::Format("missing salt".into()))?;
             let nonce = nonce.ok_or_else(|| DomainStoreError::Format("missing nonce".into()))?;
             let blob = blob_field.ok_or_else(|| DomainStoreError::Format("missing blob".into()))?;
@@ -637,7 +768,7 @@ pub fn load_domain_key_from_bytes(bytes: &[u8]) -> Result<DomainKey, DomainStore
             let cipher = ChaCha20Poly1305::new(Key::from_slice(&k));
             let mut pt = cipher
                 .decrypt(Nonce::from_slice(&nonce), blob.as_ref())
-                .map_err(|e| DomainStoreError::Crypto(format!("decrypt: {e}")))?;
+                .map_err(|_| DomainStoreError::WrongPassphrase)?;
             k.zeroize();
             let inner: HybridKeyMaterial = ciborium::from_reader(&pt[..])
                 .map_err(|e| DomainStoreError::Cbor(format!("inner: {e}")))?;
@@ -668,18 +799,14 @@ pub fn load_domain_key_from_bytes(bytes: &[u8]) -> Result<DomainKey, DomainStore
             k
         }
         Some(v) if v == VERSION_ENCRYPTED as i64 => {
-            let pass = std::env::var(DOMAIN_PASSPHRASE_ENV).map_err(|_| {
-                DomainStoreError::Crypto(format!(
-                    "domain key encrypted but {DOMAIN_PASSPHRASE_ENV} not set"
-                ))
-            })?;
+            let pass = passphrase.ok_or(DomainStoreError::PassphraseNotSet)?;
             let salt = salt.ok_or_else(|| DomainStoreError::Format("missing salt".into()))?;
             let nonce = nonce.ok_or_else(|| DomainStoreError::Format("missing nonce".into()))?;
             let mut k = derive_key(pass.as_bytes(), &salt, kdf_params)?;
             let cipher = ChaCha20Poly1305::new(Key::from_slice(&k));
             let pt = cipher
                 .decrypt(Nonce::from_slice(&nonce), key_field.as_ref())
-                .map_err(|e| DomainStoreError::Crypto(format!("decrypt: {e}")))?;
+                .map_err(|_| DomainStoreError::WrongPassphrase)?;
             k.zeroize();
             if pt.len() != 32 {
                 return Err(DomainStoreError::Format(
@@ -715,8 +842,21 @@ pub fn load_domain_key_from_bytes(bytes: &[u8]) -> Result<DomainKey, DomainStore
             let salt = salt.ok_or_else(|| DomainStoreError::Format("missing salt".into()))?;
             let nonce = nonce.ok_or_else(|| DomainStoreError::Format("missing nonce".into()))?;
 
-            tracing::info!("Domain key is FIDO2-protected — touch your key to unlock");
-            let hmac_key = fido2_hmac_secret(&cred_id, &hmac_salt)?;
+            // Absent in files written before the field existed; those are
+            // opened with exactly the request that made them.
+            let recorded_check = map.iter().find_map(|(k, v)| {
+                (k.as_text() == Some(USER_CHECK_FIELD))
+                    .then(|| v.as_text().map(str::to_string))
+                    .flatten()
+            });
+            let device = open_security_key()?;
+            let pin = security_key_pin(&device, recorded_check.as_deref(), operator)?;
+            let hmac_key = fido2_hmac_secret(
+                &device,
+                &cred_id,
+                &hmac_salt,
+                pin.as_deref().map(String::as_str),
+            )?;
             // AUDIT-2026-06-11 #26: the FIDO2 hmac-secret output is already
             // a 32-byte high-entropy key, so Argon2 params are not a
             // weakness here; we keep this path on V2-equivalent params via
@@ -726,7 +866,13 @@ pub fn load_domain_key_from_bytes(bytes: &[u8]) -> Result<DomainKey, DomainStore
             let cipher = ChaCha20Poly1305::new(Key::from_slice(&k));
             let pt = cipher
                 .decrypt(Nonce::from_slice(&nonce), key_field.as_ref())
-                .map_err(|e| DomainStoreError::Crypto(format!("decrypt: {e}")))?;
+                .map_err(|_| {
+                    DomainStoreError::Crypto(
+                        "This security key did not open the domain key. \
+                         Use the security key that was used when the domain was created."
+                            .into(),
+                    )
+                })?;
             k.zeroize();
             if pt.len() != 32 {
                 return Err(DomainStoreError::Format(
@@ -739,10 +885,8 @@ pub fn load_domain_key_from_bytes(bytes: &[u8]) -> Result<DomainKey, DomainStore
         }
         #[cfg(not(feature = "fido2"))]
         Some(v) if v == VERSION_FIDO2 as i64 => {
-            return Err(DomainStoreError::Crypto(
-                "domain key is FIDO2-protected but dds-node was built without --features fido2"
-                    .into(),
-            ));
+            require_security_key_support()?;
+            unreachable!("built without the fido2 feature");
         }
         other => {
             return Err(DomainStoreError::Format(format!(
@@ -754,10 +898,10 @@ pub fn load_domain_key_from_bytes(bytes: &[u8]) -> Result<DomainKey, DomainStore
 }
 
 pub fn save_admission_cert(path: &Path, cert: &AdmissionCert) -> Result<(), DomainStoreError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| DomainStoreError::Io(e.to_string()))?;
-    }
-    tighten_parent_dir_perms(path);
+    // The directory keeps its mode: `admit --out` may point anywhere, even
+    // at /tmp, and the certificate is public. The node's data directory is
+    // already owner-only from the key saves.
+    create_parent_dir(path)?;
     let bytes = cert
         .to_cbor()
         .map_err(|e| DomainStoreError::Cbor(e.to_string()))?;
@@ -765,9 +909,151 @@ pub fn save_admission_cert(path: &Path, cert: &AdmissionCert) -> Result<(), Doma
     Ok(())
 }
 
+/// A certificate time as a date, e.g. `2027-12-30` (UTC).
+pub fn utc_date(unix: u64) -> String {
+    // Days to civil date, Howard Hinnant's algorithm; avoids a date crate
+    // for one line of output.
+    let z = (unix / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 pub fn load_admission_cert(path: &Path) -> Result<AdmissionCert, DomainStoreError> {
-    let bytes = std::fs::read(path).map_err(|e| DomainStoreError::Io(e.to_string()))?;
+    let bytes = read_error_with_path(path, std::fs::read(path))?;
     AdmissionCert::from_cbor(&bytes).map_err(|e| DomainStoreError::Cbor(e.to_string()))
+}
+
+/// Additive field of the v3 file: how the security key checked the person
+/// when the domain was created. The secret the key returns differs with and
+/// without that check, so unlocking has to use the same way.
+#[cfg(feature = "fido2")]
+const USER_CHECK_FIELD: &str = "user_check";
+#[cfg(any(feature = "fido2", test))]
+const USER_CHECK_PIN: &str = "pin";
+/// The key's own check (fingerprint), or none: the request DDS always sent.
+#[cfg(any(feature = "fido2", test))]
+const USER_CHECK_KEY: &str = "key";
+
+/// Decide whether the security key's PIN has to be asked for.
+///
+/// `options` is what the key reports about itself; `recorded` is
+/// [`USER_CHECK_FIELD`] of the file being opened, `None` for a new domain
+/// and for files from before the field existed.
+///
+/// A PIN is asked for only where the request without one is refused by the
+/// key: it has a PIN and cannot check the person by itself. A file made
+/// with a PIN also keeps using it after a fingerprint was added later.
+#[cfg(any(feature = "fido2", test))]
+fn needs_pin(options: &[(String, bool)], recorded: Option<&str>) -> bool {
+    let reports = |name: &str| options.iter().any(|(k, on)| k == name && *on);
+    reports("clientPin") && (!reports("uv") || recorded == Some(USER_CHECK_PIN))
+}
+
+/// Turn a security key error into a sentence. The library reports CTAP
+/// codes such as `0x31 CTAP2_ERR_PIN_INVALID PIN Invalid.`
+#[cfg(any(feature = "fido2", test))]
+fn security_key_message(err: &str) -> String {
+    let has = |name: &str| err.contains(name);
+    if has("PIN_INVALID") || has("PIN_AUTH_INVALID") {
+        "Wrong security key PIN. Run the command again. \
+         The key locks itself after too many wrong attempts."
+            .into()
+    } else if has("PIN_AUTH_BLOCKED") {
+        "The security key refuses more PIN attempts for now. \
+         Unplug it, plug it in again, and run the command again."
+            .into()
+    } else if has("PIN_BLOCKED") {
+        "The security key is locked because of too many wrong PINs. \
+         It has to be reset with the maker's tool, which erases everything on it."
+            .into()
+    } else if has("ACTION_TIMEOUT") || has("KEEPALIVE_CANCEL") {
+        "The security key was not touched in time. \
+         Run the command again and touch the key when it blinks."
+            .into()
+    } else if has("NO_CREDENTIALS") || has("INVALID_CREDENTIAL") {
+        "This is not the security key that protects this domain. \
+         Insert the right one and run the command again."
+            .into()
+    } else if has("UNSUPPORTED_OPTION") || has("INVALID_OPTION") || has("PIN_NOT_SET") {
+        "This security key cannot confirm who is using it. \
+         Set a PIN or a fingerprint on it first, then run the command again."
+            .into()
+    } else if has("Multiple FIDO") {
+        "More than one security key is connected. \
+         Leave only the one for this domain and run the command again."
+            .into()
+    } else if has("device not found") {
+        "No security key found. Insert it and run the command again.".into()
+    } else {
+        let code = err
+            .split_whitespace()
+            .find(|w| w.starts_with("0x") || w.starts_with("CTAP"))
+            .unwrap_or("no code");
+        format!("The security key reported an error. Try again, or use another key. ({code})")
+    }
+}
+
+#[cfg(feature = "fido2")]
+fn security_key_error(e: impl std::fmt::Display) -> DomainStoreError {
+    let text = e.to_string();
+    tracing::debug!("security key: {text}");
+    DomainStoreError::Crypto(security_key_message(&text))
+}
+
+#[cfg(feature = "fido2")]
+fn open_security_key() -> Result<ctap_hid_fido2::FidoKeyHid, DomainStoreError> {
+    ctap_hid_fido2::FidoKeyHidFactory::create(&ctap_hid_fido2::Cfg::init())
+        .map_err(security_key_error)
+}
+
+/// Ask for the key's PIN if [`needs_pin`] says so. `None` means the request
+/// DDS always sent works for this key.
+#[cfg(feature = "fido2")]
+fn security_key_pin(
+    device: &ctap_hid_fido2::FidoKeyHid,
+    recorded: Option<&str>,
+    operator: &dyn unlock::Operator,
+) -> Result<Option<zeroize::Zeroizing<String>>, DomainStoreError> {
+    let info = device.get_info().map_err(security_key_error)?;
+    if !needs_pin(&info.options, recorded) {
+        return Ok(None);
+    }
+    if !operator.is_interactive() {
+        return Err(DomainStoreError::Crypto(
+            "This security key asks for its PIN. Run the command in a terminal.".into(),
+        ));
+    }
+    operator
+        .secret("Security key PIN: ")
+        .map(|p| Some(zeroize::Zeroizing::new(p)))
+        .map_err(|_| DomainStoreError::Crypto("No PIN was entered.".into()))
+}
+
+/// The request that creates the credential protecting the domain key.
+///
+/// `hmac-secret` has to be asked for here: many keys derive that secret
+/// only at creation, and then fail at the first unlock without it.
+#[cfg(feature = "fido2")]
+fn make_credential_request<'a>(
+    challenge: &[u8],
+    pin: Option<&'a str>,
+) -> ctap_hid_fido2::fidokey::make_credential::MakeCredentialArgs<'a> {
+    use ctap_hid_fido2::fidokey::{
+        MakeCredentialArgsBuilder, make_credential::make_credential_params::Extension,
+    };
+    let mut request = MakeCredentialArgsBuilder::new("dds-domain-key", challenge)
+        .extensions(&[Extension::HmacSecret(Some(true))]);
+    if let Some(pin) = pin {
+        request = request.pin(pin);
+    }
+    request.build()
 }
 
 /// Save the domain key encrypted with FIDO2 hmac-secret (version 3).
@@ -778,30 +1064,36 @@ pub fn load_admission_cert(path: &Path) -> Result<AdmissionCert, DomainStoreErro
 ///
 /// No passphrase needed — touch the FIDO2 key to create/decrypt.
 #[cfg(feature = "fido2")]
-pub fn save_domain_key_fido2(path: &Path, key: &DomainKey) -> Result<Vec<u8>, DomainStoreError> {
-    use ctap_hid_fido2::{Cfg, FidoKeyHidFactory, fidokey::MakeCredentialArgsBuilder, verifier};
+pub fn save_domain_key_fido2(
+    path: &Path,
+    key: &DomainKey,
+    operator: &dyn unlock::Operator,
+) -> Result<Vec<u8>, DomainStoreError> {
+    use ctap_hid_fido2::verifier;
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| DomainStoreError::Io(e.to_string()))?;
-    }
+    create_parent_dir(path)?;
     tighten_parent_dir_perms(path);
 
-    tracing::info!("Creating FIDO2 credential to protect domain key...");
-    tracing::info!(">>> TOUCH YOUR FIDO2 KEY <<<");
+    let device = open_security_key()?;
+    let pin = security_key_pin(&device, None, operator)?;
+    let pin = pin.as_deref().map(String::as_str);
+    let user_check = if pin.is_some() {
+        USER_CHECK_PIN
+    } else {
+        USER_CHECK_KEY
+    };
 
-    let device = FidoKeyHidFactory::create(&Cfg::init())
-        .map_err(|e| DomainStoreError::Crypto(format!("FIDO2 device: {e}")))?;
-
+    operator.say("Touch your security key now (1 of 2).");
     let challenge = verifier::create_challenge();
-    let args = MakeCredentialArgsBuilder::new("dds-domain-key", &challenge).build();
     let attestation = device
-        .make_credential_with_args(&args)
-        .map_err(|e| DomainStoreError::Crypto(format!("makeCredential: {e}")))?;
+        .make_credential_with_args(&make_credential_request(&challenge, pin))
+        .map_err(security_key_error)?;
 
     let verify_result = verifier::verify_attestation("dds-domain-key", &challenge, &attestation);
     if !verify_result.is_success {
         return Err(DomainStoreError::Crypto(
-            "FIDO2 attestation verification failed".into(),
+            "The security key's answer could not be verified. Try again, or use another key."
+                .into(),
         ));
     }
     let credential_id = verify_result.credential_id;
@@ -811,9 +1103,8 @@ pub fn save_domain_key_fido2(path: &Path, key: &DomainKey) -> Result<Vec<u8>, Do
     OsRng.fill_bytes(&mut hmac_salt);
 
     // Get hmac-secret output: do a getAssertion with the just-created credential
-    tracing::info!("Deriving encryption key via hmac-secret...");
-    tracing::info!(">>> TOUCH YOUR FIDO2 KEY AGAIN <<<");
-    let hmac_output = fido2_hmac_secret(&credential_id, &hmac_salt)?;
+    operator.say("Touch it again (2 of 2).");
+    let hmac_output = fido2_hmac_secret(&device, &credential_id, &hmac_salt, pin)?;
 
     // Encrypt the domain key with hmac-secret-derived key
     let secret = key.signing_key.to_bytes();
@@ -849,6 +1140,10 @@ pub fn save_domain_key_fido2(path: &Path, key: &DomainKey) -> Result<Vec<u8>, Do
             CborValue::Bytes(hmac_salt.to_vec()),
         ),
         (
+            CborValue::Text(USER_CHECK_FIELD.into()),
+            CborValue::Text(user_check.into()),
+        ),
+        (
             CborValue::Text("salt".into()),
             CborValue::Bytes(salt.to_vec()),
         ),
@@ -881,15 +1176,16 @@ pub fn save_domain_key_fido2(path: &Path, key: &DomainKey) -> Result<Vec<u8>, Do
 /// Perform a FIDO2 getAssertion with hmac-secret extension to derive a
 /// deterministic 32-byte key from the authenticator.
 #[cfg(feature = "fido2")]
-fn fido2_hmac_secret(credential_id: &[u8], hmac_salt: &[u8]) -> Result<Vec<u8>, DomainStoreError> {
+fn fido2_hmac_secret(
+    device: &ctap_hid_fido2::FidoKeyHid,
+    credential_id: &[u8],
+    hmac_salt: &[u8],
+    pin: Option<&str>,
+) -> Result<Vec<u8>, DomainStoreError> {
     use ctap_hid_fido2::{
-        Cfg, FidoKeyHidFactory,
         fidokey::{GetAssertionArgsBuilder, get_assertion::Extension},
         verifier,
     };
-
-    let device = FidoKeyHidFactory::create(&Cfg::init())
-        .map_err(|e| DomainStoreError::Crypto(format!("FIDO2 device: {e}")))?;
 
     // Convert salt to fixed [u8; 32]
     let mut salt_arr = [0u8; 32];
@@ -897,19 +1193,19 @@ fn fido2_hmac_secret(credential_id: &[u8], hmac_salt: &[u8]) -> Result<Vec<u8>, 
     salt_arr[..copy_len].copy_from_slice(&hmac_salt[..copy_len]);
 
     let challenge = verifier::create_challenge();
-    let args = GetAssertionArgsBuilder::new("dds-domain-key", &challenge)
+    let mut request = GetAssertionArgsBuilder::new("dds-domain-key", &challenge)
         .credential_id(credential_id)
-        .extensions(&[Extension::HmacSecret(Some(salt_arr))])
-        .build();
-
-    tracing::info!(">>> TOUCH YOUR FIDO2 KEY TO UNLOCK DOMAIN KEY <<<");
+        .extensions(&[Extension::HmacSecret(Some(salt_arr))]);
+    if let Some(pin) = pin {
+        request = request.pin(pin);
+    }
 
     let assertions = device
-        .get_assertion_with_args(&args)
-        .map_err(|e| DomainStoreError::Crypto(format!("getAssertion: {e}")))?;
+        .get_assertion_with_args(&request.build())
+        .map_err(security_key_error)?;
 
     if assertions.is_empty() {
-        return Err(DomainStoreError::Crypto("no assertion returned".into()));
+        return Err(security_key_error("empty answer"));
     }
 
     // Extract hmac-secret output from extensions
@@ -920,7 +1216,9 @@ fn fido2_hmac_secret(credential_id: &[u8], hmac_salt: &[u8]) -> Result<Vec<u8>, 
     }
 
     Err(DomainStoreError::Crypto(
-        "authenticator did not return hmac-secret output".into(),
+        "This security key cannot protect a domain key: it does not support the \
+         \"hmac-secret\" feature. Use another security key or a passphrase."
+            .into(),
     ))
 }
 
@@ -955,6 +1253,170 @@ mod tests {
         save_domain_file(&path, &domain).unwrap();
         let loaded = load_domain_file(&path).unwrap();
         assert_eq!(loaded, domain);
+    }
+
+    fn key_reports(options: &[(&str, bool)]) -> Vec<(String, bool)> {
+        options.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    /// The PIN is asked for only where the request without one fails, so
+    /// keys and files that work today keep working without a new question.
+    #[test]
+    fn security_key_pin_is_asked_for_only_when_the_key_needs_it() {
+        let pin_only = key_reports(&[("rk", true), ("clientPin", true)]);
+        let pin_uv_off = key_reports(&[("clientPin", true), ("uv", false)]);
+        let fingerprint = key_reports(&[("clientPin", true), ("uv", true)]);
+        let fingerprint_no_pin = key_reports(&[("uv", true)]);
+        let no_pin_set = key_reports(&[("clientPin", false)]);
+        let nothing = key_reports(&[]);
+
+        // A new domain, and files from before the check was recorded.
+        for (key, expected) in [
+            (&pin_only, true),
+            (&pin_uv_off, true),
+            (&fingerprint, false),
+            (&fingerprint_no_pin, false),
+            (&no_pin_set, false),
+            (&nothing, false),
+        ] {
+            assert_eq!(needs_pin(key, None), expected, "{key:?}");
+            assert_eq!(needs_pin(key, Some(USER_CHECK_KEY)), expected, "{key:?}");
+        }
+        // Made with a PIN, fingerprint added to the key later: still the PIN.
+        assert!(needs_pin(&fingerprint, Some(USER_CHECK_PIN)));
+        assert!(needs_pin(&pin_only, Some(USER_CHECK_PIN)));
+        assert!(!needs_pin(&no_pin_set, Some(USER_CHECK_PIN)));
+    }
+
+    #[cfg(feature = "fido2")]
+    #[test]
+    fn new_domain_credential_asks_for_hmac_secret() {
+        use ctap_hid_fido2::fidokey::make_credential::make_credential_params::Extension;
+        let without_pin = make_credential_request(b"challenge", None);
+        assert!(matches!(
+            without_pin.extensions.as_deref(),
+            Some([Extension::HmacSecret(Some(true))])
+        ));
+        assert_eq!(without_pin.uv, Some(true), "the request DDS always sent");
+        assert_eq!(without_pin.pin, None);
+
+        let with_pin = make_credential_request(b"challenge", Some("1234"));
+        assert!(with_pin.extensions.is_some());
+        assert_eq!(with_pin.pin, Some("1234"));
+        assert_eq!(with_pin.uv, None, "uv and a PIN must not be combined");
+    }
+
+    #[test]
+    fn security_key_errors_are_plain_sentences() {
+        for (raw, expected) in [
+            ("FIDO device not found.", "No security key found. Insert it"),
+            ("Multiple FIDO devices found.", "More than one security key"),
+            (
+                "response_status err = 0x31 CTAP2_ERR_PIN_INVALID   PIN Invalid.",
+                "Wrong security key PIN.",
+            ),
+            ("0x32 CTAP2_ERR_PIN_BLOCKED PIN Blocked.", "is locked"),
+            (
+                "0x34 CTAP2_ERR_PIN_AUTH_BLOCKED PIN authentication, pinAuth, blocked.",
+                "Unplug it",
+            ),
+            (
+                "0x2F CTAP2_ERR_USER_ACTION_TIMEOUT   Timeout waiting for user interaction.",
+                "not touched in time",
+            ),
+            (
+                "0x2E CTAP2_ERR_NO_CREDENTIALS    No valid credentials provided.",
+                "not the security key that protects this domain",
+            ),
+            (
+                "0x2B CTAP2_ERR_UNSUPPORTED_OPTION",
+                "Set a PIN or a fingerprint",
+            ),
+            ("0x7F CTAP1_ERR_OTHER Other unspecified error.", "(0x7F)"),
+        ] {
+            let shown = security_key_message(raw);
+            assert!(shown.contains(expected), "{raw} -> {shown}");
+            assert!(!shown.contains("CTAP2_ERR"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn utc_date_is_a_calendar_date() {
+        for (unix, date) in [
+            (0, "1970-01-01"),
+            (951_782_400, "2000-02-29"),
+            (1_798_675_199, "2026-12-30"),
+            (1_798_675_200, "2026-12-31"),
+            (4_107_542_400, "2100-03-01"),
+        ] {
+            assert_eq!(utc_date(unix), date);
+        }
+    }
+
+    #[test]
+    fn key_protection_is_read_without_opening_the_key() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("k.bin");
+        unsafe { std::env::remove_var(DOMAIN_PASSPHRASE_ENV) };
+        for key in [
+            DomainKey::generate("a.test", &mut OsRng),
+            DomainKey::generate_hybrid("a.test", &mut OsRng),
+        ] {
+            save_domain_key(&path, &key).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(key_protection(&bytes).unwrap(), KeyProtection::None);
+        }
+        unsafe { std::env::set_var(DOMAIN_PASSPHRASE_ENV, "p") };
+        save_domain_key(&path, &DomainKey::generate("a.test", &mut OsRng)).unwrap();
+        unsafe { std::env::remove_var(DOMAIN_PASSPHRASE_ENV) };
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(key_protection(&bytes).unwrap(), KeyProtection::Passphrase);
+
+        let mut v3 = Vec::new();
+        ciborium::into_writer(
+            &CborValue::Map(vec![(
+                CborValue::Text("v".into()),
+                CborValue::Integer(VERSION_FIDO2.into()),
+            )]),
+            &mut v3,
+        )
+        .unwrap();
+        assert_eq!(key_protection(&v3).unwrap(), KeyProtection::SecurityKey);
+        assert!(key_protection(b"not cbor at all").is_err());
+    }
+
+    /// `admit --out /tmp/x.cbor` once closed /tmp for everyone else.
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_the_mode_of_directories_that_are_not_ours() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe { std::env::remove_var(DOMAIN_PASSPHRASE_ENV) };
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let set =
+            |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let key = DomainKey::generate("acme.com", &mut OsRng);
+        let dir = TempDir::new().unwrap();
+
+        set(dir.path(), 0o755);
+        let cert = key.issue_admission("peerX".into(), 0, None);
+        save_admission_cert(&dir.path().join("a.cbor"), &cert).unwrap();
+        save_domain_file(&dir.path().join("domain.toml"), &key.domain()).unwrap();
+        assert_eq!(mode(dir.path()), 0o755);
+
+        // A shared directory stays shared even for the secret key; the file
+        // itself is owner-only.
+        set(dir.path(), 0o1777);
+        let key_path = dir.path().join("domain_key.bin");
+        save_domain_key(&key_path, &key).unwrap();
+        assert_eq!(mode(dir.path()), 0o1777);
+        assert_eq!(mode(&key_path) & 0o777, 0o600);
+
+        // A directory made by the save is owner-only.
+        let new_dir = dir.path().join("new");
+        save_domain_file(&new_dir.join("domain.toml"), &key.domain()).unwrap();
+        assert_eq!(mode(&new_dir), 0o700);
     }
 
     #[test]

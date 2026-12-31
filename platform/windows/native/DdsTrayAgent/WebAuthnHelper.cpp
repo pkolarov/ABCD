@@ -99,9 +99,13 @@ static ClientData BuildClientData(
 
 std::string CWebAuthnHelper::FormatWebAuthnError(HRESULT hr)
 {
-    char buf[256];
-    sprintf_s(buf, "WebAuthn error 0x%08lX", (unsigned long)hr);
-    return std::string(buf);
+    const uint32_t code = static_cast<uint32_t>(hr);
+    // The shared text for a cancel offers another way to sign in, which only
+    // makes sense at the logon screen.
+    const dds::UserMsg msg = dds::ClassifyWebAuthnError(code) == dds::WebAuthnOutcome::Cancelled
+                                 ? dds::UserMsg::StepCancelled
+                                 : dds::DescribeWebAuthnError(code);
+    return dds::NarrowUtf8(dds::UserText(msg));
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +209,8 @@ MakeCredentialResult CWebAuthnHelper::MakeCredential(
     if (FAILED(hr) || pAttestation == nullptr)
     {
         result.success = false;
+        result.outcome = SUCCEEDED(hr) ? dds::WebAuthnOutcome::Other
+                                       : dds::ClassifyWebAuthnError(static_cast<uint32_t>(hr));
         result.errorMessage = FormatWebAuthnError(hr);
         FileLog::Writef("WebAuthn.MakeCredential: FAILED hr=0x%08lX\n", (unsigned long)hr);
         return result;
@@ -236,20 +242,26 @@ MakeCredentialResult CWebAuthnHelper::MakeCredential(
 GetAssertionResult CWebAuthnHelper::GetAssertionHmacSecret(
     HWND hwnd,
     const std::string& rpId,
-    const std::vector<uint8_t>& credentialId,
-    const std::vector<uint8_t>& salt,
+    const std::vector<HmacCredential>& credentials,
     const std::string& challengeB64url)
 {
     GetAssertionResult result = {};
 
-    FileLog::Writef("WebAuthn.GetAssertionHmac: rpId='%s' credIdLen=%zu saltLen=%zu serverChallenge=%s\n",
-                    rpId.c_str(), credentialId.size(), salt.size(),
+    FileLog::Writef("WebAuthn.GetAssertionHmac: rpId='%s' credentials=%zu serverChallenge=%s\n",
+                    rpId.c_str(), credentials.size(),
                     challengeB64url.empty() ? "local" : "server");
 
-    if (salt.size() != 32)
+    // A damaged vault entry must not stop the person's other keys.
+    std::vector<const HmacCredential*> offered;
+    for (const auto& c : credentials)
+        if (!c.credentialId.empty() && c.salt.size() == 32)
+            offered.push_back(&c);
+    if (offered.empty())
     {
+        FileLog::Write("WebAuthn.GetAssertionHmac: no credential with a 32-byte salt\n");
         result.success = false;
-        result.errorMessage = "hmac-secret salt must be 32 bytes";
+        result.outcome = dds::WebAuthnOutcome::Other;
+        result.errorMessage = dds::NarrowUtf8(dds::UserText(dds::UserMsg::SignInDataUnreadable));
         return result;
     }
 
@@ -265,32 +277,37 @@ GetAssertionResult CWebAuthnHelper::GetAssertionHmacSecret(
     clientData.pbClientDataJSON = cd.json.data();
     clientData.pwszHashAlgId = WEBAUTHN_HASH_ALGORITHM_SHA_256;
 
-    // Allow-list: only this specific credential
-    WEBAUTHN_CREDENTIAL allowCred = {};
-    allowCred.dwVersion = WEBAUTHN_CREDENTIAL_CURRENT_VERSION;
-    allowCred.cbId = (DWORD)credentialId.size();
-    allowCred.pbId = const_cast<PBYTE>(credentialId.data());
-    allowCred.pwszCredentialType = WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY;
+    // Allow-list and one hmac-secret salt per credential, the same way the
+    // logon path does it, so the output is the same for the same key.
+    // pHmacSecretSaltValues is available from OPTIONS_VERSION_6+, current SDK is v9.
+    const size_t n = offered.size();
+    std::vector<WEBAUTHN_CREDENTIAL>                 allowCred(n);
+    std::vector<WEBAUTHN_HMAC_SECRET_SALT>           hmacSalt(n);
+    std::vector<WEBAUTHN_CRED_WITH_HMAC_SECRET_SALT> credSalt(n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const HmacCredential& c = *offered[i];
+        allowCred[i].dwVersion = WEBAUTHN_CREDENTIAL_CURRENT_VERSION;
+        allowCred[i].cbId = (DWORD)c.credentialId.size();
+        allowCred[i].pbId = const_cast<PBYTE>(c.credentialId.data());
+        allowCred[i].pwszCredentialType = WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY;
+
+        hmacSalt[i].cbFirst = (DWORD)c.salt.size();
+        hmacSalt[i].pbFirst = const_cast<PBYTE>(c.salt.data());
+
+        credSalt[i].cbCredID = (DWORD)c.credentialId.size();
+        credSalt[i].pbCredID = const_cast<PBYTE>(c.credentialId.data());
+        credSalt[i].pHmacSecretSalt = &hmacSalt[i];
+    }
 
     WEBAUTHN_CREDENTIALS allowList = {};
-    allowList.cCredentials = 1;
-    allowList.pCredentials = &allowCred;
-
-    // hmac-secret salt via the dedicated pHmacSecretSaltValues field
-    // (available from OPTIONS_VERSION_6+, current SDK is v9).
-    WEBAUTHN_HMAC_SECRET_SALT hmacSalt = {};
-    hmacSalt.cbFirst = (DWORD)salt.size();
-    hmacSalt.pbFirst = const_cast<PBYTE>(salt.data());
-
-    WEBAUTHN_CRED_WITH_HMAC_SECRET_SALT credSalt = {};
-    credSalt.cbCredID = (DWORD)credentialId.size();
-    credSalt.pbCredID = const_cast<PBYTE>(credentialId.data());
-    credSalt.pHmacSecretSalt = &hmacSalt;
+    allowList.cCredentials = (DWORD)n;
+    allowList.pCredentials = allowCred.data();
 
     WEBAUTHN_HMAC_SECRET_SALT_VALUES saltValues = {};
-    saltValues.pGlobalHmacSalt = &hmacSalt;
-    saltValues.cCredWithHmacSecretSaltList = 1;
-    saltValues.pCredWithHmacSecretSaltList = &credSalt;
+    saltValues.pGlobalHmacSalt = &hmacSalt[0];
+    saltValues.cCredWithHmacSecretSaltList = (DWORD)n;
+    saltValues.pCredWithHmacSecretSaltList = credSalt.data();
 
     // Options
     WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS options = {};
@@ -312,6 +329,8 @@ GetAssertionResult CWebAuthnHelper::GetAssertionHmacSecret(
     if (FAILED(hr) || pAssertion == nullptr)
     {
         result.success = false;
+        result.outcome = SUCCEEDED(hr) ? dds::WebAuthnOutcome::Other
+                                       : dds::ClassifyWebAuthnError(static_cast<uint32_t>(hr));
         result.errorMessage = FormatWebAuthnError(hr);
         FileLog::Writef("WebAuthn.GetAssertionHmac: FAILED hr=0x%08lX\n", (unsigned long)hr);
         return result;
@@ -329,17 +348,23 @@ GetAssertionResult CWebAuthnHelper::GetAssertionHmacSecret(
         pAssertion->Credential.pbId + pAssertion->Credential.cbId);
 
     // Extract hmac-secret output from extensions
-    if (pAssertion->dwVersion >= 2 &&
+    if (pAssertion->dwVersion >= WEBAUTHN_ASSERTION_VERSION_3 &&
         pAssertion->pHmacSecret != nullptr &&
         pAssertion->pHmacSecret->cbFirst >= 32)
     {
         result.hmacSecretOutput.assign(
             pAssertion->pHmacSecret->pbFirst,
             pAssertion->pHmacSecret->pbFirst + 32);
+        SecureZeroMemory(pAssertion->pHmacSecret->pbFirst, 32);
     }
     else
     {
-        FileLog::Write("WebAuthn.GetAssertionHmac: WARNING - no hmac-secret in response\n");
+        FileLog::Write("WebAuthn.GetAssertionHmac: FAILED - no hmac-secret in response\n");
+        WebAuthNFreeAssertion(pAssertion);
+        result.success = false;
+        result.outcome = dds::WebAuthnOutcome::KeyLacksFeature;
+        result.errorMessage = dds::NarrowUtf8(dds::UserText(dds::UserMsg::KeyCannotProtectPassword));
+        return result;
     }
 
     result.success = true;
@@ -414,6 +439,8 @@ GetAssertionResult CWebAuthnHelper::GetAssertionProof(
     if (FAILED(hr) || pAssertion == nullptr)
     {
         result.success = false;
+        result.outcome = SUCCEEDED(hr) ? dds::WebAuthnOutcome::Other
+                                       : dds::ClassifyWebAuthnError(static_cast<uint32_t>(hr));
         result.errorMessage = FormatWebAuthnError(hr);
         FileLog::Writef("WebAuthn.GetAssertionProof: FAILED hr=0x%08lX\n", (unsigned long)hr);
         return result;

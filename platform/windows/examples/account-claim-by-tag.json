@@ -16,8 +16,9 @@
     "",
     "Publish with:",
     "  dds --node-url <socket> policy publish-windows --from-file <this file>",
-    "and bump `version` on every republish — the server does not enforce",
-    "ordering, so a stale version publishes fine and is then ignored."
+    "To publish a changed file again, add --auto-version: it uses the next free",
+    "version number. Without it, raise `version` yourself; a number that is",
+    "already published is refused."
   ],
   "policy_id": "accounts/staff",
   "display_name": "Staff local accounts on every joined Windows machine",

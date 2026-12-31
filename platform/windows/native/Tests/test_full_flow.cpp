@@ -138,7 +138,8 @@ int wmain(int argc, wchar_t* argv[])
     DumpHex("salt", salt.data(), salt.size());
 
     printf("\n[Step 2] GetAssertion #1 (encrypt) — TOUCH YOUR KEY...\n");
-    auto assert1 = CWebAuthnHelper::GetAssertionHmacSecret(hwnd, rpId, makeResult.credentialId, salt);
+    auto assert1 = CWebAuthnHelper::GetAssertionHmacSecret(
+        hwnd, rpId, { HmacCredential{ makeResult.credentialId, salt } });
     if (!assert1.success)
     {
         printf("FAIL: GetAssertion #1: %s\n", assert1.errorMessage.c_str());
@@ -198,14 +199,14 @@ int wmain(int argc, wchar_t* argv[])
         printf("FAIL: No vault entry for SID '%ls'\n", userSid.c_str());
         return 1;
     }
-    const VaultEntry* pEntry = entries[0];
+    const VaultEntry* pEntry = &entries[0];
     printf("  Found entry: credIdLen=%zu saltLen=%zu rpId='%s'\n",
         pEntry->credentialId.size(), pEntry->salt.size(), pEntry->rpId.c_str());
 
     // Step 6: GetAssertion #2 with same credential + salt (simulates CP)
     printf("\n[Step 3] GetAssertion #2 (decrypt) — TOUCH YOUR KEY...\n");
     auto assert2 = CWebAuthnHelper::GetAssertionHmacSecret(
-        hwnd, pEntry->rpId, pEntry->credentialId, pEntry->salt);
+        hwnd, pEntry->rpId, { HmacCredential{ pEntry->credentialId, pEntry->salt } });
     if (!assert2.success)
     {
         printf("FAIL: GetAssertion #2: %s\n", assert2.errorMessage.c_str());

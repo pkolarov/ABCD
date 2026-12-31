@@ -80,6 +80,29 @@ internal sealed class FakeBytesHandler : HttpMessageHandler
 }
 
 /// <summary>
+/// A server that sends the headers and then nothing more, without
+/// closing the connection.
+/// </summary>
+internal sealed class StalledHandler : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+        => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new StalledStream()),
+        });
+
+    private sealed class StalledStream : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+    }
+}
+
+/// <summary>
 /// A non-seekable stream of <paramref name="length"/> arbitrary bytes
 /// (0xAA). Mirrors the shape of an HTTP response body without
 /// allocating the entire buffer up-front, so a test that pretends to
@@ -141,7 +164,20 @@ internal sealed class TrackingAppliedStateStore : IAppliedStateStore
     public AppliedState Load() => new();
     public void Save(AppliedState state) { }
     public bool HasChanged(string targetId, string contentHash) => true;
-    public void RecordApplied(string targetId, string version, string contentHash, string status, bool isSoftware) { }
+    public void RecordApplied(
+        string targetId, string version, string contentHash, string status, bool isSoftware,
+        string? lastError = null) { }
+    public void ForgetMissing(IReadOnlySet<string> currentTargetIds, bool isSoftware) { }
+
+    public bool IsManaged(string category, string key)
+        => GetManagedItems(category).Contains(key, ManagedCategory.ComparerFor(category));
+
+    public void AddManagedItem(string category, string key)
+        => _managed[category] = [.. GetManagedItems(category), key];
+
+    public void RemoveManagedItem(string category, string key)
+        => _managed[category] = [.. GetManagedItems(category)
+            .Where(k => !ManagedCategory.ComparerFor(category).Equals(k, key))];
 
     public IReadOnlySet<string> GetManagedItems(string category)
         => _managed.TryGetValue(category, out var set) ? set : new HashSet<string>();
@@ -164,6 +200,8 @@ internal sealed class TestMacDdsNodeClient : IDdsNodeClient
     public List<ApplicableMacOsPolicy> NextPolicies { get; set; } = [];
     public List<ApplicableSoftware> NextSoftware { get; set; } = [];
     public List<AppliedReport> ReceivedReports { get; } = [];
+    /// <summary>Set to let the node refuse every report.</summary>
+    public Exception? ReportError { get; set; }
 
     public Task<List<ApplicableMacOsPolicy>> GetPoliciesAsync(
         string deviceUrn, CancellationToken ct = default)
@@ -175,6 +213,8 @@ internal sealed class TestMacDdsNodeClient : IDdsNodeClient
 
     public Task ReportAppliedAsync(AppliedReport report, CancellationToken ct = default)
     {
+        if (ReportError is not null)
+            return Task.FromException(ReportError);
         ReceivedReports.Add(report);
         return Task.CompletedTask;
     }

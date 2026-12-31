@@ -34,6 +34,14 @@ public interface ISoftwareOperations
     int InstallExe(string exePath, string silentArgs);
 
     /// <summary>
+    /// The installed product that belongs to a package, or null when it
+    /// is not installed. <paramref name="displayName"/> is the name from
+    /// the assignment; it is used when the package ID is not known to
+    /// Windows, which is the usual case.
+    /// </summary>
+    InstalledProduct? FindProduct(string packageId, string? displayName = null);
+
+    /// <summary>
     /// Check whether a package is installed by looking up its product
     /// code or package ID in the Windows uninstall registry.
     /// </summary>

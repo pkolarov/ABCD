@@ -34,6 +34,11 @@ pub struct NodeConfig {
     #[serde(default)]
     pub bootstrap_admin_urn: Option<String>,
 
+    /// Written by the node: which of the trusted roots an administrator
+    /// promoted. One of these stops being a root when its approval ends.
+    #[serde(default)]
+    pub promoted_roots: Vec<String>,
+
     /// Optional explicit path to the persistent node identity file.
     /// Defaults to `<data_dir>/node_key.bin`. The file is encrypted with
     /// `DDS_NODE_PASSPHRASE` if that environment variable is set.
@@ -67,7 +72,7 @@ pub struct NodeConfig {
     #[serde(default = "default_unanchored_identity_ttl_days")]
     pub unanchored_identity_ttl_days: u64,
 
-    /// **Phase D.6 (supply-chain-plan.md)** — whether this node should
+    /// Whether this node should
     /// attempt to apply inbound `DdsSelfUpdateDocument` tokens. When
     /// `true` (the default), a node that receives a self-update manifest
     /// and decides it is in the target cohort will download and install
@@ -105,14 +110,14 @@ pub struct DomainConfig {
     pub id: String,
     /// Hex-encoded 32-byte Ed25519 public key for the domain.
     pub pubkey: String,
-    /// **Z-1 Phase A** — hex-encoded ML-DSA-65 public key (1,952
+    /// Hex-encoded ML-DSA-65 public key (1,952
     /// bytes ⇒ 3,904 hex chars) when the domain has been rotated to
     /// v2-hybrid. Absent (or empty string) ⇒ legacy Ed25519-only
     /// domain. Once present, the node enforces the hybrid PQ
     /// component on every admission cert and admission revocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_pubkey: Option<String>,
-    /// **Z-1 Phase B.3** — admin-controlled capability tags (e.g.
+    /// Admin-controlled capability tags (e.g.
     /// `["enc-v3"]` to flip the v3 encrypted-gossip gate from "shipped
     /// but disabled" to "publish encrypted + reject plaintext receive").
     /// Defaults to `["enc-v3"]` (PQ-by-default). Operators who need to
@@ -125,8 +130,9 @@ pub struct DomainConfig {
     /// `<data_dir>/admission.cbor`.
     #[serde(default)]
     pub admission_path: Option<PathBuf>,
-    /// Opt-in flag to enable the append-only cryptographic audit log.
-    /// If false (default), nodes discard historical operations once they are applied to the directory CRDTs.
+    /// Whether `audit_log_max_entries` and `audit_log_retention_days` apply
+    /// and the domain's audit topic is subscribed to (nothing is published
+    /// there yet). The node writes its own audit log in either case.
     #[serde(default = "default_false")]
     pub audit_log_enabled: bool,
 
@@ -177,8 +183,8 @@ pub struct DomainConfig {
     #[serde(default)]
     pub require_user_verification_for_account_claim: bool,
 
-    /// FIDO2 AAGUID allow-list (Phase 1 of
-    /// [`docs/fido2-attestation-allowlist.md`](../../docs/fido2-attestation-allowlist.md)).
+    /// FIDO2 AAGUID allow-list, see
+    /// [`docs/fido2-attestation-allowlist.md`](../../docs/fido2-attestation-allowlist.md).
     /// Each entry is a canonical UUID string
     /// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) or a 32-character
     /// hex string identifying an authenticator model the operator
@@ -189,8 +195,8 @@ pub struct DomainConfig {
     #[serde(default)]
     pub fido2_allowed_aaguids: Vec<String>,
 
-    /// FIDO2 attestation trust roots, keyed by AAGUID (Phase 2 of
-    /// `docs/fido2-attestation-allowlist.md`). When an entry exists for
+    /// FIDO2 attestation trust roots, keyed by AAGUID, see
+    /// `docs/fido2-attestation-allowlist.md`. When an entry exists for
     /// the credential's AAGUID, enrollment requires `attStmt.x5c` and
     /// validates the chain against the listed PEM file (any number of
     /// concatenated certs in the file are treated as alternative trust
@@ -202,8 +208,8 @@ pub struct DomainConfig {
     #[serde(default)]
     pub fido2_attestation_roots: Vec<Fido2AttestationRoot>,
 
-    /// **Z-1 Phase B.9** — epoch-key rotation interval in seconds.
-    /// Every node with a Phase-B hybrid KEM keypair rolls a new
+    /// Epoch-key rotation interval in seconds.
+    /// Every node with a hybrid KEM keypair rolls a new
     /// 32-byte AEAD epoch key and re-emits `EpochKeyRelease` to every
     /// admitted peer on this cadence. The default (86400 s = 24 h)
     /// matches the `EPOCH_LIFETIME_SECS` used when minting releases.
@@ -213,7 +219,7 @@ pub struct DomainConfig {
     pub epoch_rotation_secs: u64,
 }
 
-/// A single AAGUID → trust-root binding for Phase 2 of
+/// A single AAGUID → trust-root binding, see
 /// `docs/fido2-attestation-allowlist.md`. Lives at the
 /// `[[domain.fido2_attestation_roots]]` array-of-tables in TOML.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,9 +248,9 @@ pub enum AdmissionKeyBackend {
     /// Ed25519 key stored in `<data_dir>/admission_key.bin` (dev/CI fallback).
     #[default]
     Software,
-    /// ECDSA-P256 key in the macOS system keychain via Apple Secure Enclave (Phase A4).
+    /// ECDSA-P256 key in the macOS system keychain via Apple Secure Enclave.
     SecureEnclave,
-    /// TPM 2.0 resident key on Linux/Windows (Phase A3 — pending).
+    /// TPM 2.0 resident key on Linux/Windows. Not implemented yet.
     Tpm2,
 }
 
@@ -292,7 +298,7 @@ pub struct NetworkConfig {
     #[serde(default = "default_false")]
     pub allow_legacy_v1_tokens: bool,
 
-    /// observability-plan.md Phase C — Prometheus `/metrics` listen
+    /// Prometheus `/metrics` listen
     /// address. When `Some` the node spawns a second axum server
     /// alongside the API listener and answers `GET /metrics` with
     /// the standard Prometheus text exposition. `None` (the default)
@@ -304,7 +310,7 @@ pub struct NetworkConfig {
     #[serde(default)]
     pub metrics_addr: Option<String>,
 
-    /// **Phase A2** — when `true` (default), inbound H-12 admission
+    /// When `true` (default), inbound H-12 admission
     /// requests from peers carrying a v1 cert (no `admission_pubkey`) are
     /// still honoured without challenge-response verification. Set to `false`
     /// once every node in the domain has been re-admitted with a v2 cert to
@@ -314,7 +320,7 @@ pub struct NetworkConfig {
     #[serde(default = "default_true")]
     pub allow_v1_certs: bool,
 
-    /// **Phase A4** — which backend backs the node's admission key at runtime.
+    /// Which backend backs the node's admission key at runtime.
     ///
     /// After running `dds-node provision-admission-key --backend secure-enclave`
     /// set this to `"secure-enclave"` in `dds.toml` so the node loads the key
@@ -719,8 +725,16 @@ fn default_max_established_per_peer() -> u32 {
 impl NodeConfig {
     /// Load config from a TOML file.
     pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
-        let content = std::fs::read_to_string(path).map_err(|e| ConfigError::Io(e.to_string()))?;
-        toml::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            ConfigError::Io(format!("Cannot read {}: {}", path.display(), io_reason(&e)))
+        })?;
+        toml::from_str(&content).map_err(|e| {
+            ConfigError::Parse(format!(
+                "Cannot read {}: {}",
+                path.display(),
+                toml_reason(&content, &e)
+            ))
+        })
     }
 
     /// Load config from a TOML string.
@@ -746,10 +760,10 @@ impl NodeConfig {
         self.data_dir.join("p2p_key.bin")
     }
 
-    /// Path to the admission key file (Phase A1).
+    /// Path to the admission key file.
     ///
     /// Separate from `p2p_key.bin` so the admission key can be migrated to
-    /// a hardware backend (Phase A3/A4) without touching the libp2p identity.
+    /// a hardware backend without touching the libp2p identity.
     /// See `docs/hardware-bound-admission-plan.md` §7.1.
     pub fn admission_key_path(&self) -> PathBuf {
         self.data_dir.join("admission_key.bin")
@@ -772,9 +786,9 @@ impl NodeConfig {
         self.data_dir.join("admission_revocations.cbor")
     }
 
-    /// **Z-1 Phase B.3 / §4.6.2** — path to the cached remote peer
+    /// Path to the cached remote peer
     /// admission certs. Populated on every successful H-12 handshake;
-    /// consumed by Phase B.7+ to look up a publisher's hybrid KEM
+    /// consumed to look up a publisher's hybrid KEM
     /// pubkey when decapsulating an `EpochKeyRelease`. Atomic-write
     /// posture (tempfile + rename + 0o600) handled by
     /// [`crate::peer_cert_store::save`]. Defaults to
@@ -783,7 +797,7 @@ impl NodeConfig {
         self.data_dir.join("peer_certs.cbor")
     }
 
-    /// **Z-1 Phase B.5 / §4.4-§4.6** — path to the local node's
+    /// Path to the local node's
     /// epoch-key store (hybrid KEM keypair, current epoch AEAD key,
     /// and the per-publisher cached releases). Atomic-write posture
     /// (tempfile + rename + 0o600) handled by
@@ -792,6 +806,250 @@ impl NodeConfig {
     pub fn epoch_keys_path(&self) -> PathBuf {
         self.data_dir.join("epoch_keys.cbor")
     }
+}
+
+/// A file error in everyday words, without Rust's "(os error N)" for the
+/// two cases people meet most.
+pub fn io_reason(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "file not found".into(),
+        std::io::ErrorKind::PermissionDenied => {
+            if cfg!(windows) {
+                "permission denied. Use an elevated (administrator) window".into()
+            } else {
+                "permission denied. Run the command with sudo".into()
+            }
+        }
+        std::io::ErrorKind::AddrInUse => "the address is already in use".into(),
+        // Drop the number the standard library adds: "... (os error 48)".
+        _ => {
+            let text = e.to_string();
+            text.split(" (os error").next().unwrap_or(&text).to_string()
+        }
+    }
+}
+
+/// One-line reason for a TOML error: `line 4: <what is wrong>`. The
+/// parser's own Display spans several lines and draws a picture.
+pub fn toml_reason(content: &str, e: &toml::de::Error) -> String {
+    let what = e.message().trim().replace('\n', " ");
+    match e.span() {
+        Some(span) => {
+            let line = content
+                .get(..span.start)
+                .map_or(1, |before| before.matches('\n').count() + 1);
+            format!("line {line}: {what}")
+        }
+        None => what,
+    }
+}
+
+/// Every setting the node reads, per TOML table (`""` is the top of the
+/// file). `known_settings_match_the_config_structs` keeps this in step with
+/// the structs above.
+const KNOWN_SETTINGS: &[(&str, &[&str])] = &[
+    (
+        "",
+        &[
+            "data_dir",
+            "network",
+            "org_hash",
+            "domain",
+            "trusted_roots",
+            "bootstrap_admin_urn",
+            "promoted_roots",
+            "identity_path",
+            "expiry_scan_interval_secs",
+            "unanchored_identity_ttl_days",
+            "self_update_apply",
+        ],
+    ),
+    (
+        "domain",
+        &[
+            "name",
+            "id",
+            "pubkey",
+            "pq_pubkey",
+            "capabilities",
+            "admission_path",
+            "audit_log_enabled",
+            "max_delegation_depth",
+            "audit_log_max_entries",
+            "audit_log_retention_days",
+            "enforce_device_scope_vouch",
+            "allow_unattested_credentials",
+            "require_user_verification_for_account_claim",
+            "fido2_allowed_aaguids",
+            "fido2_attestation_roots",
+            "epoch_rotation_secs",
+        ],
+    ),
+    ("domain.fido2_attestation_roots", &["aaguid", "ca_pem_path"]),
+    (
+        "network",
+        &[
+            "listen_addr",
+            "bootstrap_peers",
+            "mdns_enabled",
+            "heartbeat_secs",
+            "idle_timeout_secs",
+            "api_addr",
+            "api_auth",
+            "allow_legacy_v1_tokens",
+            "metrics_addr",
+            "allow_v1_certs",
+            "admission_key_backend",
+            "connection_limits",
+            "unadmitted_peer_timeout_secs",
+            "gossip_inbound_max_per_window",
+            "gossip_rate_window_secs",
+            "fresh_identity_budget_per_day",
+            "fresh_identity_grace_secs",
+            "fresh_identity_hard_cap_per_day",
+            "unanchored_token_budget_per_day",
+            "unanchored_token_bytes_per_day",
+        ],
+    ),
+    (
+        "network.connection_limits",
+        &[
+            "max_pending_incoming",
+            "max_pending_outgoing",
+            "max_established_incoming",
+            "max_established_outgoing",
+            "max_established_per_peer",
+        ],
+    ),
+    (
+        "network.api_auth",
+        &[
+            "trust_loopback_tcp_admin",
+            "unix_admin_uids",
+            "windows_admin_sids",
+            "node_hmac_secret_path",
+            "strict_device_binding",
+        ],
+    ),
+];
+
+/// A key in the config file that the node does not know and therefore
+/// ignores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownSetting {
+    /// Full dotted name, e.g. `network.mdns_enabeld`.
+    pub name: String,
+    /// What the person most likely meant, ready to print.
+    pub suggestion: Option<String>,
+}
+
+impl UnknownSetting {
+    /// The sentence to show, naming the file.
+    pub fn warning(&self, config_path: &Path) -> String {
+        let mut text = format!(
+            "Unknown setting \"{}\" in {} is ignored.",
+            self.name,
+            config_path.display()
+        );
+        if let Some(s) = &self.suggestion {
+            text.push_str(&format!(" Did you mean {s}?"));
+        }
+        text
+    }
+}
+
+/// List the settings in a config file that the node would silently ignore:
+/// misspelled ones and ones placed under the wrong `[section]`. Returns
+/// nothing for text that is not valid TOML; loading reports that.
+pub fn unknown_settings(content: &str) -> Vec<UnknownSetting> {
+    let mut found = Vec::new();
+    if let Ok(table) = content.parse::<toml::Table>() {
+        collect_unknown("", &table, &mut found);
+    }
+    found
+}
+
+fn collect_unknown(section: &str, table: &toml::Table, found: &mut Vec<UnknownSetting>) {
+    let Some((_, known)) = KNOWN_SETTINGS.iter().find(|(name, _)| *name == section) else {
+        return;
+    };
+    for (key, value) in table {
+        let full = if section.is_empty() {
+            key.clone()
+        } else {
+            format!("{section}.{key}")
+        };
+        if !known.contains(&key.as_str()) {
+            found.push(UnknownSetting {
+                suggestion: suggest_setting(section, key, known),
+                name: full,
+            });
+            continue;
+        }
+        match value {
+            toml::Value::Table(t) => collect_unknown(&full, t, found),
+            toml::Value::Array(items) => {
+                for t in items.iter().filter_map(|v| v.as_table()) {
+                    collect_unknown(&full, t, found);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn suggest_setting(section: &str, key: &str, known: &[&str]) -> Option<String> {
+    // A correct name in the wrong place is as common as a typo: in TOML
+    // everything below a `[section]` line belongs to that section.
+    if let Some((home, _)) = KNOWN_SETTINGS
+        .iter()
+        .find(|(name, keys)| *name != section && keys.contains(&key))
+    {
+        return Some(if home.is_empty() {
+            format!("\"{key}\" at the top of the file, above the first [section]")
+        } else {
+            format!("\"{key}\" in the [{home}] section")
+        });
+    }
+    nearest(key, known.iter().copied()).map(|n| format!("\"{n}\""))
+}
+
+/// The candidate closest to `word`, if it is close enough to be a typo of
+/// it. Used for settings here and for commands and options on the command
+/// line.
+pub fn nearest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let limit = (word.chars().count() / 3).clamp(1, 3);
+    candidates
+        .into_iter()
+        .map(|c| (edit_distance(word, c), c))
+        .filter(|(d, _)| *d <= limit)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, c)| c)
+}
+
+/// Number of single-character changes between two words; swapping two
+/// neighbouring letters counts as one.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in rows[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let substitute = rows[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            let mut best = substitute.min(rows[i - 1][j] + 1).min(rows[i][j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = best;
+        }
+    }
+    rows[a.len()][b.len()]
 }
 
 /// Configuration errors.
@@ -804,8 +1062,7 @@ pub enum ConfigError {
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ConfigError::Io(e) => write!(f, "config I/O error: {e}"),
-            ConfigError::Parse(e) => write!(f, "config parse error: {e}"),
+            ConfigError::Io(e) | ConfigError::Parse(e) => write!(f, "{e}"),
         }
     }
 }
@@ -830,6 +1087,145 @@ pubkey = "0000000000000000000000000000000000000000000000000000000000000000"
         assert_eq!(config.org_hash, "abc123");
         assert!(config.network.mdns_enabled);
         assert_eq!(config.domain.name, "test.local");
+    }
+
+    /// The list of known settings must name exactly what the structs hold.
+    /// Built from the serialised form, so a new field without an entry in
+    /// `KNOWN_SETTINGS` fails here instead of producing false warnings.
+    #[test]
+    fn known_settings_match_the_config_structs() {
+        let mut config = NodeConfig::from_str(&format!(r#"org_hash = "x"{DOMAIN_TOML}"#)).unwrap();
+        // Fields that are left out when unset.
+        config.bootstrap_admin_urn = Some("urn:x".into());
+        config.identity_path = Some("x".into());
+        config.domain.pq_pubkey = Some("00".into());
+        config.domain.admission_path = Some("x".into());
+        config.domain.fido2_attestation_roots = vec![Fido2AttestationRoot {
+            aaguid: "x".into(),
+            ca_pem_path: "x".into(),
+        }];
+        config.network.metrics_addr = Some("x".into());
+        config.network.api_auth.node_hmac_secret_path = Some("x".into());
+
+        fn walk(section: &str, table: &toml::Table, seen: &mut Vec<(String, Vec<String>)>) {
+            seen.push((section.to_string(), table.keys().cloned().collect()));
+            for (k, v) in table {
+                let full = if section.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{section}.{k}")
+                };
+                match v {
+                    toml::Value::Table(t) => walk(&full, t, seen),
+                    toml::Value::Array(a) => {
+                        for t in a.iter().filter_map(|v| v.as_table()) {
+                            walk(&full, t, seen);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let table = toml::Table::try_from(&config).unwrap();
+        let mut seen = Vec::new();
+        walk("", &table, &mut seen);
+        assert_eq!(seen.len(), KNOWN_SETTINGS.len(), "sections: {seen:?}");
+        for (section, mut keys) in seen {
+            let (_, known) = KNOWN_SETTINGS
+                .iter()
+                .find(|(name, _)| *name == section)
+                .unwrap_or_else(|| panic!("section [{section}] is missing in KNOWN_SETTINGS"));
+            let mut known: Vec<String> = known.iter().map(|s| s.to_string()).collect();
+            known.sort();
+            keys.sort();
+            assert_eq!(keys, known, "settings of section [{section}]");
+        }
+    }
+
+    #[test]
+    fn unknown_keys_are_reported() {
+        let toml = format!(
+            r#"
+            org_hash = "abc"
+            trusted_root = []
+            {DOMAIN_TOML}
+            audit_log_enabeld = true
+            [network]
+            bootstrap_peer = []
+            trusted_roots = []
+            [network.api_auth]
+            nonsense = 1
+        "#
+        );
+        // It still loads: a warning, not an error, so older files keep working.
+        NodeConfig::from_str(&toml).unwrap();
+        let path = Path::new("/etc/dds.toml");
+        let mut warnings: Vec<String> = unknown_settings(&toml)
+            .iter()
+            .map(|u| u.warning(path))
+            .collect();
+        warnings.sort();
+        assert_eq!(
+            warnings,
+            [
+                "Unknown setting \"domain.audit_log_enabeld\" in /etc/dds.toml is ignored. \
+                 Did you mean \"audit_log_enabled\"?",
+                "Unknown setting \"network.api_auth.nonsense\" in /etc/dds.toml is ignored.",
+                "Unknown setting \"network.bootstrap_peer\" in /etc/dds.toml is ignored. \
+                 Did you mean \"bootstrap_peers\"?",
+                "Unknown setting \"network.trusted_roots\" in /etc/dds.toml is ignored. \
+                 Did you mean \"trusted_roots\" at the top of the file, above the first [section]?",
+                "Unknown setting \"trusted_root\" in /etc/dds.toml is ignored. \
+                 Did you mean \"trusted_roots\"?",
+            ]
+        );
+    }
+
+    #[test]
+    fn shipped_config_templates_have_no_unknown_settings() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../platform");
+        for template in [
+            "linux/packaging/config/node.anchor.toml",
+            "linux/packaging/config/node.member.toml",
+            "macos/packaging/dds.toml.template",
+            "windows/installer/config/node.toml",
+        ] {
+            let text = std::fs::read_to_string(root.join(template)).unwrap();
+            // Unquoted placeholders are not TOML until an installer fills them.
+            let text = text
+                .replace("[__TRUSTED_ROOTS__]", "[]")
+                .replace("[__BOOTSTRAP_PEERS__]", "[]");
+            text.parse::<toml::Table>()
+                .unwrap_or_else(|e| panic!("{template} is not TOML: {e}"));
+            assert_eq!(unknown_settings(&text), [], "{template}");
+        }
+    }
+
+    #[test]
+    fn config_errors_name_the_file_and_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dds.toml");
+        let missing = NodeConfig::from_file(&path).unwrap_err().to_string();
+        assert_eq!(
+            missing,
+            format!("Cannot read {}: file not found", path.display())
+        );
+        std::fs::write(&path, "org_hash = \"a\"\n\n\ndata_dir = \n").unwrap();
+        let bad = NodeConfig::from_file(&path).unwrap_err().to_string();
+        assert!(
+            bad.starts_with(&format!("Cannot read {}: line 4: ", path.display())),
+            "{bad}"
+        );
+        assert!(!bad.contains('\n'), "one line only: {bad}");
+    }
+
+    #[test]
+    fn nearest_finds_typos_but_not_unrelated_words() {
+        let words = ["init-domain", "admit", "self-admit", "provision"];
+        assert_eq!(nearest("init-domian", words), Some("init-domain"));
+        assert_eq!(nearest("provison", words), Some("provision"));
+        assert_eq!(nearest("banana", words), None);
+        assert_eq!(nearest("x", words), None);
     }
 
     #[test]
@@ -1050,7 +1446,7 @@ trust_loopback_tcp_admin = true
         assert_eq!(config.domain.audit_log_retention_days, 90);
     }
 
-    /// **Phase A6 migration knob** — `allow_v1_certs` defaults to `true`
+    /// `allow_v1_certs` defaults to `true`
     /// (migration window open). When every node in the domain has been
     /// re-admitted with a v2 cert, flip this to `false` and the default
     /// here must change to match (see `hardware-bound-admission-plan.md §9`).
@@ -1147,7 +1543,7 @@ trust_loopback_tcp_admin = true
         );
     }
 
-    /// Phase D.6: self_update_apply defaults to true (updates are applied by
+    /// self_update_apply defaults to true (updates are applied by
     /// default; opt-out is explicit for air-gapped/regulated deployments).
     #[test]
     fn test_self_update_apply_defaults_true() {
@@ -1156,7 +1552,7 @@ trust_loopback_tcp_admin = true
         assert!(config.self_update_apply);
     }
 
-    /// Phase D.6: self_update_apply = false round-trips through TOML.
+    /// self_update_apply = false round-trips through TOML.
     #[test]
     fn test_self_update_apply_roundtrip_false() {
         let toml = format!(

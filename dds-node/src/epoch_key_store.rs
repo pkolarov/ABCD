@@ -123,10 +123,10 @@ pub enum EpochKeyStoreError {
 impl std::fmt::Display for EpochKeyStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "io: {e}"),
-            Self::Cbor(e) => write!(f, "cbor: {e}"),
-            Self::Format(e) => write!(f, "format: {e}"),
-            Self::Crypto(e) => write!(f, "crypto: {e}"),
+            Self::Io(e) | Self::Crypto(e) => write!(f, "{e}"),
+            // The inner text is a decoder dump; it helps nobody at a prompt.
+            Self::Cbor(_) => write!(f, "the file is damaged or incomplete"),
+            Self::Format(e) => write!(f, "the file is damaged ({e})"),
         }
     }
 }
@@ -435,6 +435,17 @@ impl EpochKeyStore {
         }
         load(path)
     }
+
+    /// Like the load half of [`Self::load_or_create`], but opens an
+    /// encrypted file with `pass` instead of `DDS_NODE_PASSPHRASE`.
+    /// `rewrap-identity` needs it to read the store under the *old*
+    /// passphrase before saving it under the new one.
+    pub fn load_with_passphrase(
+        path: &Path,
+        pass: Option<&str>,
+    ) -> Result<Self, EpochKeyStoreError> {
+        load_with(path, pass)
+    }
 }
 
 /// Replay-window gate on inbound `EpochKeyRelease.issued_at`. Mirrors
@@ -590,7 +601,10 @@ fn seal_payload(path: &Path, inner: &[u8]) -> Result<(Vec<u8>, bool), EpochKeySt
 /// record. `v=1` files pass straight through so existing deployments
 /// keep loading; they are rewritten as `v=2` on the next save that has a
 /// passphrase available.
-fn unseal_payload(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, EpochKeyStoreError> {
+fn unseal_payload(
+    bytes: &[u8],
+    pass: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, EpochKeyStoreError> {
     use chacha20poly1305::aead::{Aead, KeyInit};
     use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
@@ -644,14 +658,12 @@ fn unseal_payload(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, EpochKeyStoreError
     let t_cost = field_u32("t_cost").unwrap_or(dt);
     let p_cost = field_u32("p_cost").unwrap_or(dp);
 
-    let pass = std::env::var(crate::identity_store::PASSPHRASE_ENV)
-        .map(Zeroizing::new)
-        .map_err(|_| {
-            EpochKeyStoreError::Crypto(format!(
-                "epoch-key store is encrypted but {} is not set",
-                crate::identity_store::PASSPHRASE_ENV
-            ))
-        })?;
+    let pass = pass.ok_or_else(|| {
+        EpochKeyStoreError::Crypto(format!(
+            "it is encrypted, but {} is not set",
+            crate::identity_store::PASSPHRASE_ENV
+        ))
+    })?;
 
     let mut key = crate::identity_store::derive_argon2id_key(
         pass.as_bytes(),
@@ -664,7 +676,7 @@ fn unseal_payload(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, EpochKeyStoreError
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
     let plaintext = cipher
         .decrypt(Nonce::from_slice(&nonce), ct.as_ref())
-        .map_err(|e| EpochKeyStoreError::Crypto(format!("decrypt: {e}")))?;
+        .map_err(|_| EpochKeyStoreError::Crypto(crate::identity_store::WRONG_PASSPHRASE.into()))?;
     key.zeroize();
     Ok(Zeroizing::new(plaintext))
 }
@@ -766,13 +778,19 @@ fn save(path: &Path, store: &EpochKeyStore) -> Result<(), EpochKeyStoreError> {
 }
 
 fn load(path: &Path) -> Result<EpochKeyStore, EpochKeyStoreError> {
-    let bytes = std::fs::read(path).map_err(|e| EpochKeyStoreError::Io(e.to_string()))?;
+    let pass = crate::identity_store::passphrase_from_env().map(Zeroizing::new);
+    load_with(path, pass.as_deref().map(String::as_str))
+}
+
+fn load_with(path: &Path, pass: Option<&str>) -> Result<EpochKeyStore, EpochKeyStoreError> {
+    let bytes =
+        std::fs::read(path).map_err(|e| EpochKeyStoreError::Io(crate::config::io_reason(&e)))?;
     if bytes.is_empty() {
         return Err(EpochKeyStoreError::Format("empty file".into()));
     }
     // **M-3** — transparently unwrap the v=2 passphrase envelope; v=1
     // plaintext records pass through unchanged.
-    let bytes = unseal_payload(&bytes)?;
+    let bytes = unseal_payload(&bytes, pass)?;
     let value: CborValue =
         ciborium::from_reader(&bytes[..]).map_err(|e| EpochKeyStoreError::Cbor(e.to_string()))?;
     let map = value

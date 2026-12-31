@@ -24,8 +24,16 @@ public sealed class AppliedEntry
     [JsonPropertyName("applied_at")]
     public ulong AppliedAt { get; set; }
 
+    /// <summary>One of <c>ok</c>, <c>failed</c>, <c>skipped</c>, <c>audit</c>.</summary>
     [JsonPropertyName("status")]
     public string Status { get; set; } = "ok";
+
+    /// <summary>
+    /// Why the last attempt failed or was skipped; null when there is
+    /// nothing to explain.
+    /// </summary>
+    [JsonPropertyName("last_error")]
+    public string? LastError { get; set; }
 
     /// <summary>
     /// AD-04: <see cref="HostState.JoinState"/> at the moment this entry
@@ -71,6 +79,14 @@ public sealed class ManagedItemRecord
 
     [JsonPropertyName("updated_at")]
     public ulong UpdatedAt { get; set; }
+
+    /// <summary>
+    /// For software: the name under which Windows lists the package,
+    /// normally the MSI product code. See <see cref="IManagedInventory"/>.
+    /// </summary>
+    [JsonPropertyName("product_code")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ProductCode { get; set; }
 }
 
 /// <summary>
@@ -95,13 +111,22 @@ public sealed class AppliedState
     [JsonPropertyName("managed_items")]
     [JsonConverter(typeof(ManagedItemsConverter))]
     public Dictionary<string, Dictionary<string, ManagedItemRecord>> ManagedItems { get; set; } = new();
+
+    /// <summary>
+    /// False in a file written by v1.8.4 or older. Those agents also
+    /// recorded items they never put on the machine. They are dropped once:
+    /// packages when the file is read, what an audit policy asked for by
+    /// the worker, which knows the policies.
+    /// </summary>
+    [JsonPropertyName("inventory_checked")]
+    public bool InventoryChecked { get; set; }
 }
 
 /// <summary>
 /// Reads and writes <c>applied-state.json</c> under the configured
 /// state directory. Thread-safe: all mutations go through a lock.
 /// </summary>
-public interface IAppliedStateStore
+public interface IAppliedStateStore : IManagedInventory
 {
     AppliedState Load();
     void Save(AppliedState state);
@@ -118,7 +143,14 @@ public interface IAppliedStateStore
     /// </summary>
     void RecordApplied(
         string targetId, string version, string contentHash, string status,
-        bool isSoftware, JoinState? hostState);
+        bool isSoftware, JoinState? hostState, string? lastError = null);
+
+    /// <summary>
+    /// Forget the documents that no longer apply to this device. When one
+    /// of them comes back unchanged it must be applied again, because its
+    /// settings were undone in the meantime.
+    /// </summary>
+    void ForgetMissing(IReadOnlySet<string> currentTargetIds, bool isSoftware);
 
     /// <summary>
     /// Get the set of item keys DDS currently manages for a given
@@ -132,7 +164,10 @@ public interface IAppliedStateStore
     ///
     /// <para>
     /// Items present in <paramref name="desired"/> are upserted with
-    /// <paramref name="joinState"/> + the supplied reason. Items absent
+    /// <paramref name="joinState"/> + the supplied reason. In
+    /// <paramref name="auditMode"/> only items that are already in the
+    /// inventory are updated: an audit policy did not put anything on the
+    /// machine, so there is nothing DDS may clean up later. Items absent
     /// from <paramref name="desired"/> but already in the inventory are:
     /// </para>
     /// <list type="bullet">
@@ -164,7 +199,11 @@ public interface IAppliedStateStore
 
 public sealed class AppliedStateStore : IAppliedStateStore
 {
+    private const int MaxErrorLength = 500;
+
     private readonly string _path;
+    private readonly string _backupPath;
+    private readonly ILogger? _log;
     private readonly object _lock = new();
     private AppliedState _state;
 
@@ -173,11 +212,30 @@ public sealed class AppliedStateStore : IAppliedStateStore
         WriteIndented = true,
     };
 
-    public AppliedStateStore(string stateDir)
+    public AppliedStateStore(string stateDir, ILogger<AppliedStateStore>? log = null)
     {
         Directory.CreateDirectory(stateDir);
         _path = Path.Combine(stateDir, "applied-state.json");
+        _backupPath = _path + ".bak";
+        _log = log;
         _state = LoadFromDisk();
+        if (!_state.InventoryChecked)
+            DropPackagesOfOlderAgent();
+    }
+
+    // v1.8.4 and older recorded every assigned package but could not install
+    // any: they looked for the download address under another name than the
+    // node sends. A package that is there was there before DDS, and must not
+    // be uninstalled. This agent records a product code for each package.
+    private void DropPackagesOfOlderAgent()
+    {
+        if (!_state.ManagedItems.TryGetValue(ManagedCategory.Software, out var packages))
+            return;
+        foreach (var id in packages.Where(p => p.Value.ProductCode is null).Select(p => p.Key).ToList())
+        {
+            packages.Remove(id);
+            _log?.LogInformation("{Package} was not installed by DDS, so DDS will not uninstall it later", id);
+        }
     }
 
     public AppliedState Load()
@@ -220,9 +278,11 @@ public sealed class AppliedStateStore : IAppliedStateStore
 
     // "skipped" is treated as terminal because the document had nothing
     // applicable on this host; re-running the same content will produce
-    // the same skip. Anything else (e.g. "failed") forces a retry.
+    // the same skip. The same holds for "audit": switching to enforce
+    // changes the document, hence the hash. Anything else (e.g. "failed")
+    // forces a retry.
     private static bool IsSuccessfulStatus(string status)
-        => status == "ok" || status == "skipped";
+        => status is "ok" or "skipped" or "audit";
 
     public void RecordApplied(
         string targetId, string version, string contentHash, string status, bool isSoftware)
@@ -238,7 +298,7 @@ public sealed class AppliedStateStore : IAppliedStateStore
     /// </summary>
     public void RecordApplied(
         string targetId, string version, string contentHash, string status,
-        bool isSoftware, JoinState? hostState)
+        bool isSoftware, JoinState? hostState, string? lastError = null)
     {
         lock (_lock)
         {
@@ -248,6 +308,7 @@ public sealed class AppliedStateStore : IAppliedStateStore
                 ContentHash = contentHash,
                 AppliedAt = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                 Status = status,
+                LastError = OneLine(lastError),
                 HostStateAtApply = hostState?.ToString() ?? string.Empty,
             };
             if (isSoftware)
@@ -256,6 +317,79 @@ public sealed class AppliedStateStore : IAppliedStateStore
                 _state.Policies[targetId] = entry;
             WriteToDisk(_state);
         }
+    }
+
+    public void ForgetMissing(IReadOnlySet<string> currentTargetIds, bool isSoftware)
+    {
+        lock (_lock)
+        {
+            var entries = isSoftware ? _state.Software : _state.Policies;
+            var gone = entries.Keys.Where(id => !currentTargetIds.Contains(id)).ToList();
+            if (gone.Count == 0)
+                return;
+            foreach (var id in gone)
+                entries.Remove(id);
+            WriteToDisk(_state);
+        }
+    }
+
+    public bool IsManaged(string category, string key)
+    {
+        lock (_lock)
+        {
+            return _state.ManagedItems.TryGetValue(category, out var items) && items.ContainsKey(key);
+        }
+    }
+
+    public void AddManagedItem(string category, string key, string? productCode = null)
+    {
+        lock (_lock)
+        {
+            var bucket = BucketFor(category);
+            if (!bucket.TryGetValue(key, out var record))
+            {
+                // The host state is stamped by RecordManagedItems at the
+                // end of the same poll.
+                bucket[key] = record = new ManagedItemRecord();
+            }
+            else if (productCode is null || record.ProductCode == productCode)
+            {
+                return;
+            }
+            record.ProductCode = productCode ?? record.ProductCode;
+            record.UpdatedAt = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            WriteToDisk(_state);
+        }
+    }
+
+    public void RemoveManagedItem(string category, string key)
+    {
+        lock (_lock)
+        {
+            if (_state.ManagedItems.TryGetValue(category, out var items) && items.Remove(key))
+                WriteToDisk(_state);
+        }
+    }
+
+    public string? GetProductCode(string packageId)
+    {
+        lock (_lock)
+        {
+            return _state.ManagedItems.TryGetValue(ManagedCategory.Software, out var items)
+                && items.TryGetValue(packageId, out var record)
+                    ? record.ProductCode
+                    : null;
+        }
+    }
+
+    private Dictionary<string, ManagedItemRecord> BucketFor(string category)
+    {
+        if (!_state.ManagedItems.TryGetValue(category, out var bucket))
+        {
+            bucket = new Dictionary<string, ManagedItemRecord>(StringComparer.OrdinalIgnoreCase);
+            _state.ManagedItems[category] = bucket;
+        }
+        return bucket;
     }
 
     public IReadOnlySet<string> GetManagedItems(string category)
@@ -292,12 +426,7 @@ public sealed class AppliedStateStore : IAppliedStateStore
     {
         lock (_lock)
         {
-            if (!_state.ManagedItems.TryGetValue(category, out var bucket))
-            {
-                bucket = new Dictionary<string, ManagedItemRecord>(StringComparer.OrdinalIgnoreCase);
-                _state.ManagedItems[category] = bucket;
-            }
-
+            var bucket = BucketFor(category);
             var now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             var hostName = joinState.ToString();
 
@@ -306,6 +435,8 @@ public sealed class AppliedStateStore : IAppliedStateStore
             {
                 if (!bucket.TryGetValue(key, out var rec))
                 {
+                    if (auditMode)
+                        continue;
                     rec = new ManagedItemRecord();
                     bucket[key] = rec;
                 }
@@ -347,29 +478,107 @@ public sealed class AppliedStateStore : IAppliedStateStore
         }
     }
 
+    // The error is shown as one line in a status table.
+    private static string? OneLine(string? error)
+    {
+        if (string.IsNullOrWhiteSpace(error))
+            return null;
+        var line = string.Join(' ', error.Split(
+            (char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return line.Length <= MaxErrorLength ? line : line[..MaxErrorLength] + "...";
+    }
+
     private AppliedState LoadFromDisk()
     {
         if (!File.Exists(_path))
             return new AppliedState();
+
+        if (TryRead(_path) is { } state)
+            return state;
+
+        // The inventory says which accounts and settings DDS has to clean
+        // up later. Starting empty without a word would lose that, so keep
+        // the damaged file, use the previous copy and tell the admin.
+        var damagedPath = SetAsideDamagedFile();
+        if (TryRead(_backupPath) is { } backup)
+        {
+            _log?.LogError(
+                "The policy agent's state file was damaged and has been set aside as {Damaged}. "
+                + "The previous copy {Backup} is used instead. No action is needed.",
+                damagedPath, _backupPath);
+            try { WriteToDisk(backup, keepBackup: false); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Not fatal: the next recorded change writes it again.
+                _log?.LogWarning("Could not write {Path}: {Reason}", _path, e.Message);
+            }
+            return backup;
+        }
+
+        _log?.LogError(
+            "The policy agent's state file was damaged and has been set aside as {Damaged}. "
+            + "All current policies will be applied again. DDS no longer knows which accounts and "
+            + "settings it made on this machine, so it will not remove them when a policy is "
+            + "withdrawn; check them by hand.",
+            damagedPath);
+        return new AppliedState();
+    }
+
+    private static AppliedState? TryRead(string path)
+    {
         try
         {
-            var json = File.ReadAllText(_path);
-            return JsonSerializer.Deserialize<AppliedState>(json) ?? new AppliedState();
+            if (!File.Exists(path))
+                return null;
+            var state = JsonSerializer.Deserialize<AppliedState>(File.ReadAllText(path));
+            if (state is null)
+                return null;
+            state.Policies ??= new();
+            state.Software ??= new();
+            state.ManagedItems ??= new();
+            return state;
         }
-        catch
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
-            // Corrupt file — start fresh. A future version could
-            // rotate the corrupt file for forensics.
-            return new AppliedState();
+            return null;
         }
     }
 
-    private void WriteToDisk(AppliedState state)
+    // A rename keeps the restricted DACL of the file (see L-16 below).
+    private string SetAsideDamagedFile()
     {
-        var json = JsonSerializer.Serialize(state, JsonOpts);
-        // Atomic-ish write: write to a temp file, then rename.
-        var tmp = _path + ".tmp";
-        File.WriteAllText(tmp, json);
+        var damagedPath = $"{_path}.damaged-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}";
+        try
+        {
+            File.Move(_path, damagedPath, overwrite: true);
+            return damagedPath;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _log?.LogWarning("Could not rename {Path}: {Reason}", _path, e.Message);
+            return _path;
+        }
+    }
+
+    private void WriteToDisk(AppliedState state, bool keepBackup = true)
+    {
+        // Copy, not move: the state file itself must never be missing.
+        if (keepBackup && File.Exists(_path))
+            ReplaceFile(_backupPath, File.ReadAllBytes(_path));
+        ReplaceFile(_path, JsonSerializer.SerializeToUtf8Bytes(state, JsonOpts));
+    }
+
+    // Atomic-ish write: write to a temp file, then rename.
+    private static void ReplaceFile(string path, byte[] content)
+    {
+        var tmp = path + ".tmp";
+        using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+        {
+            stream.Write(content);
+            // Reach the disk before the rename, otherwise a power cut can
+            // leave an empty file under the final name.
+            stream.Flush(flushToDisk: true);
+        }
         // L-16 (security review): apply the restricted DACL to the temp
         // file BEFORE the rename. File.Move on the same volume is a
         // metadata rename that preserves the source's DACL, so the
@@ -386,7 +595,7 @@ public sealed class AppliedStateStore : IAppliedStateStore
             try { File.Delete(tmp); } catch { /* best-effort */ }
             throw;
         }
-        File.Move(tmp, _path, overwrite: true);
+        File.Move(tmp, path, overwrite: true);
     }
 
     // L-16 (security review): applied-state.json previously inherited the

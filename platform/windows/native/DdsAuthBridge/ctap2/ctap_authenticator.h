@@ -35,6 +35,9 @@ struct CtapAssertion
     bool noCredentialPresent = false;        // every offered credential returned NO_CREDENTIALS
     bool timedOut = false;                    // user never touched within the window
     bool cancelled = false;                   // aborted via the cancel event
+    bool noDevice = false;                    // no FIDO key is plugged in
+    bool ioError = false;                     // the key stopped answering
+    uint8_t ctapStatus = 0;                   // CTAP2 status that ended the attempt, 0 if none
     std::string error;
 };
 
@@ -44,7 +47,9 @@ public:
     // Perform a raw-CTAP getAssertion+hmac-secret over USB HID, without
     // webauthn.dll. `creds` is the list of (rawCredentialId, rawSalt) pairs to
     // offer — each credential is tried (allowList of one) until the physically
-    // present one is found (others return NO_CREDENTIALS without a touch). The
+    // present one is found (others return NO_CREDENTIALS without a touch). With
+    // several keys plugged in, each is first asked silently and only one that
+    // holds an offered credential is used. timeoutMs bounds the whole call. The
     // raw salt is PRF-transformed internally. `clientDataHash` is the 32-byte
     // SHA-256 of the clientDataJSON the caller built (bound into the signature).
     // hCancel: optional manual-reset event; when signaled, an in-flight HID wait

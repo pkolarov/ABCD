@@ -10,10 +10,12 @@
 # keychain that's unlocked early in boot by securityd, so it's the
 # one a LaunchDaemon can read without user interaction).
 #
-# Then:
-#   pass="$(sudo dds-keychain-seal)"
-#   sudo env DDS_NODE_PASSPHRASE="$pass" \
-#       dds-node provision <bundle> --no-start
+# `sudo dds-node provision` runs this by itself. By hand:
+#   sudo sh -c 'DDS_NODE_PASSPHRASE="$(/usr/local/sbin/dds-keychain-seal)" &&
+#     export DDS_NODE_PASSPHRASE && exec dds-node rewrap-identity --data-dir <dir>'
+#
+# Not with "sudo env DDS_NODE_PASSPHRASE=...": that shows the passphrase in
+# the list of processes and in sudo's log.
 #
 # After this the dds-launchd-wrapper unseals at every service start,
 # so the operator never re-enters the passphrase.
@@ -27,7 +29,9 @@ set -eu
 
 KEYCHAIN="${1:-/Library/Keychains/System.keychain}"
 SERVICE="DDS Node Passphrase"
-ACCOUNT="$(hostname -s)"
+# A fixed name. Older versions used the short hostname, so the item was
+# not found any more once the Mac was renamed and the node did not start.
+ACCOUNT="dds-node"
 
 if ! command -v security >/dev/null 2>&1; then
     echo "macOS 'security' tool not found" >&2
@@ -40,14 +44,14 @@ fi
 
 # Refuse to overwrite an existing item — operator must explicitly
 # delete (security delete-generic-password ...) so we never silently
-# rotate a passphrase out from under encrypted node keys.
-if security find-generic-password -s "$SERVICE" -a "$ACCOUNT" "$KEYCHAIN" >/dev/null 2>&1; then
+# rotate a passphrase out from under encrypted node keys. Any account
+# counts: an item from an older version has the hostname there.
+if security find-generic-password -s "$SERVICE" "$KEYCHAIN" >/dev/null 2>&1; then
     cat >&2 <<EOF
-passphrase already sealed in $KEYCHAIN
-  service = $SERVICE
-  account = $ACCOUNT
-to replace, first delete:
-  security delete-generic-password -s "$SERVICE" -a "$ACCOUNT" "$KEYCHAIN"
+A node passphrase is already stored in $KEYCHAIN (service '$SERVICE').
+Nothing was changed: the node keys on this Mac may be encrypted with it.
+Only if you are sure that they are not, delete it and run this again:
+  sudo security delete-generic-password -s "$SERVICE" "$KEYCHAIN"
 EOF
     exit 1
 fi

@@ -46,14 +46,23 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+. (Join-Path $PSScriptRoot "DdsSetup.Logic.ps1")
+
 # ── Self-elevate ─────────────────────────────────────────────────
 $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal $identity
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
-    if ($OrgUnit) { $argList += @("-OrgUnit", "`"$OrgUnit`"") }
-    Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    $argList += @("-InstallRoot", $InstallRoot, "-DataRoot", $DataRoot)
+    if ($OrgUnit) { $argList += @("-OrgUnit", $OrgUnit) }
+    Start-Process powershell.exe -Verb RunAs -ArgumentList (Join-ProcessArguments $argList)
     exit
+}
+
+# DdsConsole.ps1 shows the last "Error:" line of this output to the person.
+trap {
+    Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
 }
 
 # ── Paths ─────────────────────────────────────────────────────────
@@ -69,53 +78,10 @@ $ProvisionedToml = Join-Path $DataRoot "dds.toml"
 $NodeDataDir     = Join-Path $DataRoot "node-data"
 
 if (-not (Test-Path $NodeBin))    { throw "dds-node.exe not found at $NodeBin." }
-if (-not (Test-Path $NodeToml))   { throw "node.toml not found at $NodeToml. Run 'dds-node provision <bundle>' first." }
-if (-not (Test-Path $AppSettings)) { throw "appsettings.json not found at $AppSettings (MSI install incomplete?)." }
-
-# Idempotently append $Sid to [network.api_auth].windows_admin_sids in
-# a TOML file. Handles three cases: key already exists with $Sid (no-op),
-# key exists without $Sid (append), key absent (insert). Creates the
-# [network.api_auth] section if it does not exist either.
-function Add-WindowsAdminSid {
-    param([Parameter(Mandatory)][string]$TomlPath, [Parameter(Mandatory)][string]$Sid)
-    $lines = Get-Content -LiteralPath $TomlPath
-    $out = New-Object 'System.Collections.Generic.List[string]'
-    $inSection = $false
-    $stamped   = $false
-    foreach ($line in $lines) {
-        if ($line -match '^\s*\[([^\]]+)\]') {
-            if ($inSection -and -not $stamped) {
-                $out.Add("windows_admin_sids = [`"$Sid`"]")
-                $stamped = $true
-            }
-            $inSection = ($matches[1] -eq 'network.api_auth')
-            $out.Add($line)
-            continue
-        }
-        if ($inSection -and $line -match '^\s*windows_admin_sids\s*=\s*\[([^\]]*)\]') {
-            $current = $matches[1]
-            if ($current -match [Regex]::Escape($Sid)) {
-                $out.Add($line)
-            } else {
-                $appended = if ($current.Trim()) { "$current, `"$Sid`"" } else { "`"$Sid`"" }
-                $out.Add($line -replace 'windows_admin_sids\s*=\s*\[[^\]]*\]', "windows_admin_sids = [$appended]")
-            }
-            $stamped = $true
-            continue
-        }
-        $out.Add($line)
-    }
-    if ($inSection -and -not $stamped) {
-        $out.Add("windows_admin_sids = [`"$Sid`"]")
-        $stamped = $true
-    }
-    if (-not $stamped) {
-        $out.Add("")
-        $out.Add("[network.api_auth]")
-        $out.Add("windows_admin_sids = [`"$Sid`"]")
-    }
-    Set-Content -LiteralPath $TomlPath -Value $out -Encoding UTF8
+if (-not (Test-Path $NodeToml) -and -not (Restore-NodeTomlTemplate -InstallRoot $InstallRoot)) {
+    throw "node.toml is missing from $ConfigDir and there is no template to restore it from. Reinstall DDS, then join again."
 }
+if (-not (Test-Path $AppSettings)) { throw "appsettings.json not found at $AppSettings (MSI install incomplete?)." }
 
 # ── Patch stub node.toml from provisioned dds.toml (Join path) ───
 # Bootstrap-DdsDomain.ps1 writes a complete node.toml directly.
@@ -125,14 +91,13 @@ function Add-WindowsAdminSid {
 # reads node.toml at startup; without the domain section it cannot
 # start.  Detect the stub and patch it here so the service comes up
 # cleanly on Start-Service and survives reboots.
-$nText = Get-Content $NodeToml -Raw
+$nText = [IO.File]::ReadAllText($NodeToml)
 if ($nText -notmatch '\[domain\]') {
     if (-not (Test-Path $ProvisionedToml)) {
-        throw ("node.toml at $NodeToml has no [domain] section and the " +
-               "provisioned config $ProvisionedToml was not found. " +
+        throw ("This PC has not been given a provision bundle yet ($ProvisionedToml is missing). " +
                "Run 'dds-node provision --no-start <bundle>' first.")
     }
-    $pText = Get-Content $ProvisionedToml -Raw
+    $pText = [IO.File]::ReadAllText($ProvisionedToml)
 
     # Extract the [domain] block (everything from "[domain]" to the next
     # top-level section or end-of-file).
@@ -176,6 +141,8 @@ if ($nText -notmatch '\[domain\]') {
             $nText = $nText -replace '(?m)^(\[network\])', "$orgHashLineSafe`n$trustedRootsLinesSafe`n`n`$1"
         }
     }
+    # Where the join file says the other machines are.
+    $nText = Add-BootstrapPeers $nText $pText
     # Append the [domain] block.
     $nText = $nText.TrimEnd() + "`n`n$domainBlock`n"
     [IO.File]::WriteAllText($NodeToml, $nText, (New-Object Text.UTF8Encoding $false))
@@ -186,11 +153,11 @@ if ($nText -notmatch '\[domain\]') {
 # for the Join path (node.toml may have just been patched above, or
 # Bootstrap wrote it directly).
 if ([string]::IsNullOrWhiteSpace($OrgUnit)) {
-    $tomlText = Get-Content $NodeToml -Raw
+    $tomlText = [IO.File]::ReadAllText($NodeToml)
     if ($tomlText -match '(?m)^\s*org_hash\s*=\s*"([^"]+)"') {
         $OrgUnit = $Matches[1]
     } elseif ((Test-Path $ProvisionedToml) -and
-              ((Get-Content $ProvisionedToml -Raw) -match '(?m)^\s*org_hash\s*=\s*"([^"]+)"')) {
+              ([IO.File]::ReadAllText($ProvisionedToml) -match '(?m)^\s*org_hash\s*=\s*"([^"]+)"')) {
         $OrgUnit = $Matches[1]
     } else {
         throw "Cannot read org_hash from $NodeToml or $ProvisionedToml — pass -OrgUnit explicitly."
@@ -219,28 +186,11 @@ Write-Host "  Allowlisted SID $callerSid in node.toml windows_admin_sids."
 
 Write-Host ""
 Write-Host "[1/4] Starting DdsNode service..." -ForegroundColor Green
-# The MSI auto-starts DdsNode at install time with the stub node.toml
-# (no [domain] section, no admission cert). By the time we run, the
-# service is already RUNNING but holds stale config — Start-Service
-# is then a no-op and \\.\pipe\dds-api never opens. Stop first, wait
-# for full Stopped, then Start so the freshly patched node.toml is
-# loaded. WaitForStatus is the only way to be sure SCM has fully
-# released the SCM-state lock before we Start-Service again.
-$svc = Get-Service -Name DdsNode
-if ($svc.Status -ne 'Stopped') {
-    Stop-Service -Name DdsNode -Force
-    $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
-}
-Start-Service -Name DdsNode
-
-$pipePath = "\\.\pipe\dds-api"
-$ready = $false
-for ($i = 0; $i -lt 30; $i++) {
-    if (Test-Path $pipePath) { $ready = $true; break }
-    Start-Sleep -Milliseconds 500
-}
-if (-not $ready) { throw "DdsNode pipe $pipePath did not appear within 15s" }
-Write-Host "  Pipe ready: $pipePath"
+# The MSI starts DdsNode at install time with the stub node.toml (no
+# [domain] section), so this has to be a restart: the service must load the
+# node.toml patched above.
+Restart-DdsNodeService -DataRoot $DataRoot
+Write-Host "  DdsNode is ready."
 Write-Host "##DDS-DEVICE-ENROLL## phase=node-started"
 
 # ── 7. enroll device ──────────────────────────────────────────────
@@ -276,7 +226,7 @@ function Invoke-DdsNodePipe {
         $payload = $raw.Substring($sep + 4)
         $statusLine = ($head -split "`r`n")[0]
         if ($statusLine -notmatch '\s2\d\d\s') {
-            throw "API $Method $Path failed: $statusLine`n$payload"
+            throw (Get-ApiFailureText -What "The DDS service on this PC refused a setup step ($Path)." -StatusLine $statusLine -Body $payload)
         }
         return $payload
     } finally {
@@ -306,6 +256,7 @@ Write-Host "  device_urn: $deviceUrn"
 
 $nodeInfo = Invoke-DdsNodePipe -Method GET -Path "/v1/node/info"
 $nodePubkeyB64 = ($nodeInfo | ConvertFrom-Json).node_pubkey_b64
+$peerId = if ($nodeInfo -match '"peer_id"\s*:\s*"([^"]+)"') { $Matches[1] } else { '' }
 if (-not $nodePubkeyB64) { throw "Failed to extract node_pubkey_b64 from /v1/node/info response: $nodeInfo" }
 Write-Host "##DDS-DEVICE-ENROLL## phase=device-enrolled urn=$deviceUrn"
 
@@ -355,6 +306,7 @@ Write-Host "##DDS-DEVICE-ENROLL## phase=services-started"
 DEVICE_URN=$deviceUrn
 NODE_PUBKEY_B64=$nodePubkeyB64
 ORG_HASH=$OrgUnit
+PEER_ID=$peerId
 "@ | Set-Content -Path (Join-Path $DataRoot "join.env") -Encoding UTF8
 
 Write-Host ""
@@ -363,3 +315,5 @@ Write-Host "  Device enrollment complete" -ForegroundColor Green
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host "  Device URN: $deviceUrn"
 Write-Host "##DDS-DEVICE-ENROLL## phase=done"
+# DdsConsole.ps1 passes this script's exit code on.
+exit 0

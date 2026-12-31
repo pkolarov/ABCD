@@ -7,6 +7,8 @@
 //!  - `admit` on a hybrid domain without `--kem-pubkey` prints a warning
 //!  - `admit` on a legacy domain without `--kem-pubkey` succeeds silently
 
+mod cli_support;
+
 use std::process::{Command, Stdio};
 
 fn dds_node_bin() -> Command {
@@ -398,4 +400,86 @@ fn admit_legacy_domain_without_kem_pubkey_succeeds_silently() {
         cert.pq_kem_pubkey.is_none(),
         "legacy domain cert must not carry kem pubkey"
     );
+}
+
+/// The arguments of an `admit` for `peer_id` that writes to `out`.
+fn admit_args(domain: &std::path::Path, peer_id: &str, out: &std::path::Path) -> Vec<String> {
+    [
+        "admit",
+        "--domain-key",
+        domain.join("domain_key.bin").to_str().unwrap(),
+        "--domain",
+        domain.join("domain.toml").to_str().unwrap(),
+        "--peer-id",
+        peer_id,
+        "--out",
+        out.to_str().unwrap(),
+    ]
+    .map(str::to_string)
+    .to_vec()
+}
+
+fn admit(args: &[String], more: &[&str]) -> cli_support::Ran {
+    let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+    args.extend(more);
+    cli_support::run(&args)
+}
+
+#[test]
+fn admit_rejects_invalid_peer_id() {
+    let lab = cli_support::Lab::new();
+    let domain = lab.domain("dom", "acme.test", "");
+    let out = lab.path("cert.cbor");
+    // The name of the label instead of the value, and a cut-off value.
+    for bad in ["peer_id:", "12D3KooWcutOff", ""] {
+        let error = admit(&admit_args(&domain, bad, &out), &[]).error(2);
+        assert!(
+            error.starts_with(&format!("\"{bad}\" is not a valid peer ID.")),
+            "{error}"
+        );
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn ttl_days_rejects_zero_text_and_overflow() {
+    let lab = cli_support::Lab::new();
+    let domain = lab.domain("dom", "acme.test", "");
+    let out = lab.path("cert.cbor");
+    let args = admit_args(&domain, &libp2p::PeerId::random().to_string(), &out);
+    for bad in ["0", "abc", "-1", "1.5", "36501", "18446744073709551615"] {
+        assert_eq!(
+            admit(&args, &["--ttl-days", bad]).error(2),
+            format!(
+                "--ttl-days must be a whole number of days from 1 to 36500 (got \"{bad}\"). \
+                 Leave it out for a certificate that never expires."
+            )
+        );
+        assert!(!out.exists());
+    }
+    let shown = admit(&args, &["--ttl-days", "3650"]).ok().stdout;
+    let expires = cli_support::value(&shown, "expires:");
+    let cert = dds_node::domain_store::load_admission_cert(&out).unwrap();
+    let days = (cert.body.expires_at.unwrap() - cert.body.issued_at) / 86_400;
+    assert_eq!(days, 3650);
+    // The number for scripts, the date for people.
+    assert!(
+        expires.starts_with(&format!("{} (20", cert.body.expires_at.unwrap())),
+        "{expires}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn admit_does_not_change_output_directory_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = cli_support::Lab::new();
+    let domain = lab.domain("dom", "acme.test", "");
+    let shared = lab.path("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let peer_id = libp2p::PeerId::random().to_string();
+    admit(&admit_args(&domain, &peer_id, &shared.join("a.cbor")), &[]).ok();
+    let mode = std::fs::metadata(&shared).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o775);
 }

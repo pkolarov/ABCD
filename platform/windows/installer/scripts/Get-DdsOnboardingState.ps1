@@ -30,12 +30,18 @@
     Optional path to a *.dds provision bundle (from file association /
     "-BundlePath %1"). When set and there's no existing domain, the
     wizard should branch to JoinDomain pre-loaded.
+
+.PARAMETER UserSid
+    SID of the person at the PC. Defaults to the account running this script,
+    which is a different one when a standard user got through UAC with an
+    administrator's password.
 #>
 [CmdletBinding()]
 param(
     [string]$InstallRoot = "C:\Program Files\DDS",
     [string]$DataRoot    = "C:\ProgramData\DDS",
-    [string]$BundlePath  = ""
+    [string]$BundlePath  = "",
+    [string]$UserSid     = ""
 )
 
 Set-StrictMode -Version Latest
@@ -52,6 +58,7 @@ $NodeBin        = Join-Path $InstallRoot "bin\dds-node.exe"
 
 # ── Get current user SID ───────────────────────────────────────────
 function Get-CurrentUserSid {
+    if ($UserSid) { return $UserSid }
     try {
         return ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
     } catch {
@@ -73,12 +80,15 @@ function Test-CurrentUserHasVaultEntry {
     $sid = Get-CurrentUserSid
     if (-not $sid) { return $null }
 
-    # The DPAPI blob is opaque to us from PowerShell. We do a best-effort
-    # substring search for the SID encoded as UTF-16LE bytes — the vault
-    # serialization format embeds the SID as a wide string. If we can't
-    # read the file (ACL), we return $null and let the wizard decide.
+    # The vault is one DPAPI blob (machine scope), so the SID is only visible
+    # after decryption; the serialised format embeds it as a wide string. If
+    # we can't read or decrypt it, return $null and let the wizard decide.
+    $bytes = $null
     try {
-        $bytes = [IO.File]::ReadAllBytes($VaultPath)
+        Add-Type -AssemblyName System.Security
+        $bytes = [Security.Cryptography.ProtectedData]::Unprotect(
+            [IO.File]::ReadAllBytes($VaultPath), $null,
+            [Security.Cryptography.DataProtectionScope]::LocalMachine)
         $needle = [Text.Encoding]::Unicode.GetBytes($sid)
         # Tiny KMP-free search: cheap and the vault file is small.
         for ($i = 0; $i -le ($bytes.Length - $needle.Length); $i++) {
@@ -91,6 +101,8 @@ function Test-CurrentUserHasVaultEntry {
         return $false
     } catch {
         return $null
+    } finally {
+        if ($bytes) { [Array]::Clear($bytes, 0, $bytes.Length) }
     }
 }
 
@@ -133,7 +145,7 @@ $nodeServiceState  = Get-DdsNodeServiceState
 $nodePipeOpen      = Test-DdsNodePipeOpen
 $bundleValid       = Test-BundlePathValid -Path $BundlePath
 $resume            = Read-ResumeMarker
-$userSid           = Get-CurrentUserSid
+$currentSid        = Get-CurrentUserSid
 $vaultHasUser      = $null
 if ($domainProvisioned) {
     $vaultHasUser = Test-CurrentUserHasVaultEntry
@@ -172,7 +184,7 @@ else {
     BundlePath         = $BundlePath
     BundleValid        = $bundleValid
     ResumeMarker       = $resume
-    CurrentUserSid     = $userSid
+    CurrentUserSid     = $currentSid
     VaultHasCurrentUser = $vaultHasUser   # $true / $false / $null (unknown)
     DomainTomlPath     = $DomainTomlPath
     AdmissionPath      = $AdmissionPath

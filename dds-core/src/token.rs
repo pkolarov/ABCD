@@ -83,6 +83,50 @@ pub mod purpose {
     /// are honored when evaluating `PolicyScope.device_tags` /
     /// `PolicyScope.org_units`. Closes M-7 in the security review.
     pub const DEVICE_SCOPE: &str = "dds:device-scope";
+
+    /// The everyday approval: the subject may sign in through DDS.
+    pub const SESSION: &str = "dds:session";
+
+    /// Group memberships are `dds:group:<name>`; the name is free-form.
+    pub const GROUP_PREFIX: &str = "dds:group:";
+
+    /// `dds:admin-vouch:<purpose>` lets a non-bootstrap admin vouch for
+    /// `<purpose>`. H-8 in the security review.
+    pub const ADMIN_VOUCH_PREFIX: &str = "dds:admin-vouch:";
+
+    /// Every fixed `dds:` purpose the product acts on. Admin tooling
+    /// checks typed purposes against this list, because a vouch for a
+    /// misspelled purpose is valid on the wire and simply grants nothing
+    /// anybody asked for.
+    pub const KNOWN: &[&str] = &[
+        SESSION,
+        ADMIN,
+        POLICY_PUBLISHER_WINDOWS,
+        POLICY_PUBLISHER_MACOS,
+        POLICY_PUBLISHER_LINUX,
+        SOFTWARE_PUBLISHER,
+        SELF_UPDATE_PUBLISHER,
+        DEVICE_SCOPE,
+    ];
+
+    /// Whether `purpose` may be vouched for. The `dds:` namespace is
+    /// closed (the fixed list, named groups, and `dds:admin-vouch:` of a
+    /// grantable purpose, which may be such a right itself); every other
+    /// namespace belongs to the applications using DDS and is not judged
+    /// here.
+    pub fn is_grantable(purpose: &str) -> bool {
+        let mut purpose = purpose;
+        while let Some(inner) = purpose.strip_prefix(ADMIN_VOUCH_PREFIX) {
+            purpose = inner;
+        }
+        if purpose.is_empty() || purpose.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return false;
+        }
+        if let Some(group) = purpose.strip_prefix(GROUP_PREFIX) {
+            return !group.is_empty();
+        }
+        !purpose.starts_with("dds:") || KNOWN.contains(&purpose)
+    }
 }
 
 /// The type of a Vouchsafe token.
@@ -154,6 +198,27 @@ pub struct TokenPayload {
     /// CBOR-encoded domain-specific payload (signed along with all other fields).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_cbor: Option<Vec<u8>>,
+}
+
+impl TokenPayload {
+    /// Refuse an ID that could forge a line of a list or a log, or show as
+    /// another ID, wherever it is displayed. Peers choose these texts
+    /// freely. Spaces are allowed: identities with one exist.
+    pub fn check_ids(&self) -> Result<(), TokenError> {
+        let ids = [
+            ("jti", Some(&self.jti)),
+            ("iss", Some(&self.iss)),
+            ("sub", Some(&self.sub)),
+            ("vch_iss", self.vch_iss.as_ref()),
+            ("revokes", self.revokes.as_ref()),
+        ];
+        for (field, id) in ids {
+            if id.is_some_and(|id| id.chars().any(crate::text::can_forge)) {
+                return Err(TokenError::UnprintableId(field));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A signed Vouchsafe token: payload + signature (scheme-aware).
@@ -245,6 +310,23 @@ impl Token {
     ) -> Result<Self, TokenError> {
         let classical = crate::crypto::Ed25519Only::from_bytes(&signing_key.to_bytes());
         Self::create(payload, |msg| classical.sign(msg))
+    }
+
+    /// Sign whatever `payload` says, as a hostile or older peer can. Only
+    /// for tests of what other nodes refuse.
+    #[doc(hidden)]
+    pub fn sign_unchecked(payload: TokenPayload, signing_key: &ed25519_dalek::SigningKey) -> Self {
+        let payload_bytes = encode_token_payload(&payload);
+        let mut signed = TOKEN_V2_DOMAIN_TAG.to_vec();
+        signed.extend_from_slice(&payload_bytes);
+        let signature =
+            crate::crypto::Ed25519Only::from_bytes(&signing_key.to_bytes()).sign(&signed);
+        Self {
+            payload,
+            payload_bytes,
+            signature,
+            wire_version: TOKEN_WIRE_V2,
+        }
     }
 
     /// Explicitly sign at v1 — only for tests pinning historical
@@ -432,7 +514,7 @@ fn validate_shape(payload: &TokenPayload) -> Result<(), TokenError> {
     if payload.kind == TokenKind::Revoke && payload.revokes.is_none() {
         return Err(TokenError::RevokeMissingTarget);
     }
-    Ok(())
+    payload.check_ids()
 }
 
 fn cbor_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, TokenError> {
@@ -478,6 +560,10 @@ pub enum TokenError {
     /// An attacker reaching this branch is trying to exploit the
     /// non-canonical-signature path that motivated v2.
     NonCanonicalPayload,
+    /// The named field holds a character no ID may have; see
+    /// [`TokenPayload::check_ids`]. The value itself is left out on
+    /// purpose, because this text is logged.
+    UnprintableId(&'static str),
 }
 
 impl fmt::Display for TokenError {
@@ -505,6 +591,12 @@ impl fmt::Display for TokenError {
             }
             TokenError::NonCanonicalPayload => {
                 write!(f, "v2 token payload is not canonical CBOR")
+            }
+            TokenError::UnprintableId(field) => {
+                write!(
+                    f,
+                    "{field} has a line break, a control character or a direction mark"
+                )
             }
         }
     }
@@ -542,6 +634,43 @@ mod tests {
         assert!(token.verify_signature().is_ok());
         assert!(token.verify_issuer_binding().is_ok());
         assert!(token.validate().is_ok());
+    }
+
+    #[test]
+    fn an_id_that_can_forge_a_line_is_refused_and_a_space_is_not() {
+        let ident = Identity::generate("front desk", &mut OsRng);
+        let good = Token::sign(make_attest_payload(&ident), &ident.signing_key).unwrap();
+        assert_eq!(good.validate(), Ok(()));
+
+        let hostile = Identity::generate("a\nb", &mut OsRng);
+        let mut cases = vec![("iss", make_attest_payload(&hostile), &hostile)];
+        for (field, bad) in [("jti", "x\u{2028}y"), ("sub", "x\u{202e}y")] {
+            let mut p = make_attest_payload(&ident);
+            match field {
+                "jti" => p.jti = bad.into(),
+                _ => p.sub = bad.into(),
+            }
+            cases.push((field, p, &ident));
+        }
+        let mut vouch = make_attest_payload(&ident);
+        vouch.kind = TokenKind::Vouch;
+        vouch.vch_iss = Some("a\tb".into());
+        vouch.vch_sum = Some("00".into());
+        cases.push(("vch_iss", vouch, &ident));
+        let mut revoke = make_attest_payload(&ident);
+        revoke.kind = TokenKind::Revoke;
+        revoke.exp = None;
+        revoke.revokes = Some("a\u{1b}[8m".into());
+        cases.push(("revokes", revoke, &ident));
+
+        for (field, payload, signer) in cases {
+            let refused = Some(TokenError::UnprintableId(field));
+            let made = Token::sign(payload.clone(), &signer.signing_key).err();
+            assert_eq!(made, refused, "making it");
+            let received = Token::sign_unchecked(payload, &signer.signing_key);
+            assert!(received.verify_signature().is_ok());
+            assert_eq!(received.validate().err(), refused, "receiving it");
+        }
     }
 
     #[test]
@@ -1068,6 +1197,39 @@ mod tests {
         match Token::from_cbor(&env) {
             Err(TokenError::UnsupportedWireVersion(99)) => {}
             other => panic!("expected UnsupportedWireVersion(99), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grantable_purposes_are_a_closed_list_inside_the_dds_namespace() {
+        for ok in purpose::KNOWN {
+            assert!(purpose::is_grantable(ok), "{ok} must be grantable");
+        }
+        for ok in [
+            "dds:group:backend-devs",
+            "dds:admin-vouch:dds:session",
+            "dds:admin-vouch:dds:group:employees",
+            // The right to hand the right on.
+            "dds:admin-vouch:dds:admin-vouch:dds:session",
+            // Another namespace: an application's own purpose.
+            "acme:payroll",
+        ] {
+            assert!(purpose::is_grantable(ok), "{ok} must be grantable");
+        }
+        for bad in [
+            "",
+            "dds:sesion",
+            "dds:admn",
+            "dds:",
+            "dds:group:",
+            "dds:admin-vouch:",
+            "dds:admin-vouch:dds:sesion",
+            "dds:admin-vouch:dds:admin-vouch:",
+            "dds:admin-vouch:dds:admin-vouch:dds:sesion",
+            "dds:session ",
+            "dds:session\n",
+        ] {
+            assert!(!purpose::is_grantable(bad), "{bad:?} must be refused");
         }
     }
 }

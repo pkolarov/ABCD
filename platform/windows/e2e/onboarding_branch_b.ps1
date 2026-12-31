@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     E2E assertions for Onboarding Wizard — Branch B (join an existing domain).
 

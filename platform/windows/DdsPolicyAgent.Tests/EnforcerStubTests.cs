@@ -73,7 +73,7 @@ public class EnforcerStubTests
     }
 
     [Fact]
-    public async Task SoftwareInstaller_install_requires_source_url()
+    public async Task SoftwareInstaller_install_requires_source()
     {
         var ops = new InMemorySoftwareOperations();
         var e = new SoftwareInstaller(ops, NullLogger<SoftwareInstaller>.Instance);
@@ -83,7 +83,9 @@ public class EnforcerStubTests
 
         var outcome = await e.ApplyAsync(directive, EnforcementMode.Enforce);
         Assert.Equal(EnforcementStatus.Failed, outcome.Status);
-        Assert.Contains("source_url", outcome.Error);
+        Assert.Equal(
+            "Cannot install com.example.editor: the assignment has no source, the download address of the package.",
+            outcome.Error);
     }
 
     [Fact]
@@ -308,17 +310,17 @@ public class EnforcerStubTests
     }
 
     [Fact]
-    public void AccountEnforcer_ExtractManagedKey_returns_username_for_create()
+    public void AccountEnforcer_ExtractDesiredKey_returns_username_for_create()
     {
         var item = JsonDocument.Parse("""{"username":"alice","action":"Create"}""").RootElement;
-        Assert.Equal("alice", AccountEnforcer.ExtractManagedKey(item));
+        Assert.Equal("alice", AccountEnforcer.ExtractDesiredKey(item));
     }
 
     [Fact]
-    public void AccountEnforcer_ExtractManagedKey_returns_null_for_delete()
+    public void AccountEnforcer_ExtractDesiredKey_returns_null_for_delete()
     {
         var item = JsonDocument.Parse("""{"username":"alice","action":"Delete"}""").RootElement;
-        Assert.Null(AccountEnforcer.ExtractManagedKey(item));
+        Assert.Null(AccountEnforcer.ExtractDesiredKey(item));
     }
 
     [Fact]
@@ -383,22 +385,15 @@ public class EnforcerStubTests
         Assert.Contains("Users", groups);
     }
 
-    [Fact]
-    public void SoftwareInstaller_ExtractManagedKey_returns_packageId_for_install()
+    [Theory]
+    [InlineData("Install")]
+    [InlineData("Update")]
+    [InlineData("Uninstall")]
+    public void SoftwareInstaller_ExtractDesiredKey_returns_packageId_for_every_action(string action)
     {
-        var item = JsonDocument.Parse("""
-        {"package_id":"com.example.editor","action":"Install"}
-        """).RootElement;
-        Assert.Equal("com.example.editor", SoftwareInstaller.ExtractManagedKey(item));
-    }
-
-    [Fact]
-    public void SoftwareInstaller_ExtractManagedKey_returns_null_for_uninstall()
-    {
-        var item = JsonDocument.Parse("""
-        {"package_id":"com.example.editor","action":"Uninstall"}
-        """).RootElement;
-        Assert.Null(SoftwareInstaller.ExtractManagedKey(item));
+        var item = JsonDocument.Parse(
+            $$"""{"package_id":"com.example.editor","action":"{{action}}"}""").RootElement;
+        Assert.Equal("com.example.editor", SoftwareInstaller.ExtractDesiredKey(item));
     }
 
     [Fact]

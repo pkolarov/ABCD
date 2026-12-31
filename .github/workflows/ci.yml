@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # For a tag on a commit that had no run of its own (require-green-ci.sh).
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -212,7 +214,7 @@ jobs:
       # cycles; the regression only surfaced when an operator tried
       # to provision against a FIDO2-protected bundle.
       - name: Build dds-node + dds CLI (release, for MSI staging)
-        run: cargo build -p dds-node -p dds-cli --features dds-node/fido2 --target x86_64-pc-windows-msvc --release
+        run: cargo build -p dds-node -p dds-cli --features dds-node/fido2,dds-cli/fido2 --target x86_64-pc-windows-msvc --release
       - name: Install WiX
         run: dotnet tool install --global wix --version 5.0.2
       - name: Publish DdsPolicyAgent for MSI staging
@@ -232,6 +234,27 @@ jobs:
           /p:Platform=x64
           /m
           /verbosity:minimal
+      # powershell = Windows PowerShell 5.1, which is what customers' PCs use.
+      - name: Check and test the PowerShell scripts
+        shell: powershell
+        run: platform\windows\installer\Test-Scripts.ps1
+      # A service that cannot start must stop with its reason in the log, not
+      # stay "Running" without a node behind it.
+      - name: Windows service stops when the node cannot start
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path target\x86_64-pc-windows-msvc\release\dds-node.exe).Path
+          $cfg = Join-Path $env:RUNNER_TEMP 'broken.toml'
+          Set-Content $cfg 'data_dir = '
+          New-Service -Name DdsNode -StartupType Manual -BinaryPathName "`"$exe`" service-run --config `"$cfg`"" | Out-Null
+          sc.exe start DdsNode
+          Start-Sleep -Seconds 10
+          $status = (Get-Service DdsNode).Status
+          sc.exe query DdsNode
+          sc.exe delete DdsNode
+          if ($status -ne 'Stopped') { throw "DdsNode is $status although its config is broken" }
+          if (-not (Select-String -Path "$env:ProgramData\DDS\logs\dds-node.log" -SimpleMatch 'Cannot read' -Quiet)) { throw 'the reason is not in dds-node.log' }
+          exit 0
       - name: Stage binaries for MSI
         shell: pwsh
         run: |
@@ -332,6 +355,16 @@ jobs:
           done < <(find platform -type f -name '*.sh' -not -path '*/bin/*' -not -path '*/obj/*')
           if [ "$fail" -eq 0 ]; then echo "All platform shell scripts: syntax OK"; fi
           exit "$fail"
+      - name: Syntax-check the macOS package scripts
+        run: |
+          zsh -n platform/macos/packaging/scripts/preinstall
+          zsh -n platform/macos/packaging/scripts/postinstall
+      - name: Test the release gate
+        run: bash .github/scripts/require-green-ci.test.sh
+      - name: Test the Linux operator commands and packaging
+        run: bash platform/linux/tests/run-tests.sh
+      - name: Test the macOS operator commands (the part that needs no Mac)
+        run: platform/macos/tests/wizards/run.zsh
       - name: Shellcheck bash scripts (advisory)
         run: |
           while IFS= read -r f; do
@@ -339,3 +372,44 @@ jobs:
               *bash*|*/sh) echo "== $f =="; shellcheck -S warning "$f" || true ;;
             esac
           done < <(find platform -type f -name '*.sh' -not -path '*/bin/*' -not -path '*/obj/*')
+
+  macos-operator-scripts:
+    # The wizards use osascript, launchctl and security, so their full test
+    # suite needs a Mac. The two-node test runs real nodes on 127.0.0.1.
+    name: macOS operator scripts
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the macOS operator commands
+        run: platform/macos/tests/wizards/run.zsh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build node, command line and test publisher
+        run: cargo build -p dds-node --bin dds-node --bin dds-macos-e2e && cargo build -p dds-cli
+      - name: Two nodes on one Mac
+        run: platform/macos/e2e/two-nodes-test.sh
+      - name: A second admin, promoted and demoted
+        run: DDS_BIN="$PWD/target/debug" platform/macos/e2e/two-admins-test.sh
+
+  linux-two-admins:
+    # Real nodes on 127.0.0.1 and the real Linux operator commands.
+    name: Linux second admin, promoted and demoted
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build node and command line
+        run: cargo build -p dds-node --bin dds-node && cargo build -p dds-cli
+      - name: Two admins
+        run: DDS_BIN="$PWD/target/debug" platform/linux/e2e/two-admins-test.sh linux
+
+  native-portable:
+    # The decisions and texts of the Windows logon screen, bridge and tray,
+    # without Windows. The windows-native job runs them again with MSVC.
+    name: windows native rules and texts (portable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run the portable native tests
+        run: sh platform/windows/native/Tests/build_portable_tests.sh

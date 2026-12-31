@@ -10,6 +10,7 @@
 
 #include <windows.h>
 #include <cstdint>
+#include "../DdsCommon/IpcErrorCodes.h"   // namespace IPC_ERROR
 
 #pragma pack(push, 1)
 
@@ -110,39 +111,6 @@ namespace IPC_AUTH_METHOD
 }
 
 // ============================================================================
-// Error Codes
-// ============================================================================
-
-namespace IPC_ERROR
-{
-    constexpr UINT32 SUCCESS            = 0;
-    constexpr UINT32 DEVICE_NOT_FOUND   = 1;
-    constexpr UINT32 DEVICE_BUSY        = 2;
-    constexpr UINT32 AUTH_TIMEOUT       = 3;
-    constexpr UINT32 AUTH_FAILED        = 4;
-    constexpr UINT32 USER_CANCELLED     = 5;
-    constexpr UINT32 PIN_BLOCKED        = 6;
-    constexpr UINT32 FINGERPRINT_FAILED = 7;
-    constexpr UINT32 NO_CREDENTIAL      = 8;
-    constexpr UINT32 SERVICE_ERROR      = 9;
-    constexpr UINT32 VAULT_ERROR        = 10;
-    constexpr UINT32 CTAP_ERROR         = 11;
-    constexpr UINT32 PIV_ERROR          = 12;
-    constexpr UINT32 DDS_API_ERROR      = 13;
-    constexpr UINT32 DDS_TOKEN_EXPIRED  = 14;
-    constexpr UINT32 AUTH_CANCELLED     = 15;
-
-    // --- AD coexistence error codes (AD-13 / AD-14, see
-    //     docs/windows-ad-coexistence-spec.md §4.4) ---
-    constexpr UINT32 STALE_VAULT_PASSWORD       = 16;  // Stored Windows password no longer matches AD
-    constexpr UINT32 AD_PASSWORD_CHANGE_REQUIRED = 17; // Domain password marked as must-change
-    constexpr UINT32 AD_PASSWORD_EXPIRED        = 18;  // Domain password expired
-    constexpr UINT32 PRE_ENROLLMENT_REQUIRED    = 19;  // AD/Hybrid host with no vault entry
-    constexpr UINT32 UNSUPPORTED_HOST           = 20;  // Entra-only or other unsupported JoinState
-    constexpr UINT32 ACCOUNT_NOT_FOUND          = 21;  // SID no longer resolves to a directory account
-}
-
-// ============================================================================
 // Named Pipe Configuration
 // ============================================================================
 
@@ -151,10 +119,17 @@ namespace IPC_PIPE
     // NOTE: Avoid names that collide with Windows NTSTATUS / WinSock macros
     // (STATUS_TIMEOUT = 0x102, CONNECT_TIMEOUT, etc.)
     constexpr const wchar_t* PIPE_NAME              = L"\\\\.\\pipe\\DdsBridge";
-    constexpr DWORD          BUFFER_SIZE            = 8192;
+    constexpr DWORD          BUFFER_SIZE            = 8192;    // requests, and every reply except user lists
+    // User lists: 16 people need 25618 bytes. With 8192 only four fit and the
+    // fifth person got no logon tile.
+    constexpr DWORD          RESPONSE_BUFFER_SIZE   = 32768;
     constexpr DWORD          MAX_INSTANCES          = 10;
     constexpr DWORD          PIPE_CONNECT_MS        = 5000;    // 5 seconds
     constexpr DWORD          PIPE_STATUS_MS         = 2000;    // 2 seconds
+    // The bridge may spend 3 seconds looking for the node before it answers a
+    // user-list request from the vault. Only for callers that are not on a
+    // LogonUI thread.
+    constexpr DWORD          PIPE_LIST_MS           = 5000;    // 5 seconds
     constexpr DWORD          AUTH_TIMEOUT_MS        = 60000;   // 60 seconds
     constexpr DWORD          KEEPALIVE_TIMEOUT_MS   = 30000;   // 30 seconds
     // Raw-CTAP fallback getAssertion window. Strictly shorter than AUTH_TIMEOUT_MS

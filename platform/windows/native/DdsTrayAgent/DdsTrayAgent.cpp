@@ -3,15 +3,18 @@
 //
 // Runs as a hidden window with a Shell_NotifyIconW tray icon.
 // Context menu provides: Enroll FIDO2 Key, Admin Setup, Approve Enrollments, Exit.
+//
+// Windows starts it at sign-in without administrator rights, and the vault and
+// the node's pipe only admit SYSTEM and elevated administrators. A step that
+// needs them runs in a second, elevated copy: --action=<step> --user-sid=<SID>.
+// That copy has no tray icon, does the one step and ends; exit code 0 = done.
 
 #include "resource.h"
 #include "EnrollmentFlow.h"
 #include "AdminFlow.h"
 #include "RefreshVaultFlow.h"
 #include "PasswordChangeMonitor.h"
-#include "CredentialVault.h"
-#include "DdsNodeHttpClient.h"
-#include "Configuration.h"
+#include "TrayCommon.h"
 #include "FileLog.h"
 
 #include <windows.h>
@@ -19,7 +22,6 @@
 #include <commctrl.h>
 #include <wtsapi32.h>
 #include <strsafe.h>
-#include <sddl.h>       // ConvertSidToStringSidW
 #include <vector>
 
 #pragma comment(lib, "comctl32.lib")
@@ -34,6 +36,10 @@ static HWND      g_hWnd = NULL;
 static NOTIFYICONDATAW g_nid = {};
 static const wchar_t* WINDOW_CLASS = L"DdsTrayAgentWndClass";
 static const wchar_t* WINDOW_TITLE = L"DDS Tray Agent";
+
+// The person the step is for, in an elevated copy; empty in the normal tray.
+static std::wstring g_forUserSid;
+static bool         g_stepOpen = false; // one step at a time
 
 // ---------------------------------------------------------------------------
 // Installed product version — stamped by the MSI at HKLM\SOFTWARE\DDS\Version.
@@ -127,68 +133,196 @@ static void ShowTrayMenu(HWND hwnd)
 // Status display
 // ---------------------------------------------------------------------------
 
+static bool IsMachineProvisioned()
+{
+    // The file is only visible to administrators; the published value is for
+    // everybody else.
+    return dds::ReadProvisioned() || dds::DomainFileVisible();
+}
+
 static void ShowStatus(HWND hwnd)
 {
-    // Quick status check: try to reach dds-node
-    CDdsNodeHttpClient httpClient;
     CDdsConfiguration config;
     config.Load();
-    // A-2: prefer ApiAddr (carries the pipe:<name> scheme for H-7
-    // step-2b's named-pipe transport). Bootstrap-DdsDomain.ps1
-    // generates node.toml with `api_addr = "pipe:dds-api"` only — no
-    // TCP listener — so SetPort alone gives WinHTTP error 12029.
-    if (!config.ApiAddr().empty()) {
-        httpClient.SetBaseUrl(config.ApiAddr());
-    } else {
-        httpClient.SetPort(config.DdsNodePort());
-    }
-    // A-3 fail-closed: load the per-install HMAC secret so the tray
-    // agent can verify response-body MACs the same way the Auth Bridge
-    // does. Without this, every reply is dropped with
-    // "MAC verification failed over pipe ... — dropping response".
-    if (!config.HmacSecretPath().empty()) {
-        httpClient.LoadHmacSecret(config.HmacSecretPath());
-    }
-
-    DdsEnrolledUsersResult result = httpClient.GetEnrolledUsers(config.DeviceUrn());
+    CDdsNodeHttpClient httpClient;
+    ConnectToNode(config, httpClient);
 
     wchar_t ver[64];
     GetInstalledVersion(ver, ARRAYSIZE(ver));
 
-    wchar_t msg[512];
-    if (result.success)
+    dds::TrayStatus status;
+    status.version     = ver;
+    status.provisioned = IsMachineProvisioned();
+    status.myKey       = CurrentUserVaultKnowledge();
+
+    // Being refused at the pipe still proves that the service runs. Only the
+    // number of people needs administrator rights, and it is not worth a prompt.
+    const DdsNodeInfoResult info = httpClient.GetNodeInfo();
+    if (info.success)
     {
-        swprintf_s(msg,
-            L"DDS Tray Agent  v%s\n\n"
-            L"Node connection: OK\n"
-            L"Enrolled users: %zu\n"
-            L"Port: %lu\n"
-            L"RP ID: %hs",
-            ver,
-            result.users.size(),
-            (unsigned long)config.DdsNodePort(),
-            config.RpId().c_str());
+        const DdsEnrolledUsersResult users = httpClient.GetEnrolledUsers(config.DeviceUrn());
+        status.peopleKnown = users.success;
+        status.people      = users.users.size();
     }
-    else
+    else if (info.link == dds::NodeLink::NotRunning || NodeOpenError(config) != ERROR_ACCESS_DENIED)
     {
-        swprintf_s(msg,
-            L"DDS Tray Agent  v%s\n\n"
-            L"Node connection: FAILED\n"
-            L"Error: %hs\n"
-            L"Port: %lu",
-            ver,
-            result.errorMessage.c_str(),
-            (unsigned long)config.DdsNodePort());
+        status.serviceProblem = dds::WidenUtf8(info.errorMessage);
     }
 
-    MessageBoxW(hwnd, msg, L"DDS Status", MB_OK | MB_ICONINFORMATION);
+    ShowTrayMessage(hwnd, L"DDS Status", dds::StatusText(status),
+                    MB_OK | (status.serviceProblem.empty() ? MB_ICONINFORMATION : MB_ICONWARNING));
+}
+
+// ---------------------------------------------------------------------------
+// Menu steps
+// ---------------------------------------------------------------------------
+
+static bool RunStepHere(HWND hwnd, dds::TrayAction action)
+{
+    switch (action)
+    {
+    case dds::TrayAction::Enroll:  return RunEnrollmentFlow(hwnd, g_forUserSid);
+    case dds::TrayAction::Refresh: return RunRefreshVaultFlow(hwnd, g_forUserSid);
+    case dds::TrayAction::Approve: return RunAdminApproveFlow(hwnd);
+    case dds::TrayAction::Setup:   return RunAdminSetupFlow(hwnd, g_forUserSid);
+    case dds::TrayAction::Status:  ShowStatus(hwnd); return true;
+    case dds::TrayAction::None:    break;
+    }
+    return false;
+}
+
+// Starts this program again as administrator for one step and waits for it,
+// while the tray icon stays alive. True when the step was finished.
+static bool RunStepElevated(HWND hwnd, dds::TrayAction action)
+{
+    static const wchar_t* const kTitle = L"DDS";
+
+    dds::TrayArgs args;
+    args.action = action;
+    wchar_t exePath[MAX_PATH] = {};
+    const DWORD len = GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    if (!GetCurrentUserSid(args.userSid) || len == 0 || len >= MAX_PATH)
+    {
+        ShowTrayMessage(hwnd, kTitle, dds::UserText(dds::UserMsg::RequestFailed), MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    if (ShowTrayMessage(hwnd, kTitle, dds::UserText(dds::UserMsg::NeedsAdministrator),
+                        MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+        return false;
+
+    const std::wstring params = dds::BuildTrayArgs(args);
+    SHELLEXECUTEINFOW sei = {};
+    sei.cbSize       = sizeof(sei);
+    sei.fMask        = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb       = L"runas";
+    sei.lpFile       = exePath;
+    sei.lpParameters = params.c_str();
+    sei.nShow        = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei))
+    {
+        const DWORD err = GetLastError();
+        FileLog::Writef("DdsTrayAgent: elevated start failed, error %lu\n", err);
+        ShowTrayMessage(hwnd, kTitle,
+            dds::UserText(err == ERROR_CANCELLED ? dds::UserMsg::ElevationDeclined
+                                                 : dds::UserMsg::RequestFailed),
+            MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    if (sei.hProcess == NULL)
+        return false;
+
+    DWORD exitCode = 1;
+    for (;;)
+    {
+        const DWORD w = MsgWaitForMultipleObjects(1, &sei.hProcess, FALSE, INFINITE, QS_ALLINPUT);
+        if (w != WAIT_OBJECT_0 + 1)
+        {
+            GetExitCodeProcess(sei.hProcess, &exitCode);
+            break;
+        }
+        MSG msg;
+        bool quit = false;
+        while (!quit && PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+        {
+            if (msg.message == WM_QUIT)
+            {
+                PostQuitMessage(static_cast<int>(msg.wParam)); // for the main loop
+                quit = true;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (quit)
+            break;
+    }
+    CloseHandle(sei.hProcess);
+    return exitCode == 0;
+}
+
+// Runs one menu step. What it needs is checked before the person types a
+// password or touches a key.
+static bool RunTrayStep(HWND hwnd, dds::TrayAction action)
+{
+    if (g_stepOpen)
+    {
+        ShowTrayMessage(hwnd, L"DDS", dds::UserText(dds::UserMsg::StepAlreadyOpen),
+                        MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+    g_stepOpen = true;
+
+    CDdsConfiguration config;
+    config.Load();
+    const bool elevated  = IsProcessElevated();
+    const bool needsNode = action != dds::TrayAction::Refresh && action != dds::TrayAction::Status;
+    DWORD vaultError = ERROR_SUCCESS;
+    if (action == dds::TrayAction::Enroll || action == dds::TrayAction::Refresh)
+        vaultError = VaultOpenError();
+    else if (action == dds::TrayAction::Setup && !elevated)
+        vaultError = ERROR_ACCESS_DENIED; // remembers the new key under HKLM
+
+    bool done = false;
+    switch (dds::TrayPreflight(elevated, vaultError,
+                               needsNode ? NodeOpenError(config) : ERROR_SUCCESS, needsNode))
+    {
+    case dds::TrayStep::Proceed:
+        done = RunStepHere(hwnd, action);
+        break;
+    case dds::TrayStep::NodeDown:
+        ShowTrayMessage(hwnd, L"DDS",
+            dds::UserText(action == dds::TrayAction::Enroll ? dds::UserMsg::EnrollNotReady
+                                                            : dds::UserMsg::ServiceNotRunning),
+            MB_OK | MB_ICONWARNING);
+        break;
+    case dds::TrayStep::NeedElevation:
+        if (g_forUserSid.empty())
+            done = RunStepElevated(hwnd, action);
+        else // this is the elevated copy, and Windows gave it no more rights
+            ShowTrayMessage(hwnd, L"DDS", dds::UserText(dds::UserMsg::ElevationDeclined),
+                            MB_OK | MB_ICONWARNING);
+        break;
+    }
+    g_stepOpen = false;
+
+    // Not in the elevated copy: it may run as somebody else.
+    if (done && g_forUserSid.empty() &&
+        (action == dds::TrayAction::Enroll || action == dds::TrayAction::Refresh))
+        PasswordChangeMonitor::PasswordSaved();
+    return done;
+}
+
+static void RefreshForMonitor(HWND hwnd)
+{
+    RunTrayStep(hwnd, dds::TrayAction::Refresh);
 }
 
 // ---------------------------------------------------------------------------
 // Onboarding nudge — if this machine is provisioned but the current user
 // has no vault entry, show a balloon notification at most once per day so
-// the user discovers the FIDO2 enrollment wizard. Click → launches
-// DdsConsole.ps1 -Mode EnrollUser.
+// the user discovers security-key sign-in. Click → "Enroll FIDO2 Key". (Not
+// the console: it needs the person themselves to be an administrator.)
 //
 // Triggered once shortly after tray startup. The PasswordChangeMonitor's
 // existing 60s poll loop is *not* re-used here — we only want to fire
@@ -197,34 +331,6 @@ static void ShowStatus(HWND hwnd)
 
 static UINT_PTR g_nudgeTimerId = 0;
 static const UINT NUDGE_TIMER_ID = 0x4444;
-
-static bool GetCurrentUserSidW(std::wstring& outSid)
-{
-    HANDLE hToken = NULL;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) return false;
-    DWORD len = 0;
-    GetTokenInformation(hToken, TokenUser, NULL, 0, &len);
-    std::vector<BYTE> buf(len);
-    BOOL ok = GetTokenInformation(hToken, TokenUser, buf.data(), len, &len);
-    CloseHandle(hToken);
-    if (!ok) return false;
-    LPWSTR sidStr = NULL;
-    if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid, &sidStr))
-        return false;
-    outSid = sidStr;
-    LocalFree(sidStr);
-    return true;
-}
-
-static bool IsMachineProvisioned()
-{
-    // Cheap check: %ProgramData%\DDS\node-data\domain.toml present.
-    wchar_t pd[MAX_PATH] = {};
-    if (!GetEnvironmentVariableW(L"ProgramData", pd, MAX_PATH)) return false;
-    std::wstring p = pd;
-    p += L"\\DDS\\node-data\\domain.toml";
-    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
-}
 
 static bool ShouldShowNudgeToday()
 {
@@ -273,41 +379,13 @@ static void ShowEnrollNudgeBalloon(HWND hwnd)
     FileLog::Write("DdsTrayAgent: nudge balloon shown\n");
 }
 
-static void LaunchOnboardingWizardEnrollUser()
-{
-    // Locate DdsConsole.ps1 next to ourselves (\Program Files\DDS\bin\).
-    wchar_t exePath[MAX_PATH] = {};
-    GetModuleFileNameW(NULL, exePath, MAX_PATH);
-    std::wstring binDir(exePath);
-    size_t slash = binDir.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) binDir.resize(slash);
-    std::wstring scriptPath = binDir + L"\\DdsConsole.ps1";
-
-    std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"";
-    args += scriptPath;
-    args += L"\" -Mode EnrollUser";
-
-    SHELLEXECUTEINFOW sei = {};
-    sei.cbSize = sizeof(sei);
-    sei.fMask  = SEE_MASK_NOASYNC;
-    sei.lpVerb = L"open";
-    sei.lpFile = L"powershell.exe";
-    sei.lpParameters = args.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    ShellExecuteExW(&sei);
-}
-
 static void CheckAndShowEnrollNudge(HWND hwnd)
 {
     if (!IsMachineProvisioned()) return;
 
-    std::wstring sid;
-    if (!GetCurrentUserSidW(sid)) return;
-
-    CCredentialVault vault;
-    vault.Load();
-    auto entries = vault.FindByUserSid(sid);
-    if (!entries.empty()) return;  // already enrolled
+    // Only when it is certain: a person who has a key must not be told to
+    // register one.
+    if (CurrentUserVaultKnowledge() != dds::VaultKnowledge::None) return;
 
     if (!ShouldShowNudgeToday()) return;
 
@@ -329,12 +407,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         else if (LOWORD(lParam) == WM_LBUTTONDBLCLK)
         {
-            ShowStatus(hwnd);
+            RunTrayStep(hwnd, dds::TrayAction::Status);
         }
         else if (LOWORD(lParam) == /*NIN_BALLOONUSERCLICK*/ (WM_USER + 5))
         {
-            // Click on the "Set up passwordless sign-in" balloon → wizard.
-            LaunchOnboardingWizardEnrollUser();
+            // Click on the "Set up passwordless sign-in" balloon.
+            RunTrayStep(hwnd, dds::TrayAction::Enroll);
         }
         return 0;
 
@@ -342,19 +420,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         switch (LOWORD(wParam))
         {
         case IDM_ENROLL:
-            RunEnrollmentFlow(hwnd);
+            RunTrayStep(hwnd, dds::TrayAction::Enroll);
             break;
         case IDM_REFRESH_VAULT:
-            RunRefreshVaultFlow(hwnd);
+            RunTrayStep(hwnd, dds::TrayAction::Refresh);
             break;
         case IDM_ADMIN_SETUP:
-            RunAdminSetupFlow(hwnd);
+            RunTrayStep(hwnd, dds::TrayAction::Setup);
             break;
         case IDM_ADMIN_APPROVE:
-            RunAdminApproveFlow(hwnd);
+            RunTrayStep(hwnd, dds::TrayAction::Approve);
             break;
         case IDM_STATUS:
-            ShowStatus(hwnd);
+            RunTrayStep(hwnd, dds::TrayAction::Status);
             break;
         case IDM_ABOUT: {
             wchar_t ver[64];
@@ -377,7 +455,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_WTSSESSION_CHANGE:
-        PasswordChangeMonitor::HandleSessionChange(hwnd, wParam, lParam);
+        if (!g_stepOpen) // the next check asks
+            PasswordChangeMonitor::HandleSessionChange(hwnd, wParam, lParam);
         return 0;
 
     case WM_TIMER:
@@ -389,7 +468,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             CheckAndShowEnrollNudge(hwnd);
             return 0;
         }
-        if (PasswordChangeMonitor::HandleTimer(hwnd, wParam))
+        if (g_stepOpen || PasswordChangeMonitor::HandleTimer(hwnd, wParam))
             return 0;
         break;
 
@@ -407,6 +486,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 // WinMain
 // ---------------------------------------------------------------------------
 
+static dds::TrayArgs ReadCommandLine()
+{
+    std::vector<std::wstring> args;
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc))
+    {
+        for (int i = 1; i < argc; ++i)
+            args.push_back(argv[i]);
+        LocalFree(argv);
+    }
+    return dds::ParseTrayArgs(args);
+}
+
+// The elevated copy, or a shortcut to one step: no tray icon, exit code 0 when
+// the step was finished.
+static int RunSingleStep(const dds::TrayArgs& args)
+{
+    FileLog::Writef("DdsTrayAgent: single step '%ls'\n", dds::TrayActionName(args.action));
+    g_forUserSid = args.userSid;
+
+    // A hidden window to own the boxes and the Windows security-key prompt.
+    HWND hwnd = CreateWindowExW(0, L"STATIC", WINDOW_TITLE, WS_OVERLAPPED,
+                                CW_USEDEFAULT, CW_USEDEFAULT, 0, 0,
+                                NULL, NULL, g_hInstance, NULL);
+    const bool done = RunTrayStep(hwnd, args.action);
+    if (hwnd) DestroyWindow(hwnd);
+    return done ? 0 : 1;
+}
+
 int APIENTRY wWinMain(
     _In_ HINSTANCE hInstance,
     _In_opt_ HINSTANCE /*hPrevInstance*/,
@@ -415,13 +523,7 @@ int APIENTRY wWinMain(
 {
     g_hInstance = hInstance;
 
-    // Prevent multiple instances
-    HANDLE hMutex = CreateMutexW(NULL, TRUE, L"Global\\DdsTrayAgentMutex");
-    if (GetLastError() == ERROR_ALREADY_EXISTS)
-    {
-        if (hMutex) CloseHandle(hMutex);
-        return 0;
-    }
+    const dds::TrayArgs args = ReadCommandLine();
 
     // Initialize common controls (for listbox, etc.)
     INITCOMMONCONTROLSEX icex = {};
@@ -432,6 +534,32 @@ int APIENTRY wWinMain(
     // Initialize logger
     FileLog::Init();
     FileLog::Write("DdsTrayAgent: starting\n");
+
+    if (args.refused)
+    {
+        FileLog::Writef("DdsTrayAgent: refused the command line: %ls\n", GetCommandLineW());
+        ShowTrayMessage(NULL, L"DDS", dds::UserText(dds::UserMsg::UnknownCommandLine),
+                        MB_OK | MB_ICONERROR);
+        return 2;
+    }
+
+    if (args.action != dds::TrayAction::None)
+        return RunSingleStep(args);
+
+    // One tray icon per signed-in person. (Local, not Global: with fast user
+    // switching the second person got no tray at all.) An elevated tray's mutex
+    // cannot be opened from a normal session, which means the same.
+    HANDLE hMutex = CreateMutexW(NULL, TRUE, L"Local\\DdsTrayAgentMutex");
+    const DWORD mutexError = GetLastError();
+    if (mutexError == ERROR_ALREADY_EXISTS || (hMutex == NULL && mutexError == ERROR_ACCESS_DENIED))
+    {
+        if (hMutex) CloseHandle(hMutex);
+        FileLog::Write("DdsTrayAgent: already running\n");
+        if (!args.minimized) // somebody started it by hand and waits for something to happen
+            ShowTrayMessage(NULL, L"DDS", dds::UserText(dds::UserMsg::AlreadyRunning),
+                            MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
 
     // Register window class
     WNDCLASSEXW wcx = {};
@@ -473,7 +601,7 @@ int APIENTRY wWinMain(
     // Start password-change monitor (WTS session events + 60s poll).
     // The autostart Run-key launches us with --minimized at logon; either
     // way the monitor is what we need running in the background.
-    PasswordChangeMonitor::Start(g_hWnd);
+    PasswordChangeMonitor::Start(g_hWnd, RefreshForMonitor);
 
     // Arm the one-shot onboarding-nudge probe ~30s after startup. The delay
     // is intentional: at logon the dds-node service may still be coming up

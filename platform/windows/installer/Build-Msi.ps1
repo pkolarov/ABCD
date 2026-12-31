@@ -1,4 +1,4 @@
-# #Requires -Version 7.0  -- relaxed: script uses only 5.1-compatible features
+﻿# #Requires -Version 7.0  -- relaxed: script uses only 5.1-compatible features
 <#
 .SYNOPSIS
     Builds DDS Windows MSI installers for x64 and/or ARM64 platforms.
@@ -222,8 +222,9 @@ function Build-Rust([string]$target, [string]$stageDir) {
 
         # dds-cli (dds.exe): the MSI's F_Cli feature installs it + a machine PATH
         # entry, and DdsBundle.wxs hard-references $(var.BuildDir)\dds.exe, so WiX
-        # fails without it. dds-cli has no fido2 feature — build with its defaults.
-        & cargo @common --package dds-cli
+        # fails without it. fido2: `dds export` opens the domain key, which the
+        # bootstrap wizard can protect with a security key.
+        & cargo @common --package dds-cli --features fido2
         if ($LASTEXITCODE -ne 0) { throw "Cargo build failed for dds-cli ($target)" }
     } finally {
         Pop-Location

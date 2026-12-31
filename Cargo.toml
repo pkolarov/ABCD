@@ -77,3 +77,11 @@ rand = "0.8"
 dds-core = { path = "dds-core" }
 dds-store = { path = "dds-store" }
 dds-net = { path = "dds-net" }
+
+# Deriving a key from a passphrase costs 64 MiB and three passes on purpose.
+# Unoptimized that takes seconds each time, and the tests do it hundreds of
+# times. Only debug builds and tests change; the cost settings stay the same.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

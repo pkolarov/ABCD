@@ -3,11 +3,10 @@
 //
 // Included by test_main.cpp -- do NOT compile separately.
 //
-// The pure-decision form of HandleDdsStartAuth's gate is already pinned by
-// the ad08_* / ad09_* / ad10_* tests in test_dds_bridge_selection.cpp using
-// a re-implementation. Those tests catch a logic regression but do NOT prove
-// that the dds::SetJoinStateForTest / dds::GetCachedJoinState seam in
-// JoinState.cpp is actually wired up — i.e. that production code which calls
+// The gate itself (dds::DecideStartAuth) is pinned by the ad08_* / ad09_*
+// tests in test_dds_bridge_selection.cpp. Those tests do NOT prove that the
+// dds::SetJoinStateForTest / dds::GetCachedJoinState seam in JoinState.cpp is
+// actually wired up — i.e. that production code which calls
 // GetCachedJoinState() observes the test override.
 //
 // This file closes that gap. It exercises the real cache machinery in
@@ -24,13 +23,11 @@
 // to be observable from the test seam.
 //
 // Note: HandleDdsStartAuth itself depends on the IPC server, vault, and
-// WinAPI surfaces that the test binary does not link. The test therefore
-// reproduces the gate logic — but driven from `dds::GetCachedJoinState()`
-// (production cache) and parameterised on a `vaultMatched` bool that
-// represents the result of `m_vault.FindByCredentialId(...)` at line 898 of
-// DdsAuthBridgeMain.cpp.
+// WinAPI surfaces that the test binary does not link. The tests call the same
+// two functions it calls: the cached join state and the gate decision.
 
 #include "../DdsAuthBridge/JoinState.h"
+#include "../DdsCommon/SignInRules.h"
 
 #ifndef DDS_TESTING
 #error "test_ad_coexistence.cpp requires the test binary to be built with /DDDS_TESTING"
@@ -39,46 +36,24 @@
 namespace TestAdCoexistence
 {
 
-// Mirror of IPC_ERROR codes from ipc_protocol.h — pinned numerically so a
-// renumbering breaks here, not at runtime in production.
-constexpr unsigned int IPC_ERROR_SUCCESS                  = 0;
-constexpr unsigned int IPC_ERROR_PRE_ENROLLMENT_REQUIRED  = 19;
-constexpr unsigned int IPC_ERROR_UNSUPPORTED_HOST         = 20;
+// The protocol's own codes; ad11_ipc_error_codes_match_pinned_values pins the
+// numbers.
+constexpr unsigned int IPC_ERROR_PRE_ENROLLMENT_REQUIRED  = IPC_ERROR::PRE_ENROLLMENT_REQUIRED;
+constexpr unsigned int IPC_ERROR_UNSUPPORTED_HOST         = IPC_ERROR::UNSUPPORTED_HOST;
 
-enum class GateOutcome
-{
-    Proceed,                // vault-backed sign-in OK
-    UnsupportedHost,        // EntraOnly / Unknown
-    PreEnrollmentRequired,  // AD/Hybrid + no vault entry
-    ClaimMode,              // Workgroup + no vault entry → existing claim path
-};
+using GateOutcome = dds::StartAuthDecision;
 
-// Reproduces the gate at DdsAuthBridgeMain.cpp::HandleDdsStartAuth lines
-// 876-921 (post-AD-08). The single source of truth for the *cached*
-// JoinState here is dds::GetCachedJoinState() — exactly what the bridge
-// reads in production.
 static GateOutcome DecideStartAuthGate(bool vaultMatched)
 {
-    const dds::JoinState js = dds::GetCachedJoinState();
-    if (js == dds::JoinState::EntraOnlyJoined || js == dds::JoinState::Unknown)
-        return GateOutcome::UnsupportedHost;
-    if (vaultMatched)
-        return GateOutcome::Proceed;
-    if (js == dds::JoinState::Workgroup)
-        return GateOutcome::ClaimMode;
-    return GateOutcome::PreEnrollmentRequired;
+    return dds::DecideStartAuth(dds::GetCachedJoinState(), vaultMatched);
 }
 
-// Map a gate refusal back to its IPC error code. Matches the
-// SendAuthError calls inside HandleDdsStartAuth.
+// IPC code of a refusal, as HandleDdsStartAuth sends it.
 static unsigned int RefusalToIpcError(GateOutcome o)
 {
-    switch (o)
-    {
-    case GateOutcome::UnsupportedHost:       return IPC_ERROR_UNSUPPORTED_HOST;
-    case GateOutcome::PreEnrollmentRequired: return IPC_ERROR_PRE_ENROLLMENT_REQUIRED;
-    default:                                 return IPC_ERROR_SUCCESS; // not a refusal
-    }
+    if (o == GateOutcome::PreEnrollmentRequired)
+        return IPC_ERROR::PRE_ENROLLMENT_REQUIRED;
+    return dds::HostRefusal(dds::GetCachedJoinState()).errorCode;
 }
 
 } // namespace TestAdCoexistence
@@ -154,19 +129,21 @@ DDS_TEST(ad11_entra_only_returns_unsupported_host)
 
 // ---- Unknown fail-closed ----
 
-DDS_TEST(ad11_unknown_join_state_fails_closed_as_unsupported)
+DDS_TEST(ad11_unknown_join_state_fails_closed)
 {
     // Spec §2.1: Unknown means the probe failed. Sign-in is mutating
     // (it serializes a Kerberos blob back to LogonUI) so the spec
-    // requires fail-closed → UNSUPPORTED_HOST. This is the explicit
-    // §11.2 case 3 generalised for the "probe fault" path.
+    // requires fail-closed. It carries its own code (HOST_STATE_UNKNOWN) so
+    // the person is told to retry, not that the PC is Entra-joined.
     using namespace TestAdCoexistence;
 
     dds::SetJoinStateForTest(dds::JoinState::Unknown);
 
     GateOutcome outcome = DecideStartAuthGate(/*vaultMatched=*/true);
-    DDS_ASSERT(outcome == GateOutcome::UnsupportedHost,
-               "AD-11: Unknown must fail closed with UNSUPPORTED_HOST (probe must classify first)");
+    DDS_ASSERT(outcome == GateOutcome::HostStateUnknown,
+               "AD-11: Unknown must fail closed (probe must classify first)");
+    DDS_ASSERT(RefusalToIpcError(outcome) == IPC_ERROR::HOST_STATE_UNKNOWN,
+               "AD-11: refusal must surface IPC_ERROR::HOST_STATE_UNKNOWN (=22)");
 }
 
 // ---- §9.2 Workgroup → AdJoined transition (cache mutation visibility) ----

@@ -144,8 +144,8 @@ HANDLE CIpcPipeServer::CreatePipeInstance(_In_ BOOL bFirstInstance)
         openMode,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
         IPC_PIPE::MAX_INSTANCES,
-        IPC_PIPE::BUFFER_SIZE,
-        IPC_PIPE::BUFFER_SIZE,
+        IPC_PIPE::RESPONSE_BUFFER_SIZE,     // out: user lists are the largest
+        IPC_PIPE::BUFFER_SIZE,              // in
         0,
         pSA
     );
@@ -421,6 +421,9 @@ void CIpcPipeServer::HandleClient(_In_ IPC_CLIENT_CONTEXT* pClientCtx)
             m_pUserContext
         );
 
+        // A sign-in answer carries the secret that opens the stored password.
+        SecureZeroMemory(pClientCtx->readBuffer, bytesRead);
+
         if (!keepAlive)
         {
             break;
@@ -442,7 +445,7 @@ BOOL CIpcPipeServer::SendResponse(
     _In_reads_bytes_opt_(payloadLen) const BYTE* pPayload,
     _In_ DWORD payloadLen)
 {
-    BYTE sendBuffer[IPC_PIPE::BUFFER_SIZE];
+    BYTE sendBuffer[IPC_PIPE::RESPONSE_BUFFER_SIZE];
     DWORD sendLen = IpcSerializeMessage(
         sendBuffer, sizeof(sendBuffer),
         responseType, seqId,
@@ -457,16 +460,6 @@ BOOL CIpcPipeServer::SendResponse(
     DWORD bytesWritten = 0;
     return WriteFile(pClientCtx->hPipe, sendBuffer, sendLen, &bytesWritten, NULL)
         && (bytesWritten == sendLen);
-}
-
-BOOL CIpcPipeServer::SendNotification(
-    _In_ IPC_CLIENT_CONTEXT* pClientCtx,
-    _In_ UINT16 notificationType,
-    _In_ UINT32 seqId,
-    _In_reads_bytes_opt_(payloadLen) const BYTE* pPayload,
-    _In_ DWORD payloadLen)
-{
-    return SendResponse(pClientCtx, notificationType, seqId, pPayload, payloadLen);
 }
 
 // AUDIT-2026-06-11 #17: identity-checked send — see header. The pointer passed
@@ -516,6 +509,7 @@ BOOL CIpcPipeServer::SendResponseToClient(
     }
 
     LeaveCriticalSection(&m_csClients);
+    SecureZeroMemory(sendBuffer, sendLen); // may hold the Windows password
     return result;
 }
 

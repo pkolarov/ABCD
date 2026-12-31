@@ -1,5 +1,75 @@
 # DDS Implementation Status
 
+## fix(ops): the everyday jobs of an administrator, checked end to end on Linux, macOS and Windows — 2026-12-30
+
+A review of what an administrator does with DDS: start a domain, add machines, let people in
+and out, add a second admin, publish and check policies, renew, back up, restore, upgrade. Four
+rounds of review and repair on the node, the command line tools, the setup menus, the packages,
+the three policy agents and the Windows sign-in parts (`git log 65f735a..HEAD`). VERSION is still
+1.8.4. What behaves differently for operators is in the Admin Guide,
+[Upgrading from 1.8.4](docs/DDS-Admin-Guide.md#upgrading-from-184).
+
+- **Setup and join.** An interrupted setup continues where it stopped. `provision` shows a
+  fingerprint to compare, says "setup is NOT finished" instead of ending quietly, and has
+  `--resume` and `--renew`. The domain key is never overwritten or deleted without a copy or an
+  explicit yes. A domain can go on from its backup when the first machine is lost.
+- **Second admin.** A new admin gets a signing key and the needed rights on the own machine, and
+  counts there only while another admin approves it. The full admin ID is compared on both
+  machines before `dds:admin` is signed. A demotion also ends what only that admin approved.
+  Windows can do it too: DDS Console → Manage people & admins → **Make THIS PC able to
+  approve** (`POST /v1/admin/request`, `dds-enroll-user.exe --admin-request`).
+- **Renewal.** `/v1/status`, `dds status` and `dds-status` warn 60 days before a membership,
+  registration, approval, policy or permission ends, and name the command. `published_at` keeps
+  the order of policies when one of them is renewed.
+- **Policy agents.** Failures are reported as failures and tried again. What was there before DDS
+  is not recorded as made by DDS. `Disabled` counts as withdrawn. Linux: `AuditOnly` stops every
+  change; SSH settings are checked before sshd uses them. Windows: software assignments install.
+- **Damaged data.** A stored record that cannot be read no longer looks like a withdrawn policy:
+  the node answers 503 `records_unreadable`, the agents keep what is applied, and the next sync
+  repairs the record. `dds-node drop-unreadable-records` is for a machine without another one.
+- **Forged names.** IDs with control characters, line separators or characters that change the
+  reading direction are refused on gossip, sync and at start (`unprintable_id`).
+- **Windows sign-in.** The logon tile, the bridge and the tray say what went wrong and what to do.
+  Service status shows what was applied on the PC and why something failed.
+- **Releases.** A release is created only when the CI workflow passed for exactly that commit.
+  Releases now include a `.deb`.
+- **Documentation.** [DDS Start Here](docs/DDS-Start-Here.md) is a job-by-job guide. A test
+  compares the menu words in it with the menus.
+
+- **Admin renewal.** An admin renews their own registration with their own security key before
+  it ends (`POST /v1/admin/renew`, menus and DDS Console). Before, no admin could approve for
+  longer than two years after the domain was started. A second admin whose `dds:admin` approval
+  ran out is now also removed when the cleanup of expired records runs first.
+- **Join file.** It names the machine that made it (bundle version 6, signed), so a new machine
+  connects outwards and only that machine needs an open port.
+
+Known limits: a registration that has ended cannot be renewed; when the first admin's has, an
+administrator has to be set up again by hand on every machine. A domain on which the cleanup had
+already kept an expired second admin is not corrected by itself. DDS 1.8.4 cannot read a join file
+with an address (`--no-address`). Addresses are IP addresses, not names. A domain key protected by
+a security key has no spare. No list shows peer IDs next to machine names, so the peer ID has to be
+written down when a machine joins.
+
+Verification (on macOS, at 4a0f12d): Rust 1784 pass, 0 failed, 6 ignored; clippy and fmt clean;
+the Windows code only type-checked (mingw target). .NET agents: Linux 586, macOS 283, Windows
+439 on net9.0 (46 skipped; net8.0 not run). Setup menus: Linux 170, macOS 168. Portable C++ parts
+of the Windows sign-in: 142. End-to-end with two admins passes with the Linux and the macOS
+scripts, with two nodes as well.
+The Windows second admin came after that run: Rust 1788 pass with fmt and clippy clean, the
+agent, menu and portable C++ counts unchanged, and the two-admin test (which now also asks with
+`/v1/admin/request`) passes with both sets of scripts. The changed PowerShell and Windows C++
+have not been built or run on Windows.
+Admin renewal and the address in the join file came last: Rust 1797 pass, 0 failed, 6 ignored;
+fmt and clippy clean; agents unchanged; menus: Linux 174, macOS 174; portable C++ 143. The
+two-admin test passes with both sets of scripts, now with both admins renewing and each join file
+naming the machine that made it. All of it with nodes on 127.0.0.1: joining through a real
+firewall or router was not tried. The Windows parts of these two changes are again unbuilt and
+not run on Windows.
+
+**Not run:** any PowerShell script or its tests, an MSVC or MSI build, a real Windows or Linux
+machine, real security keys, TPM or Keychain, the packages (`.deb`, `.pkg`, `.msi`), and the new
+CI workflows. The two Windows firewall commands in the guide were not tried between two real PCs.
+
 ## chore(deps): rustls 0.23.46 — 2026-10-17
 
 v1.8.3's `cargo audit` job failed on four rustls advisories published after the v1.8.2

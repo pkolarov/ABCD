@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     E2E assertions for Onboarding Wizard — Branch A (start a new domain).
 

@@ -13,7 +13,9 @@
 //! - `GET  /v1/enrolled-users`    -> EnrolledUsersResponse
 //! - `GET  /v1/admin/challenge`   -> ChallengeResponse (FIDO2 admin ceremony)
 //! - `POST /v1/admin/setup`       -> (one-time bootstrap)
+//! - `POST /v1/admin/request`     -> another administrator, waiting for approval
 //! - `POST /v1/admin/vouch`       -> (issue vouch token)
+//! - `POST /v1/admin/renew`       -> (an administrator renews their own registration)
 //! - `GET  /v1/audit/entries`     -> AuditEntriesResponse
 //! - `POST /v1/pq/rotate`         -> (manual epoch-key rotation)
 //! - `GET  /v1/session/challenge` -> ChallengeResponse (FIDO2 session ceremony)
@@ -28,11 +30,17 @@
 //! - `GET  /v1/macos/policies` / `/software` / `POST /v1/macos/applied`
 //! - `GET  /v1/linux/policies` / `/software` / `POST /v1/linux/applied`
 
+#[cfg(test)]
+mod api_tests;
+mod error;
+mod policy_publish;
+mod strict_json;
+
 use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Query, State},
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -48,60 +56,23 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use crate::config::ApiAuthConfig;
+use crate::provision::machine::own_hostname;
+pub use error::HttpError;
+use error::{ApiJson, ApiQuery};
+use policy_publish::{current_policy, publish_policy, publisher_init, publisher_status};
+
 use crate::device_binding::{BindingOutcome, CallerPrincipal, DeviceBindingStore};
+use crate::log_text::log_safe;
 use crate::service::{
-    AdminSetupRequest, AdminVouchRequest, ApplicableLinuxPolicy, ApplicableMacOsPolicy,
-    ApplicableSoftware, ApplicableWindowsPolicy, AppliedReport, AssertionSessionRequest,
-    EnrollDeviceRequest, EnrollUserRequest, EnrolledUser, LocalService, NodeStatus, PolicyResult,
-    PublisherStatus, ServiceError,
+    AUDIT_PAGE_MAX, AdminRenewRequest, AdminSetupRequest, AdminVouchRequest, ApplicableLinuxPolicy,
+    ApplicableMacOsPolicy, ApplicableSoftware, ApplicableWindowsPolicy, AppliedReport,
+    ApprovalToRepeat, AssertionSessionRequest, AuditQuery, EnrollDeviceRequest, EnrollUserRequest,
+    EnrolledUser, LocalService, NodeStatus, PolicyResult, ServiceError, is_replication_test,
+    same_host,
 };
 use dds_store::traits::{
     AuditStore, ChallengeStore, CredentialStateStore, RevocationStore, TokenStore,
 };
-
-/// **L-3 (pre-prod review 2026-07-24)** — maximum characters of an
-/// untrusted identifier that reach the log. Real Vouchsafe URNs are
-/// ~70 chars; anything longer is either a mistake or an attempt to push
-/// context out of a fixed-size log buffer.
-const LOG_IDENT_MAX: usize = 256;
-
-/// **L-3 (pre-prod review 2026-07-24)** — render a caller-supplied
-/// identifier safely for a line-oriented log.
-///
-/// `device_urn` and enrollment labels arrive straight off the wire and
-/// are written into a `tracing` subscriber whose output is one record
-/// per line. A value containing a newline therefore *forges* audit-log
-/// lines: `…&device_urn=x%0A2026-07-24T00:00:00Z%20INFO%20admin_setup…`
-/// produces a second line an operator (or a log shipper's parser) reads
-/// as a genuine record. Carriage returns and ANSI escapes can likewise
-/// rewrite what a terminal shows.
-///
-/// Escaping is deliberately blunt — every C0/C1 control character and
-/// backslash becomes a visible `\xNN` / `\\` escape, and the result is
-/// truncated. The value stays diagnosable while losing every character
-/// that can affect log structure.
-fn log_safe(value: &str) -> String {
-    let mut out = String::with_capacity(value.len().min(LOG_IDENT_MAX) + 8);
-    let mut truncated = false;
-    for ch in value.chars() {
-        if out.len() >= LOG_IDENT_MAX {
-            truncated = true;
-            break;
-        }
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            // C0 controls (incl. CR/LF/TAB/ESC), DEL, and C1 controls.
-            c if c.is_control() => {
-                out.push_str(&format!("\\x{:02x}", c as u32 & 0xff));
-            }
-            c => out.push(c),
-        }
-    }
-    if truncated {
-        out.push_str("…[truncated]");
-    }
-    out
-}
 
 /// **H-7 (security review)** — caller identity derived from the
 /// transport layer. Populated per-connection by the listener; absent
@@ -272,10 +243,7 @@ fn check_device_binding_read(
                 device_urn,
                 "M-8 step-2: refusing Anonymous (TCP) caller on device-scoped read under strict_device_binding"
             );
-            return Err(HttpError {
-                status: StatusCode::FORBIDDEN,
-                message: "not_authorized".to_owned(),
-            });
+            return Err(HttpError::caller_unknown());
         }
         return Ok(());
     }
@@ -296,10 +264,7 @@ fn check_device_binding_read(
                 ?stored,
                 "M-8: device-caller binding mismatch"
             );
-            Err(HttpError {
-                status: StatusCode::FORBIDDEN,
-                message: "not_authorized".to_owned(),
-            })
+            Err(HttpError::not_this_devices_agent())
         }
         None => {
             tracing::warn!(
@@ -307,10 +272,7 @@ fn check_device_binding_read(
                 ?caller,
                 "M-8: read against unbound device_urn — an administrator must provision the binding via POST /v1/admin/device-binding"
             );
-            Err(HttpError {
-                status: StatusCode::FORBIDDEN,
-                message: "not_authorized".to_owned(),
-            })
+            Err(HttpError::not_this_devices_agent())
         }
     }
 }
@@ -346,10 +308,7 @@ fn check_device_binding_write(
                 device_urn,
                 "M-8 step-2: refusing Anonymous (TCP) caller on device-scoped write under strict_device_binding"
             );
-            return Err(HttpError {
-                status: StatusCode::FORBIDDEN,
-                message: "not_authorized".to_owned(),
-            });
+            return Err(HttpError::caller_unknown());
         }
         return Ok(());
     }
@@ -371,10 +330,7 @@ fn check_device_binding_write(
                 ?stored,
                 "M-8: device-caller binding mismatch on write"
             );
-            Err(HttpError {
-                status: StatusCode::FORBIDDEN,
-                message: "not_authorized".to_owned(),
-            })
+            Err(HttpError::not_this_devices_agent())
         }
         None => {
             tracing::warn!(
@@ -382,10 +338,7 @@ fn check_device_binding_write(
                 ?principal,
                 "F2: write against unbound device_urn by a non-admin caller; bindings are provisioned by an administrator via POST /v1/admin/device-binding"
             );
-            Err(HttpError {
-                status: StatusCode::FORBIDDEN,
-                message: "not_authorized".to_owned(),
-            })
+            Err(HttpError::not_this_devices_agent())
         }
     }
 }
@@ -470,11 +423,19 @@ async fn sign_response_body_middleware(
         Ok(b) => b,
         Err(e) => {
             tracing::error!(error = %e, "failed to buffer response body for HMAC signing");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "internal_error"})),
-            )
-                .into_response();
+            // This answer is signed too: a client that checks the MAC
+            // would otherwise report tampering instead of the reason.
+            let too_large = HttpError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "response_too_large",
+                "The result is too large to send. Ask for fewer entries, for example with a \
+                 smaller limit or a later since.",
+            );
+            let (error_parts, body) = too_large.into_response().into_parts();
+            parts = error_parts;
+            axum::body::to_bytes(body, RESPONSE_MAC_MAX_BODY_BYTES)
+                .await
+                .unwrap_or_default()
         }
     };
     let mac = key.sign(&method, &path, &bytes);
@@ -507,11 +468,7 @@ async fn require_admin_middleware(
             path = %req.uri().path(),
             "admin endpoint denied: caller not authorized"
         );
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "not_authorized"})),
-        )
-            .into_response();
+        return HttpError::needs_admin().into_response();
     }
     next.run(req).await
 }
@@ -587,6 +544,9 @@ struct AppState<
     /// `run()` loop for locally-authored, already-signed policy tokens.
     /// `None` in tests; `main.rs` supplies a real sender.
     publish_tx: Option<PublishSender>,
+    /// Held from checking a policy's version until it is live, so two
+    /// publishes cannot both be "the next version".
+    publish_gate: Arc<Mutex<()>>,
     /// **Replication probe** — sender into the swarm task for
     /// `GET /v1/replication/confirm`. `None` in tests.
     probe_tx: Option<ProbeSender>,
@@ -611,7 +571,30 @@ impl<
             admin_policy: self.admin_policy.clone(),
             manual_rotate: self.manual_rotate.clone(),
             publish_tx: self.publish_tx.clone(),
+            publish_gate: self.publish_gate.clone(),
             probe_tx: self.probe_tx.clone(),
+        }
+    }
+}
+
+impl<
+    S: TokenStore
+        + RevocationStore
+        + AuditStore
+        + ChallengeStore
+        + CredentialStateStore
+        + Send
+        + Sync
+        + 'static,
+> AppState<S>
+{
+    /// Peers something just `published` went out to directly.
+    fn peers_reached(&self, published: bool) -> usize {
+        match &self.info.peer_counts {
+            Some(counts) if published => {
+                counts.admitted.load(std::sync::atomic::Ordering::Relaxed) as usize
+            }
+            _ => 0,
         }
     }
 }
@@ -682,11 +665,12 @@ async fn rate_limit_middleware(
     next: axum::middleware::Next,
 ) -> Response {
     if !rl.check() {
-        return (
+        return HttpError::new(
             StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({"error": "rate_limited"})),
+            "rate_limited",
+            "Too many requests at once. Wait a second and try again.",
         )
-            .into_response();
+        .into_response();
     }
     next.run(req).await
 }
@@ -821,11 +805,13 @@ async fn dns_rebinding_guard_middleware(
                 host = ?host,
                 "L-12: rejecting request with non-loopback Host header (possible DNS rebinding)"
             );
-            return (
+            return HttpError::new(
                 StatusCode::FORBIDDEN,
-                "Host header must be a loopback authority",
+                "not_authorized",
+                "The DDS node only answers requests addressed to this machine. Use 127.0.0.1 or \
+                 localhost in the address.",
             )
-                .into_response();
+            .into_response();
         }
     }
     next.run(req).await
@@ -877,6 +863,7 @@ where
         admin_policy: admin_policy.clone(),
         manual_rotate,
         publish_tx,
+        publish_gate: Arc::new(Mutex::new(())),
         probe_tx,
     };
 
@@ -894,7 +881,9 @@ where
         .route("/v1/devices", get(list_devices::<S>))
         .route("/v1/admin/challenge", get(issue_admin_challenge::<S>))
         .route("/v1/admin/setup", post(admin_setup::<S>))
+        .route("/v1/admin/request", post(admin_request::<S>))
         .route("/v1/admin/vouch", post(admin_vouch::<S>))
+        .route("/v1/admin/renew", post(admin_renew::<S>))
         // Lifecycle-wizard surfaces: offboarding (vouch revocation),
         // admin enumeration, and peer replication confirmation.
         .route("/v1/admin/revoke-vouch", post(admin_revoke_vouch::<S>))
@@ -906,6 +895,7 @@ where
         // Local policy authoring (Users & Policy console). Admin-gated:
         // publishing managed policy is a privileged mutation.
         .route("/v1/policy/publish", post(publish_policy::<S>))
+        .route("/v1/policy/current", get(current_policy::<S>))
         .route("/v1/policy/publisher-status", get(publisher_status::<S>))
         .route("/v1/policy/publisher-init", post(publisher_init::<S>))
         // **L-1 (pre-prod review 2026-07-24)** — moved out of
@@ -966,6 +956,7 @@ where
 
     let mut app = admin_routes
         .merge(public_routes)
+        .fallback(unknown_route)
         .with_state(state)
         // observability-plan.md Phase C — per-route HTTP request
         // counter. `route_layer` so the inner handler stack populates
@@ -1003,6 +994,15 @@ where
     app
 }
 
+async fn unknown_route() -> HttpError {
+    HttpError::new(
+        StatusCode::NOT_FOUND,
+        "invalid_request",
+        "The DDS node does not have this function. The tool and the node are probably different \
+         versions: update both.",
+    )
+}
+
 // ---------- request/response types ----------
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1035,6 +1035,10 @@ pub struct EnrollUserRequestJson {
     /// path runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge_id: Option<String>,
+    /// Enroll even though this very key registration is enrolled already
+    /// (`already_enrolled`). Not used by admin setup.
+    #[serde(default)]
+    pub allow_duplicate: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1062,6 +1066,10 @@ pub struct EnrollmentResponse {
     /// with `GET /v1/replication/confirm?jtis=<jti>`.
     #[serde(default)]
     pub published: bool,
+    /// Admitted peers that were connected when it was published. `0`
+    /// means no other machine has it yet; they get it when they connect.
+    #[serde(default)]
+    pub peers_reached: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1144,6 +1152,35 @@ pub struct AdminVouchResponseJson {
     /// See [`EnrollmentResponse::published`].
     #[serde(default)]
     pub published: bool,
+    /// See [`EnrollmentResponse::peers_reached`].
+    #[serde(default)]
+    pub peers_reached: usize,
+}
+
+/// Request body for `POST /v1/admin/renew`: the FIDO2 ceremony fields of
+/// [`AdminVouchRequestJson`].
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct AdminRenewRequestJson {
+    pub credential_id: String,
+    pub challenge_id: String,
+    pub authenticator_data: String,
+    pub client_data_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_data_json_b64: Option<String>,
+    pub signature: String,
+}
+
+/// See [`crate::service::AdminRenewResult`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AdminRenewResponseJson {
+    pub admin_urn: String,
+    pub registration_expires_at: u64,
+    pub can_approve_until: u64,
+    pub renewed_rights: Vec<String>,
+    pub approvals_to_repeat: Vec<ApprovalToRepeat>,
+    /// See [`EnrollmentResponse::published`].
+    pub published: bool,
+    pub peers_reached: usize,
 }
 
 /// Request body for `POST /v1/admin/revoke-vouch` — identical FIDO2
@@ -1174,8 +1211,15 @@ pub struct AdminRevokeVouchResponseJson {
     /// same ceremony to complete the offboarding.
     pub foreign: Vec<crate::service::ForeignVouchInfo>,
     pub demoted_from_trusted_roots: bool,
+    /// Other people registered with the same physical key registration
+    /// who are still approved, so the key still opens doors.
+    pub same_key_still_approved: Vec<crate::service::StillApproved>,
+    /// Sentences for the administrator.
+    pub warnings: Vec<String>,
     /// See [`EnrollmentResponse::published`].
     pub published: bool,
+    /// See [`EnrollmentResponse::peers_reached`].
+    pub peers_reached: usize,
 }
 
 /// Response for `GET /v1/admin/roots`.
@@ -1184,6 +1228,9 @@ pub struct AdminRootsResponse {
     pub roots: Vec<crate::service::AdminRootInfo>,
     pub bootstrap_admin_urn: Option<String>,
 }
+
+/// Most tokens one `GET /v1/replication/confirm` may ask about.
+const MAX_CONFIRM_JTIS: usize = 32;
 
 /// Query for `GET /v1/replication/confirm?jtis=a,b,c`.
 #[derive(Debug, Deserialize)]
@@ -1228,7 +1275,9 @@ pub struct DeviceUrnQuery {
 /// offboarded users' logon tiles disappear without a bridge change.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EnrolledUsersQuery {
-    pub device_urn: String,
+    /// Accepted from older clients; the list is the same for every device.
+    #[serde(default)]
+    pub device_urn: Option<String>,
     #[serde(default)]
     pub include_revoked: Option<u8>,
 }
@@ -1278,6 +1327,9 @@ pub struct AdminDeviceBindingRequest {
     pub uid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,
+    /// Move a device that is bound to another account to this one.
+    #[serde(default)]
+    pub replace: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1285,7 +1337,7 @@ pub struct AdminDeviceBindingResponse {
     pub device_urn: String,
     pub principal: CallerPrincipal,
     /// `"established"` for a new binding, `"unchanged"` when the same
-    /// principal was already bound.
+    /// principal was already bound, `"replaced"` when another one was.
     pub outcome: String,
 }
 
@@ -1362,74 +1414,16 @@ pub struct NodeInfoResponse {
     pub admin_setup_available: bool,
 }
 
-// ---------- error type ----------
-
-pub struct HttpError {
-    pub status: StatusCode,
-    pub message: String,
-}
-
-impl HttpError {
-    fn bad_request(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            message: msg.into(),
-        }
-    }
-
-    /// Internal-error response. Body is the literal `"internal_error"`
-    /// code so the inner message (which may include redb error text)
-    /// never reaches the wire — the caller still gets a 500 they can
-    /// match on and the full detail is logged at warn.
-    fn internal(detail: impl AsRef<str>) -> Self {
-        tracing::warn!(detail = detail.as_ref(), "internal error in HTTP handler");
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "internal_error".to_string(),
-        }
-    }
-}
-
-impl From<ServiceError> for HttpError {
-    fn from(e: ServiceError) -> Self {
-        // **L-9 (security review)**: classify the error coarsely for
-        // the response — never expose the inner message, which can
-        // contain trust-graph contents ("credential X not found",
-        // "challenge expired") that aid an attacker. Full detail is
-        // logged server-side at error level.
-        let (status, code) = match &e {
-            ServiceError::Fido2(_) => (StatusCode::UNAUTHORIZED, "auth_failed"),
-            ServiceError::Trust(_) => (StatusCode::FORBIDDEN, "permission_denied"),
-            ServiceError::Policy(_) => (StatusCode::FORBIDDEN, "permission_denied"),
-            ServiceError::Token(_) => (StatusCode::BAD_REQUEST, "invalid_input"),
-            ServiceError::Domain(_) => (StatusCode::BAD_REQUEST, "invalid_input"),
-            ServiceError::Store(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-        };
-        tracing::warn!(error = %e, code, "service error returned to client");
-        Self {
-            status,
-            message: code.to_string(),
-        }
-    }
-}
-
-impl IntoResponse for HttpError {
-    fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(serde_json::json!({"error": self.message})),
-        )
-            .into_response()
-    }
-}
-
 fn b64_decode(s: &str, field: &str) -> Result<Vec<u8>, HttpError> {
     // Accept both standard base64 and base64url (the Windows WebAuthn API
     // callers send base64url while the Rust tests use standard base64).
     base64::engine::general_purpose::STANDARD
         .decode(s)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s))
-        .map_err(|e| HttpError::bad_request(format!("invalid base64 in {field}: {e}")))
+        .map_err(|e| {
+            tracing::warn!(field, error = %e, "request field is not base64");
+            HttpError::bad_request(format!("The field {field} is not valid base64."))
+        })
 }
 
 fn b64_encode(b: &[u8]) -> String {
@@ -1440,7 +1434,7 @@ fn b64_encode(b: &[u8]) -> String {
 
 async fn enroll_user<S>(
     State(state): State<AppState<S>>,
-    Json(req): Json<EnrollUserRequestJson>,
+    ApiJson(req): ApiJson<EnrollUserRequestJson>,
 ) -> Result<Json<EnrollmentResponse>, HttpError>
 where
     S: TokenStore
@@ -1471,7 +1465,12 @@ where
     };
     let r = {
         let mut svc = state.svc.lock().await;
-        svc.enroll_user(internal)?
+        if req.allow_duplicate {
+            svc.enroll_user_allowing_duplicate(internal)
+        } else {
+            svc.enroll_user(internal)
+        }
+        .map_err(registration_error)?
     };
     // Replicate: hand the enrollment attestation to the swarm task so
     // peers learn this user exists. Without this the user could only
@@ -1482,12 +1481,26 @@ where
         jti: r.jti,
         token_cbor_b64: b64_encode(&r.token_cbor),
         published,
+        peers_reached: state.peers_reached(published),
     }))
+}
+
+/// Registering a key fails for other reasons than signing in with one.
+fn registration_error(e: ServiceError) -> HttpError {
+    let is_key_problem = matches!(e, ServiceError::Fido2(_));
+    let mut answer = HttpError::from(e);
+    if is_key_problem {
+        answer.message = "This security key could not be registered. Try again; if it keeps \
+             failing, your organisation may not allow this type of key. The node's log has the \
+             reason."
+            .to_string();
+    }
+    answer
 }
 
 async fn enroll_device<S>(
     State(state): State<AppState<S>>,
-    Json(req): Json<EnrollDeviceRequestJson>,
+    ApiJson(req): ApiJson<EnrollDeviceRequestJson>,
 ) -> Result<Json<EnrollmentResponse>, HttpError>
 where
     S: TokenStore
@@ -1499,6 +1512,7 @@ where
         + Sync
         + 'static,
 {
+    let is_this_machine = describes_this_machine(&req, own_hostname().as_deref());
     let internal = EnrollDeviceRequest {
         label: req.label,
         device_id: req.device_id,
@@ -1511,7 +1525,11 @@ where
     };
     let r = {
         let mut svc = state.svc.lock().await;
-        svc.enroll_device(internal)?
+        let r = svc.enroll_device(internal)?;
+        if is_this_machine {
+            svc.remember_self_device(&r.urn);
+        }
+        r
     };
     let published = publish_identity_tokens(&state, std::slice::from_ref(&r.token_cbor)).await;
     Ok(Json(EnrollmentResponse {
@@ -1519,7 +1537,19 @@ where
         jti: r.jti,
         token_cbor_b64: b64_encode(&r.token_cbor),
         published,
+        peers_reached: state.peers_reached(published),
     }))
+}
+
+/// Whether a device enrollment is for the machine this node runs on.
+///
+/// Enrollment runs on the machine itself, so normally it is. The exception
+/// that matters is `dds replication-test`, which enrolls a throwaway device
+/// through the same call.
+fn describes_this_machine(req: &EnrollDeviceRequestJson, own_hostname: Option<&str>) -> bool {
+    !req.label.starts_with("repltest-")
+        && !is_replication_test(&req.device_id, &req.tags)
+        && own_hostname.is_none_or(|own| same_host(own, &req.hostname))
 }
 
 /// Ship locally-minted identity-lifecycle tokens (attestations,
@@ -1613,7 +1643,7 @@ where
 
 async fn evaluate_policy<S>(
     State(state): State<AppState<S>>,
-    Json(req): Json<PolicyRequestJson>,
+    ApiJson(req): ApiJson<PolicyRequestJson>,
 ) -> Result<Json<PolicyResult>, HttpError>
 where
     S: TokenStore
@@ -1914,10 +1944,7 @@ where
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| HttpError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("system clock error: {e}"),
-        })?
+        .map_err(|e| HttpError::internal(format!("system clock error: {e}")))?
         .as_secs();
     let expires_at = now + CHALLENGE_TTL_SECS;
 
@@ -1937,24 +1964,20 @@ where
             // Sweep failures are not fatal to issuance — log and continue.
             tracing::warn!("sweep_expired_challenges failed: {e}");
         }
-        let outstanding = store.count_challenges().map_err(|e| HttpError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("store error: {e}"),
-        })?;
+        let outstanding = store
+            .count_challenges()
+            .map_err(|e| HttpError::internal(format!("store error: {e}")))?;
         if outstanding >= MAX_OUTSTANDING_CHALLENGES {
-            return Err(HttpError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                message: format!(
-                    "challenge backlog full ({outstanding} outstanding); retry after consume/expiry"
-                ),
-            });
+            tracing::warn!(outstanding, "challenge backlog full");
+            return Err(HttpError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "The DDS node is busy with other sign-ins. Wait a few minutes and try again.",
+            ));
         }
         store
             .put_challenge(&id, &bytes, expires_at)
-            .map_err(|e| HttpError {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: format!("store error: {e}"),
-            })?;
+            .map_err(|e| HttpError::internal(format!("store error: {e}")))?;
     }
 
     Ok(Json(ChallengeResponse {
@@ -1966,7 +1989,7 @@ where
 
 async fn issue_session_assert<S>(
     State(state): State<AppState<S>>,
-    Json(req): Json<AssertionSessionRequestJson>,
+    ApiJson(req): ApiJson<AssertionSessionRequestJson>,
 ) -> Result<Json<SessionResponse>, HttpError>
 where
     S: TokenStore
@@ -2003,7 +2026,7 @@ where
 
 async fn list_enrolled_users<S>(
     State(state): State<AppState<S>>,
-    Query(q): Query<EnrolledUsersQuery>,
+    ApiQuery(q): ApiQuery<EnrolledUsersQuery>,
 ) -> Result<Json<EnrolledUsersResponse>, HttpError>
 where
     S: TokenStore
@@ -2020,7 +2043,8 @@ where
     // are computed against the current root set.
     svc.reconcile_trusted_roots();
     let include_revoked = q.include_revoked.unwrap_or(0) != 0;
-    let users = svc.list_enrolled_users(&q.device_urn, include_revoked)?;
+    let users =
+        svc.list_enrolled_users(q.device_urn.as_deref().unwrap_or_default(), include_revoked)?;
     Ok(Json(EnrolledUsersResponse { users }))
 }
 
@@ -2052,7 +2076,7 @@ where
 
 async fn admin_setup<S>(
     State(state): State<AppState<S>>,
-    Json(req): Json<EnrollUserRequestJson>,
+    ApiJson(req): ApiJson<EnrollUserRequestJson>,
 ) -> Result<Json<EnrollmentResponse>, HttpError>
 where
     S: TokenStore
@@ -2064,26 +2088,10 @@ where
         + Sync
         + 'static,
 {
-    let attestation_object = b64_decode(&req.attestation_object_b64, "attestation_object_b64")?;
-    let client_data_hash = b64_decode(&req.client_data_hash_b64, "client_data_hash_b64")?;
-    let client_data_json = match &req.client_data_json_b64 {
-        Some(s) => Some(b64_decode(s, "client_data_json_b64")?),
-        None => None,
-    };
-    let internal = AdminSetupRequest {
-        label: req.label,
-        credential_id: req.credential_id,
-        attestation_object,
-        client_data_hash,
-        rp_id: req.rp_id,
-        display_name: req.display_name,
-        authenticator_type: req.authenticator_type,
-        client_data_json,
-        challenge_id: req.challenge_id,
-    };
+    let internal = admin_registration(req)?;
     let r = {
         let mut svc = state.svc.lock().await;
-        svc.admin_setup(internal)?
+        svc.admin_setup(internal).map_err(registration_error)?
     };
     // Replicate: the bootstrap admin's attestation must reach peers or
     // no other node can ever compute `vouched` for the users this
@@ -2106,12 +2114,66 @@ where
         jti: r.jti,
         token_cbor_b64: b64_encode(&r.token_cbor),
         published,
+        peers_reached: state.peers_reached(published),
+    }))
+}
+
+fn admin_registration(req: EnrollUserRequestJson) -> Result<AdminSetupRequest, HttpError> {
+    let attestation_object = b64_decode(&req.attestation_object_b64, "attestation_object_b64")?;
+    let client_data_hash = b64_decode(&req.client_data_hash_b64, "client_data_hash_b64")?;
+    let client_data_json = match &req.client_data_json_b64 {
+        Some(s) => Some(b64_decode(s, "client_data_json_b64")?),
+        None => None,
+    };
+    Ok(AdminSetupRequest {
+        label: req.label,
+        credential_id: req.credential_id,
+        attestation_object,
+        client_data_hash,
+        rp_id: req.rp_id,
+        display_name: req.display_name,
+        authenticator_type: req.authenticator_type,
+        client_data_json,
+        challenge_id: req.challenge_id,
+    })
+}
+
+/// `POST /v1/admin/request`: see [`LocalService::admin_request`].
+async fn admin_request<S>(
+    State(state): State<AppState<S>>,
+    ApiJson(req): ApiJson<EnrollUserRequestJson>,
+) -> Result<Json<EnrollmentResponse>, HttpError>
+where
+    S: TokenStore
+        + RevocationStore
+        + AuditStore
+        + ChallengeStore
+        + CredentialStateStore
+        + Send
+        + Sync
+        + 'static,
+{
+    let internal = admin_registration(req)?;
+    let r = {
+        let mut svc = state.svc.lock().await;
+        svc.admin_request(internal).map_err(registration_error)?
+    };
+    let mut tokens = vec![r.registration.token_cbor.clone()];
+    tokens.extend(r.rights_cbor);
+    // No roots to seed: the new ID is nobody's administrator yet.
+    let published = publish_identity_tokens(&state, &tokens).await;
+    Ok(Json(EnrollmentResponse {
+        urn: r.registration.urn,
+        jti: r.registration.jti,
+        token_cbor_b64: b64_encode(&r.registration.token_cbor),
+        published,
+        peers_reached: state.peers_reached(published),
     }))
 }
 
 async fn admin_vouch<S>(
     State(state): State<AppState<S>>,
-    Json(req): Json<AdminVouchRequestJson>,
+    ApiJson(req): ApiJson<AdminVouchRequestJson>,
 ) -> Result<Json<AdminVouchResponseJson>, HttpError>
 where
     S: TokenStore
@@ -2150,6 +2212,50 @@ where
         subject_urn: r.subject_urn,
         admin_urn: r.admin_urn,
         published,
+        peers_reached: state.peers_reached(published),
+    }))
+}
+
+/// `POST /v1/admin/renew`: see [`LocalService::admin_renew`].
+async fn admin_renew<S>(
+    State(state): State<AppState<S>>,
+    ApiJson(req): ApiJson<AdminRenewRequestJson>,
+) -> Result<Json<AdminRenewResponseJson>, HttpError>
+where
+    S: TokenStore
+        + RevocationStore
+        + AuditStore
+        + ChallengeStore
+        + CredentialStateStore
+        + Send
+        + Sync
+        + 'static,
+{
+    let client_data_json = match req.client_data_json_b64.as_deref() {
+        Some(s) => Some(b64_decode(s, "client_data_json_b64")?),
+        None => None,
+    };
+    let internal = AdminRenewRequest {
+        credential_id: req.credential_id,
+        challenge_id: req.challenge_id,
+        client_data_hash: b64_decode(&req.client_data_hash, "client_data_hash")?,
+        client_data_json,
+        authenticator_data: b64_decode(&req.authenticator_data, "authenticator_data")?,
+        signature: b64_decode(&req.signature, "signature")?,
+    };
+    let r = {
+        let mut svc = state.svc.lock().await;
+        svc.admin_renew(internal)?
+    };
+    let published = publish_identity_tokens(&state, &r.tokens_cbor).await;
+    Ok(Json(AdminRenewResponseJson {
+        admin_urn: r.admin_urn,
+        registration_expires_at: r.registration_expires_at,
+        can_approve_until: r.can_approve_until,
+        renewed_rights: r.renewed_rights,
+        approvals_to_repeat: r.approvals_to_repeat,
+        published,
+        peers_reached: state.peers_reached(published),
     }))
 }
 
@@ -2160,7 +2266,7 @@ where
 /// `foreign` lists vouches only another admin can revoke.
 async fn admin_revoke_vouch<S>(
     State(state): State<AppState<S>>,
-    Json(req): Json<AdminRevokeVouchRequestJson>,
+    ApiJson(req): ApiJson<AdminRevokeVouchRequestJson>,
 ) -> Result<Json<AdminRevokeVouchResponseJson>, HttpError>
 where
     S: TokenStore
@@ -2200,13 +2306,27 @@ where
     } else {
         publish_identity_tokens(&state, &token_cbors).await
     };
+    let warnings = r
+        .same_key_still_approved
+        .iter()
+        .map(|other| {
+            format!(
+                "The same security key is also registered as {} ({}), who is still approved. \
+                 Offboard that person too if the key should stop working.",
+                other.display_name, other.subject_urn
+            )
+        })
+        .collect();
     Ok(Json(AdminRevokeVouchResponseJson {
         subject_urn: r.subject_urn,
         admin_urn: r.admin_urn,
         revoked: r.revoked,
         foreign: r.foreign,
         demoted_from_trusted_roots: r.demoted_from_trusted_roots,
+        same_key_still_approved: r.same_key_still_approved,
+        warnings,
         published,
+        peers_reached: state.peers_reached(published),
     }))
 }
 
@@ -2240,7 +2360,7 @@ where
 async fn admin_bind_device<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Json(req): Json<AdminDeviceBindingRequest>,
+    ApiJson(req): ApiJson<AdminDeviceBindingRequest>,
 ) -> Result<Json<AdminDeviceBindingResponse>, HttpError>
 where
     S: TokenStore
@@ -2253,14 +2373,11 @@ where
         + 'static,
 {
     if !caller.is_admin(&state.admin_policy) {
-        return Err(HttpError {
-            status: StatusCode::FORBIDDEN,
-            message: "not_authorized".to_owned(),
-        });
+        return Err(HttpError::needs_admin());
     }
     let device_urn = req.device_urn.trim();
     if device_urn.is_empty() {
-        return Err(HttpError::bad_request("device_urn is required"));
+        return Err(HttpError::bad_request("Missing field device_urn."));
     }
     let principal = match (req.uid, req.sid.as_deref().map(str::trim)) {
         (Some(uid), None) => CallerPrincipal::UnixUid { uid },
@@ -2269,17 +2386,23 @@ where
         },
         _ => {
             return Err(HttpError::bad_request(
-                "exactly one of uid or sid must name the principal",
+                "Name the account that may act for the device: either uid (macOS and Linux) or \
+                 sid (Windows), not both.",
             ));
         }
     };
     let Some(store) = state.device_binding.as_deref() else {
         return Err(HttpError::bad_request(
-            "device binding store is not configured on this node",
+            "This node does not keep device bindings.",
         ));
     };
     let safe_urn = log_safe(device_urn);
-    let outcome = store.bind(device_urn, principal.clone()).map_err(|e| {
+    let outcome = if req.replace {
+        store.rebind(device_urn, principal.clone())
+    } else {
+        store.bind(device_urn, principal.clone())
+    }
+    .map_err(|e| {
         tracing::error!(error = %e, device_urn = %safe_urn, "failed to persist device binding");
         HttpError::internal("failed to persist device binding")
     })?;
@@ -2294,13 +2417,27 @@ where
             "established"
         }
         BindingOutcome::Matched => "unchanged",
+        BindingOutcome::Replaced { previous } => {
+            tracing::warn!(
+                device_urn = %safe_urn,
+                ?previous,
+                ?principal,
+                ?caller,
+                "device binding moved to another principal by administrator"
+            );
+            "replaced"
+        }
         BindingOutcome::Mismatch { stored } => {
-            return Err(HttpError {
-                status: StatusCode::CONFLICT,
-                message: format!(
-                    "device_urn is already bound to a different principal ({stored:?})"
+            return Err(HttpError::new(
+                StatusCode::CONFLICT,
+                "device_already_bound",
+                format!(
+                    "This device is already assigned to {}. To move it to {}, send the request \
+                     again with \"replace\": true.",
+                    principal_name(&stored),
+                    principal_name(&principal)
                 ),
-            });
+            ));
         }
     };
     Ok(Json(AdminDeviceBindingResponse {
@@ -2308,6 +2445,13 @@ where
         principal,
         outcome: outcome.to_owned(),
     }))
+}
+
+fn principal_name(p: &CallerPrincipal) -> String {
+    match p {
+        CallerPrincipal::UnixUid { uid } => format!("uid {uid}"),
+        CallerPrincipal::WindowsSid { sid } => format!("sid {sid}"),
+    }
 }
 
 /// `GET /v1/replication/confirm?jtis=a,b,c` — ask connected admitted
@@ -2318,7 +2462,7 @@ where
 /// least one independent node.
 async fn replication_confirm<S>(
     State(state): State<AppState<S>>,
-    Query(q): Query<ReplicationConfirmQuery>,
+    ApiQuery(q): ApiQuery<ReplicationConfirmQuery>,
 ) -> Result<Json<ReplicationConfirmResponse>, HttpError>
 where
     S: TokenStore
@@ -2337,22 +2481,17 @@ where
         .filter(|s| !s.is_empty())
         .collect();
     if jtis.is_empty() {
-        return Err(HttpError {
-            status: StatusCode::BAD_REQUEST,
-            message: "jtis query parameter is required (comma-separated token JTIs)".into(),
-        });
+        return Err(HttpError::bad_request(
+            "Missing field jtis. Give the token IDs to look for, separated by commas.",
+        ));
     }
-    if jtis.len() > 32 {
-        return Err(HttpError {
-            status: StatusCode::BAD_REQUEST,
-            message: "at most 32 JTIs per probe".into(),
-        });
+    if jtis.len() > MAX_CONFIRM_JTIS {
+        return Err(HttpError::bad_request(format!(
+            "At most {MAX_CONFIRM_JTIS} token IDs can be checked at once.",
+        )));
     }
     let Some(tx) = state.probe_tx.clone() else {
-        return Err(HttpError {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "replication probe unavailable (no swarm task)".into(),
-        });
+        return Err(HttpError::network_part_down());
     };
     let (otx, orx) = tokio::sync::oneshot::channel();
     tx.send(crate::node::ProbeCommand {
@@ -2360,23 +2499,21 @@ where
         respond: otx,
     })
     .await
-    .map_err(|_| HttpError {
-        status: StatusCode::SERVICE_UNAVAILABLE,
-        message: "replication probe channel closed".into(),
-    })?;
+    .map_err(|_| HttpError::network_part_down())?;
     // The swarm task's own probe deadline is 8s; give it headroom so
     // the timeout answer comes from the probe (with per-peer detail),
     // not from here.
     let report = tokio::time::timeout(Duration::from_secs(12), orx)
         .await
-        .map_err(|_| HttpError {
-            status: StatusCode::GATEWAY_TIMEOUT,
-            message: "replication probe timed out".into(),
+        .map_err(|_| {
+            HttpError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "publish_timeout",
+                "The other machines did not answer in time. Your change is saved here and will \
+                 reach them when they are online.",
+            )
         })?
-        .map_err(|_| HttpError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "replication probe dropped".into(),
-        })?;
+        .map_err(|_| HttpError::internal("replication probe dropped"))?;
     let mut confirmed: Vec<String> = Vec::new();
     for jti in &jtis {
         // A JTI in `present_jtis` is positive evidence — the token was
@@ -2404,7 +2541,7 @@ where
 async fn list_windows_policies<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Query(q): Query<DeviceUrnQuery>,
+    ApiQuery(q): ApiQuery<DeviceUrnQuery>,
 ) -> Result<Json<dds_core::envelope::SignedPolicyEnvelope>, HttpError>
 where
     S: TokenStore
@@ -2431,10 +2568,8 @@ where
     // H-2 (security review): serialize once, sign the bytes, hand the
     // bytes back base64-encoded. Policy Agent verifies the sig under
     // its pinned node pubkey before dispatching any enforcer.
-    let payload_json = serde_json::to_vec(&payload).map_err(|e| HttpError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("serialize: {e}"),
-    })?;
+    let payload_json =
+        serde_json::to_vec(&payload).map_err(|e| HttpError::internal(format!("serialize: {e}")))?;
     let env = svc.sign_policy_envelope(
         &q.device_urn,
         dds_core::envelope::kind::WINDOWS_POLICIES,
@@ -2446,7 +2581,7 @@ where
 async fn list_windows_software<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Query(q): Query<DeviceUrnQuery>,
+    ApiQuery(q): ApiQuery<DeviceUrnQuery>,
 ) -> Result<Json<dds_core::envelope::SignedPolicyEnvelope>, HttpError>
 where
     S: TokenStore
@@ -2468,10 +2603,8 @@ where
     let svc = state.svc.lock().await;
     let software = svc.list_applicable_software(&q.device_urn)?;
     let payload = WindowsSoftwareResponse { software };
-    let payload_json = serde_json::to_vec(&payload).map_err(|e| HttpError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("serialize: {e}"),
-    })?;
+    let payload_json =
+        serde_json::to_vec(&payload).map_err(|e| HttpError::internal(format!("serialize: {e}")))?;
     let env = svc.sign_policy_envelope(
         &q.device_urn,
         dds_core::envelope::kind::WINDOWS_SOFTWARE,
@@ -2483,7 +2616,7 @@ where
 async fn record_windows_applied<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Json(report): Json<AppliedReport>,
+    ApiJson(report): ApiJson<AppliedReport>,
 ) -> Result<StatusCode, HttpError>
 where
     S: TokenStore
@@ -2505,13 +2638,14 @@ where
     )?;
     let mut svc = state.svc.lock().await;
     svc.record_applied(&report)?;
+    svc.note_reporting_device(&report.device_urn);
     Ok(StatusCode::ACCEPTED)
 }
 
 async fn claim_windows_account<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Json(req): Json<WindowsClaimAccountRequestJson>,
+    ApiJson(req): ApiJson<WindowsClaimAccountRequestJson>,
 ) -> Result<Json<WindowsClaimAccountResponse>, HttpError>
 where
     S: TokenStore
@@ -2531,19 +2665,7 @@ where
     )?;
     let session_token_cbor = b64_decode(&req.session_token_cbor_b64, "session_token_cbor_b64")?;
     let mut svc = state.svc.lock().await;
-    let claim = match svc.resolve_windows_account_claim(&req.device_urn, &session_token_cbor) {
-        Ok(claim) => claim,
-        Err(ServiceError::Policy(e) | ServiceError::Trust(e)) => {
-            return Err(HttpError {
-                status: StatusCode::FORBIDDEN,
-                message: e,
-            });
-        }
-        Err(ServiceError::Domain(e) | ServiceError::Token(e)) => {
-            return Err(HttpError::bad_request(e));
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let claim = svc.resolve_windows_account_claim(&req.device_urn, &session_token_cbor)?;
 
     Ok(Json(WindowsClaimAccountResponse {
         subject_urn: claim.subject_urn,
@@ -2561,7 +2683,7 @@ where
 async fn linux_account_login_options<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Query(q): Query<LinuxLoginOptionsQuery>,
+    ApiQuery(q): ApiQuery<LinuxLoginOptionsQuery>,
 ) -> Result<Json<crate::service::LinuxAccountLoginOptions>, HttpError>
 where
     S: TokenStore
@@ -2580,11 +2702,9 @@ where
         &q.device_urn,
     )?;
     let svc = state.svc.lock().await;
-    match svc.linux_account_login_options(&q.device_urn, &q.username) {
-        Ok(opts) => Ok(Json(opts)),
-        Err(ServiceError::Domain(e)) => Err(HttpError::bad_request(e)),
-        Err(e) => Err(e.into()),
-    }
+    Ok(Json(
+        svc.linux_account_login_options(&q.device_urn, &q.username)?,
+    ))
 }
 
 /// `POST /v1/linux/account/authorize` (F4, 2026-09-07 review): bind a
@@ -2593,7 +2713,7 @@ where
 async fn linux_account_authorize<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Json(req): Json<LinuxAuthorizeAccountRequestJson>,
+    ApiJson(req): ApiJson<LinuxAuthorizeAccountRequestJson>,
 ) -> Result<Json<crate::service::LinuxAccountAuthorization>, HttpError>
 where
     S: TokenStore
@@ -2613,21 +2733,17 @@ where
     )?;
     let session_token_cbor = b64_decode(&req.session_token_cbor_b64, "session_token_cbor_b64")?;
     let mut svc = state.svc.lock().await;
-    match svc.authorize_linux_account(&req.device_urn, &session_token_cbor, &req.username) {
-        Ok(auth) => Ok(Json(auth)),
-        Err(ServiceError::Policy(e) | ServiceError::Trust(e)) => Err(HttpError {
-            status: StatusCode::FORBIDDEN,
-            message: e,
-        }),
-        Err(ServiceError::Domain(e) | ServiceError::Token(e)) => Err(HttpError::bad_request(e)),
-        Err(e) => Err(e.into()),
-    }
+    Ok(Json(svc.authorize_linux_account(
+        &req.device_urn,
+        &session_token_cbor,
+        &req.username,
+    )?))
 }
 
 async fn list_macos_policies<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Query(q): Query<DeviceUrnQuery>,
+    ApiQuery(q): ApiQuery<DeviceUrnQuery>,
 ) -> Result<Json<dds_core::envelope::SignedPolicyEnvelope>, HttpError>
 where
     S: TokenStore
@@ -2652,10 +2768,8 @@ where
     // H-3 (security review): sign the payload so the macOS Policy
     // Agent can verify against its pinned node pubkey before
     // dispatching launchd/accounts/profiles enforcers as root.
-    let payload_json = serde_json::to_vec(&payload).map_err(|e| HttpError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("serialize: {e}"),
-    })?;
+    let payload_json =
+        serde_json::to_vec(&payload).map_err(|e| HttpError::internal(format!("serialize: {e}")))?;
     let env = svc.sign_policy_envelope(
         &q.device_urn,
         dds_core::envelope::kind::MACOS_POLICIES,
@@ -2667,7 +2781,7 @@ where
 async fn list_macos_software<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Query(q): Query<DeviceUrnQuery>,
+    ApiQuery(q): ApiQuery<DeviceUrnQuery>,
 ) -> Result<Json<dds_core::envelope::SignedPolicyEnvelope>, HttpError>
 where
     S: TokenStore
@@ -2689,10 +2803,8 @@ where
     let svc = state.svc.lock().await;
     let software = svc.list_applicable_software(&q.device_urn)?;
     let payload = MacOsSoftwareResponse { software };
-    let payload_json = serde_json::to_vec(&payload).map_err(|e| HttpError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("serialize: {e}"),
-    })?;
+    let payload_json =
+        serde_json::to_vec(&payload).map_err(|e| HttpError::internal(format!("serialize: {e}")))?;
     let env = svc.sign_policy_envelope(
         &q.device_urn,
         dds_core::envelope::kind::MACOS_SOFTWARE,
@@ -2704,7 +2816,7 @@ where
 async fn record_macos_applied<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Json(report): Json<AppliedReport>,
+    ApiJson(report): ApiJson<AppliedReport>,
 ) -> Result<StatusCode, HttpError>
 where
     S: TokenStore
@@ -2724,13 +2836,14 @@ where
     )?;
     let mut svc = state.svc.lock().await;
     svc.record_applied(&report)?;
+    svc.note_reporting_device(&report.device_urn);
     Ok(StatusCode::ACCEPTED)
 }
 
 async fn list_linux_policies<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Query(q): Query<DeviceUrnQuery>,
+    ApiQuery(q): ApiQuery<DeviceUrnQuery>,
 ) -> Result<Json<dds_core::envelope::SignedPolicyEnvelope>, HttpError>
 where
     S: TokenStore
@@ -2752,10 +2865,8 @@ where
     let svc = state.svc.lock().await;
     let policies = svc.list_applicable_linux_policies(&q.device_urn)?;
     let payload = LinuxPoliciesResponse { policies };
-    let payload_json = serde_json::to_vec(&payload).map_err(|e| HttpError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("serialize: {e}"),
-    })?;
+    let payload_json =
+        serde_json::to_vec(&payload).map_err(|e| HttpError::internal(format!("serialize: {e}")))?;
     let env = svc.sign_policy_envelope(
         &q.device_urn,
         dds_core::envelope::kind::LINUX_POLICIES,
@@ -2767,7 +2878,7 @@ where
 async fn list_linux_software<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Query(q): Query<DeviceUrnQuery>,
+    ApiQuery(q): ApiQuery<DeviceUrnQuery>,
 ) -> Result<Json<dds_core::envelope::SignedPolicyEnvelope>, HttpError>
 where
     S: TokenStore
@@ -2789,10 +2900,8 @@ where
     let svc = state.svc.lock().await;
     let software = svc.list_applicable_software(&q.device_urn)?;
     let payload = LinuxSoftwareResponse { software };
-    let payload_json = serde_json::to_vec(&payload).map_err(|e| HttpError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("serialize: {e}"),
-    })?;
+    let payload_json =
+        serde_json::to_vec(&payload).map_err(|e| HttpError::internal(format!("serialize: {e}")))?;
     let env = svc.sign_policy_envelope(
         &q.device_urn,
         dds_core::envelope::kind::LINUX_SOFTWARE,
@@ -2804,7 +2913,7 @@ where
 async fn record_linux_applied<S>(
     State(state): State<AppState<S>>,
     caller: CallerIdentity,
-    Json(report): Json<AppliedReport>,
+    ApiJson(report): ApiJson<AppliedReport>,
 ) -> Result<StatusCode, HttpError>
 where
     S: TokenStore
@@ -2824,6 +2933,7 @@ where
     )?;
     let mut svc = state.svc.lock().await;
     svc.record_applied(&report)?;
+    svc.note_reporting_device(&report.device_urn);
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -2832,11 +2942,18 @@ where
 #[derive(Debug, Deserialize)]
 struct AuditQueryParams {
     action: Option<String>,
+    /// Most entries to return, at most [`AUDIT_PAGE_MAX`]. Applied after
+    /// the other filters. Without it: 1000 when `after` is given,
+    /// otherwise everything, as older clients expect.
     limit: Option<usize>,
     /// **observability-plan.md Phase B.1**: filter to entries with
     /// `timestamp >= since` (Unix seconds). Lets `dds-cli audit tail`
     /// poll for incremental updates without re-fetching the full chain.
     since: Option<u64>,
+    /// Continue after the entry with this `chain_hash_hex`; empty means
+    /// from the start of the log. This is how a client reads all of it:
+    /// `after=` first, then the last entry's hash until a page is empty.
+    after: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2871,12 +2988,23 @@ struct AuditEntryJson {
 #[derive(Debug, Serialize)]
 struct AuditEntriesResponse {
     entries: Vec<AuditEntryJson>,
+    /// Entries in this answer.
     total: usize,
+    /// `[domain].audit_log_enabled`. When false, old entries are never
+    /// removed; events are recorded either way.
+    audit_log_enabled: bool,
+    /// Entries in the whole log, whatever was asked for.
+    chain_length: usize,
 }
 
+/// `GET /v1/audit/entries` — one page of this node's audit log.
+///
+/// Order: with `since` or `after`, oldest first, so a reader can go on
+/// from the last entry it saw. With only `limit`, newest first ("the last
+/// 20 events"). With none of them, everything, oldest first.
 async fn list_audit_entries<S>(
     State(state): State<AppState<S>>,
-    Query(params): Query<AuditQueryParams>,
+    ApiQuery(params): ApiQuery<AuditQueryParams>,
 ) -> Result<Json<AuditEntriesResponse>, HttpError>
 where
     S: TokenStore
@@ -2888,19 +3016,30 @@ where
         + Sync
         + 'static,
 {
-    let svc = state.svc.lock().await;
-    let mut entries = svc.list_audit_entries(params.action.as_deref(), params.limit)?;
-    if let Some(since) = params.since {
-        entries.retain(|e| e.timestamp >= since);
+    if params.limit.is_some_and(|l| l > AUDIT_PAGE_MAX) {
+        return Err(HttpError::bad_request(format!(
+            "limit can be at most {AUDIT_PAGE_MAX}. To read more, continue with after= and the \
+             chain_hash_hex of the last entry you got.",
+        )));
     }
-    let total = entries.len();
-    let json_entries: Vec<AuditEntryJson> = entries
+    let svc = state.svc.lock().await;
+    let page = svc.audit_page(&AuditQuery {
+        action: params.action.as_deref(),
+        since: params.since,
+        after: params.after.as_deref(),
+        limit: params.limit,
+    })?;
+    let total = page.entries.len();
+    let json_entries: Vec<AuditEntryJson> = page
+        .entries
         .into_iter()
         .map(audit_entry_to_json)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(AuditEntriesResponse {
         entries: json_entries,
         total,
+        audit_log_enabled: svc.audit_log_enabled(),
+        chain_length: page.chain_length,
     }))
 }
 
@@ -2926,293 +3065,10 @@ fn audit_entry_to_json(e: dds_core::audit::AuditLogEntry) -> Result<AuditEntryJs
     })
 }
 
-// ---------- Local policy authoring (Users & Policy console) ----------
-
-/// `POST /v1/policy/publish` request. `document` is the platform policy
-/// document as JSON (e.g. a `WindowsPolicyDocument`), authored by the
-/// Users & Policy console. The node signs it with its own identity and
-/// gossips it so peers replicate — no pre-signed token or publisher key
-/// is required from the caller.
-#[derive(Debug, Deserialize)]
-pub struct PolicyPublishRequestJson {
-    /// `"windows" | "macos" | "linux"`.
-    pub platform: String,
-    /// The policy document JSON.
-    pub document: serde_json::Value,
-}
-
-/// `POST /v1/policy/publish` response.
-#[derive(Debug, Serialize)]
-pub struct PolicyPublishResponseJson {
-    /// `policy_id` of the published document.
-    pub policy_id: String,
-    /// JTI of the signed policy attestation token.
-    pub jti: String,
-    /// The issuing node URN (policy provenance).
-    pub issuer_urn: String,
-    /// Tokens applied + gossiped: `1` normally, or `3` when the node
-    /// bootstrapped its own publisher capability inline (self-attest +
-    /// self-vouch + policy) on a trusted-root node's first publish.
-    pub tokens_published: usize,
-    /// True when this publish also bootstrapped the publisher capability.
-    pub bootstrapped_capability: bool,
-}
-
-/// `GET /v1/policy/publisher-status` query.
-#[derive(Debug, Deserialize)]
-pub struct PublisherStatusQuery {
-    /// `"windows"` (default) | `"macos"` | `"linux"`.
-    #[serde(default)]
-    pub platform: Option<String>,
-}
-
-/// Map a platform string to its `dds:policy-publisher-*` purpose.
-fn platform_to_purpose(platform: &str) -> Result<&'static str, HttpError> {
-    use dds_core::token::purpose;
-    match platform.to_ascii_lowercase().as_str() {
-        "windows" => Ok(purpose::POLICY_PUBLISHER_WINDOWS),
-        "macos" => Ok(purpose::POLICY_PUBLISHER_MACOS),
-        "linux" => Ok(purpose::POLICY_PUBLISHER_LINUX),
-        other => Err(HttpError::bad_request(format!(
-            "unknown platform '{other}' (expected windows|macos|linux)"
-        ))),
-    }
-}
-
-/// Sign a locally-authored policy document with the node identity and
-/// publish it into the domain (apply to graph+store, then gossip).
-///
-/// Authorization is by C-3 publisher capability on the node URN: the node
-/// self-signs, and if it lacks the capability it either bootstraps it
-/// inline (when the node is a trusted root) or returns 403 with the
-/// one-time `dds admin vouch` command to grant it. The heavy lifting
-/// (gossip) happens in the swarm task via the `publish_tx` channel.
-async fn publish_policy<S>(
-    State(state): State<AppState<S>>,
-    Json(req): Json<PolicyPublishRequestJson>,
-) -> Result<Json<PolicyPublishResponseJson>, HttpError>
-where
-    S: TokenStore
-        + RevocationStore
-        + AuditStore
-        + ChallengeStore
-        + CredentialStateStore
-        + Send
-        + Sync
-        + 'static,
-{
-    let publish_tx = state.publish_tx.clone().ok_or_else(|| HttpError {
-        status: StatusCode::SERVICE_UNAVAILABLE,
-        message: "policy publish unavailable: node is not running a swarm task".to_string(),
-    })?;
-
-    let purpose = platform_to_purpose(&req.platform)?;
-
-    // Build the signed policy attestation and plan the publish batch under
-    // the service lock, then release it before the (awaiting) channel send.
-    let (tokens, policy_id, jti, issuer_urn, bootstrapped) = {
-        let svc = state.svc.lock().await;
-        let (policy_token, policy_id) = match req.platform.to_ascii_lowercase().as_str() {
-            "windows" => {
-                let doc: dds_domain::WindowsPolicyDocument = serde_json::from_value(req.document)
-                    .map_err(|e| {
-                    HttpError::bad_request(format!("invalid windows policy document: {e}"))
-                })?;
-                let pid = doc.policy_id.clone();
-                (svc.build_policy_attestation(&doc)?, pid)
-            }
-            "macos" => {
-                let doc: dds_domain::MacOsPolicyDocument = serde_json::from_value(req.document)
-                    .map_err(|e| {
-                        HttpError::bad_request(format!("invalid macos policy document: {e}"))
-                    })?;
-                let pid = doc.policy_id.clone();
-                (svc.build_policy_attestation(&doc)?, pid)
-            }
-            "linux" => {
-                let doc: dds_domain::LinuxPolicyDocument = serde_json::from_value(req.document)
-                    .map_err(|e| {
-                        HttpError::bad_request(format!("invalid linux policy document: {e}"))
-                    })?;
-                let pid = doc.policy_id.clone();
-                (svc.build_policy_attestation(&doc)?, pid)
-            }
-            other => {
-                return Err(HttpError::bad_request(format!(
-                    "unknown platform '{other}' (expected windows|macos|linux)"
-                )));
-            }
-        };
-        let jti = policy_token.payload.jti.clone();
-        let issuer_urn = svc.node_urn();
-        let batch = match svc.plan_policy_publish(policy_token, purpose) {
-            Ok(b) => b,
-            // Surface the actionable grant command to the operator instead
-            // of the generic "permission_denied" the ServiceError mapper
-            // would otherwise emit.
-            Err(ServiceError::Trust(msg)) => {
-                return Err(HttpError {
-                    status: StatusCode::FORBIDDEN,
-                    message: msg,
-                });
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let bootstrapped = batch.len() > 1;
-        (batch, policy_id, jti, issuer_urn, bootstrapped)
-    };
-
-    let tokens_published = tokens.len();
-    let (respond_tx, respond_rx) = tokio::sync::oneshot::channel();
-    publish_tx
-        .send(crate::node::PublishCommand {
-            tokens,
-            seed_roots: Vec::new(),
-            respond: respond_tx,
-        })
-        .await
-        .map_err(|_| HttpError {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "swarm task unavailable".to_string(),
-        })?;
-    // The apply outcome. On failure, log the detail server-side but return
-    // the opaque `internal_error` code — the apply message can carry
-    // trust-graph / store internals, so it follows the same L-9 coarse
-    // classification as `From<ServiceError>` (the 403 grant-command message
-    // above is intentional and safe by contrast).
-    match respond_rx.await {
-        Ok(Ok(_count)) => {}
-        Ok(Err(msg)) => return Err(HttpError::internal(msg)),
-        Err(_) => return Err(HttpError::internal("publish response channel dropped")),
-    }
-
-    Ok(Json(PolicyPublishResponseJson {
-        policy_id,
-        jti,
-        issuer_urn,
-        tokens_published,
-        bootstrapped_capability: bootstrapped,
-    }))
-}
-
-/// `POST /v1/policy/publisher-init` response.
-#[derive(Debug, Serialize)]
-pub struct PublisherInitResponseJson {
-    /// The node's own URN (the subject an admin must vouch).
-    pub node_urn: String,
-    /// JTI of the published self-attestation (empty when already authorized).
-    pub attestation_jti: String,
-    /// The one-time admin command that finishes authorization.
-    pub grant_command: String,
-    /// True when the node can already publish (no init was needed).
-    pub already_authorized: bool,
-}
-
-/// Publish the node's own identity self-attestation so that a subsequent
-/// `dds admin vouch --subject-urn <node-urn> --purpose dds:policy-publisher-*`
-/// can bind to it (admin_vouch requires a live target attestation for the
-/// subject). No-op when the node can already publish. This is the first
-/// step of the one-time authorization for a non-root publishing node.
-async fn publisher_init<S>(
-    State(state): State<AppState<S>>,
-    Query(q): Query<PublisherStatusQuery>,
-) -> Result<Json<PublisherInitResponseJson>, HttpError>
-where
-    S: TokenStore
-        + RevocationStore
-        + AuditStore
-        + ChallengeStore
-        + CredentialStateStore
-        + Send
-        + Sync
-        + 'static,
-{
-    let purpose = platform_to_purpose(q.platform.as_deref().unwrap_or("windows"))?;
-    let publish_tx = state.publish_tx.clone().ok_or_else(|| HttpError {
-        status: StatusCode::SERVICE_UNAVAILABLE,
-        message: "policy publish unavailable: node is not running a swarm task".to_string(),
-    })?;
-
-    let (maybe_attest, status) = {
-        let svc = state.svc.lock().await;
-        let status = svc.publisher_status(purpose);
-        // Only seed an identity when the node genuinely needs an external
-        // grant (non-root, no capability). A root bootstraps inline; a node
-        // that already holds the capability needs nothing.
-        let attest = if status.can_publish {
-            None
-        } else {
-            Some(svc.build_node_self_attestation()?)
-        };
-        (attest, status)
-    };
-
-    let attestation_jti = if let Some(attest) = maybe_attest {
-        let jti = attest.payload.jti.clone();
-        let (respond_tx, respond_rx) = tokio::sync::oneshot::channel();
-        publish_tx
-            .send(crate::node::PublishCommand {
-                tokens: vec![attest],
-                seed_roots: Vec::new(),
-                respond: respond_tx,
-            })
-            .await
-            .map_err(|_| HttpError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                message: "swarm task unavailable".to_string(),
-            })?;
-        match respond_rx.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(msg)) => {
-                return Err(HttpError {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    message: msg,
-                });
-            }
-            Err(_) => {
-                return Err(HttpError::internal(
-                    "publisher-init response channel dropped",
-                ));
-            }
-        }
-        jti
-    } else {
-        String::new()
-    };
-
-    Ok(Json(PublisherInitResponseJson {
-        node_urn: status.node_urn,
-        attestation_jti,
-        grant_command: status.grant_command,
-        already_authorized: status.can_publish,
-    }))
-}
-
-/// Report whether this node can publish a class of managed policy, and
-/// the one-time grant command when it cannot. Backs the console's
-/// "authorized to publish" banner.
-async fn publisher_status<S>(
-    State(state): State<AppState<S>>,
-    Query(q): Query<PublisherStatusQuery>,
-) -> Result<Json<PublisherStatus>, HttpError>
-where
-    S: TokenStore
-        + RevocationStore
-        + AuditStore
-        + ChallengeStore
-        + CredentialStateStore
-        + Send
-        + Sync
-        + 'static,
-{
-    let purpose = platform_to_purpose(q.platform.as_deref().unwrap_or("windows"))?;
-    let svc = state.svc.lock().await;
-    Ok(Json(svc.publisher_status(purpose)))
-}
-
 /// Trigger a manual epoch-key rotation. Returns 200 OK when the signal is
-/// queued; 503 when the node is not running in PQ mode (no `Notify` handle).
-async fn pq_rotate<S>(State(state): State<AppState<S>>) -> impl IntoResponse
+/// queued; 503 when there is no network task to rotate it (no `Notify`
+/// handle).
+async fn pq_rotate<S>(State(state): State<AppState<S>>) -> Result<StatusCode, HttpError>
 where
     S: TokenStore
         + RevocationStore
@@ -3225,9 +3081,9 @@ where
 {
     if let Some(notify) = &state.manual_rotate {
         notify.notify_one();
-        StatusCode::OK
+        Ok(StatusCode::OK)
     } else {
-        StatusCode::SERVICE_UNAVAILABLE
+        Err(HttpError::network_part_down())
     }
 }
 
@@ -3435,6 +3291,16 @@ where
     // `bind` + `chmod` race window is negligible on a private data dir
     // that is already `0o700` (L-4 in the review).
     if path.exists() {
+        // Somebody still answers there: removing the file would leave that
+        // node running but unreachable for every tool on this machine.
+        if tokio::net::UnixStream::connect(path).await.is_ok() {
+            return Err(format!(
+                "another dds-node is already using {}. Stop it first, or set a different \
+                 network.api_addr for this one.",
+                path.display()
+            )
+            .into());
+        }
         std::fs::remove_file(path)
             .map_err(|e| format!("failed to remove stale socket {}: {e}", path.display()))?;
     }
@@ -3900,6 +3766,7 @@ mod tests {
                 admin_policy: Arc::new(tcp_trust_policy()),
                 manual_rotate: None,
                 publish_tx: None,
+                publish_gate: Arc::new(Mutex::new(())),
                 probe_tx: None,
             },
             root,
@@ -3943,85 +3810,18 @@ mod tests {
     }
 
     async fn spawn_server(state: AppState<MemoryBackend>) -> String {
-        let app = Router::new()
-            .route("/v1/enroll/user", post(enroll_user::<MemoryBackend>))
-            .route("/v1/enroll/device", post(enroll_device::<MemoryBackend>))
-            .route(
-                "/v1/enroll/challenge",
-                get(issue_enroll_challenge::<MemoryBackend>),
-            )
-            .route(
-                "/v1/session/challenge",
-                get(issue_session_challenge::<MemoryBackend>),
-            )
-            .route(
-                "/v1/session/assert",
-                post(issue_session_assert::<MemoryBackend>),
-            )
-            .route(
-                "/v1/enrolled-users",
-                get(list_enrolled_users::<MemoryBackend>),
-            )
-            .route(
-                "/v1/admin/challenge",
-                get(issue_admin_challenge::<MemoryBackend>),
-            )
-            .route("/v1/admin/setup", post(admin_setup::<MemoryBackend>))
-            .route("/v1/admin/vouch", post(admin_vouch::<MemoryBackend>))
-            .route(
-                "/v1/policy/evaluate",
-                post(evaluate_policy::<MemoryBackend>),
-            )
-            .route("/v1/status", get(status::<MemoryBackend>))
-            .route("/v1/admin/roots", get(admin_roots::<MemoryBackend>))
-            .route("/v1/devices", get(list_devices::<MemoryBackend>))
-            .route(
-                "/v1/replication/confirm",
-                get(replication_confirm::<MemoryBackend>),
-            )
-            .route(
-                "/v1/windows/policies",
-                get(list_windows_policies::<MemoryBackend>),
-            )
-            .route(
-                "/v1/windows/software",
-                get(list_windows_software::<MemoryBackend>),
-            )
-            .route(
-                "/v1/windows/applied",
-                post(record_windows_applied::<MemoryBackend>),
-            )
-            .route(
-                "/v1/windows/claim-account",
-                post(claim_windows_account::<MemoryBackend>),
-            )
-            .route(
-                "/v1/macos/policies",
-                get(list_macos_policies::<MemoryBackend>),
-            )
-            .route(
-                "/v1/macos/software",
-                get(list_macos_software::<MemoryBackend>),
-            )
-            .route(
-                "/v1/macos/applied",
-                post(record_macos_applied::<MemoryBackend>),
-            )
-            .route(
-                "/v1/linux/policies",
-                get(list_linux_policies::<MemoryBackend>),
-            )
-            .route(
-                "/v1/linux/software",
-                get(list_linux_software::<MemoryBackend>),
-            )
-            .route(
-                "/v1/linux/applied",
-                post(record_linux_applied::<MemoryBackend>),
-            )
-            .route("/healthz", get(healthz))
-            .route("/readyz", get(readyz::<MemoryBackend>))
-            .with_state(state);
+        // The production router: a route list of our own would keep passing
+        // after a route or its admin gate is dropped there.
+        let app = router(
+            state.svc,
+            state.info,
+            (*state.admin_policy).clone(),
+            None,
+            state.device_binding,
+            state.manual_rotate,
+            state.publish_tx,
+            state.probe_tx,
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4285,6 +4085,7 @@ mod tests {
             authenticator_type: "platform".into(),
             client_data_json_b64: None,
             challenge_id: None,
+            allow_duplicate: false,
         };
         let resp = reqwest::Client::new()
             .post(format!("{base}/v1/enroll/user"))
@@ -4311,6 +4112,7 @@ mod tests {
             authenticator_type: "platform".into(),
             client_data_json_b64: None,
             challenge_id: None,
+            allow_duplicate: false,
         };
         let resp = reqwest::Client::new()
             .post(format!("{base}/v1/enroll/user"))
@@ -4407,6 +4209,7 @@ mod tests {
             authenticator_type: "platform".into(),
             client_data_json_b64: Some(b64_encode(cdj.as_bytes())),
             challenge_id: Some(challenge_id.clone()),
+            allow_duplicate: false,
         };
         let resp = reqwest::Client::new()
             .post(format!("{base}/v1/enroll/user"))
@@ -4471,6 +4274,7 @@ mod tests {
             authenticator_type: "platform".into(),
             client_data_json_b64: Some(b64_encode(cdj.as_bytes())),
             challenge_id: Some(challenge_id),
+            allow_duplicate: false,
         };
         let resp = reqwest::Client::new()
             .post(format!("{base}/v1/enroll/user"))
@@ -4511,6 +4315,7 @@ mod tests {
             authenticator_type: "platform".into(),
             client_data_json_b64: Some(b64_encode(cdj.as_bytes())),
             challenge_id: None,
+            allow_duplicate: false,
         };
         let resp = reqwest::Client::new()
             .post(format!("{base}/v1/enroll/user"))
@@ -4603,6 +4408,7 @@ mod tests {
             authenticator_type: "platform".into(),
             client_data_json_b64: None,
             challenge_id: None,
+            allow_duplicate: false,
         };
         let resp = reqwest::Client::new()
             .post(format!("{base}/v1/enroll/user"))
@@ -4674,6 +4480,7 @@ mod tests {
             authenticator_type: "platform".into(),
             client_data_json_b64: None,
             challenge_id: None,
+            allow_duplicate: false,
         };
         let resp = reqwest::Client::new()
             .post(format!("{base}/v1/enroll/user"))
@@ -4785,6 +4592,7 @@ mod tests {
                 authenticator_type: "platform".into(),
                 client_data_json_b64: None,
                 challenge_id: None,
+                allow_duplicate: false,
             };
             let resp = reqwest::Client::new()
                 .post(format!("{base}/v1/enroll/user"))
@@ -4858,6 +4666,7 @@ mod tests {
             authenticator_type: "cross-platform".into(),
             client_data_json_b64: None,
             challenge_id: None,
+            allow_duplicate: false,
         };
         let enroll_resp = reqwest::Client::new()
             .post(format!("{base}/v1/enroll/user"))
@@ -4887,6 +4696,7 @@ mod tests {
             body_cbor: None,
         };
         let claim_policy = WindowsPolicyDocument {
+            published_at: None,
             policy_id: "windows/claim".into(),
             display_name: "Claim".into(),
             version: 1,
@@ -4930,6 +4740,9 @@ mod tests {
 
         let session_token_cbor_b64 = {
             let mut svc = state.svc.lock().await;
+            let _tel_guard = crate::service::TELEMETRY_SERIAL
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let session = svc
                 .issue_session(SessionRequest {
                     subject_urn: enroll_body.urn.clone(),
@@ -5015,6 +4828,7 @@ mod tests {
             body_cbor: None,
         };
         let policy = WindowsPolicyDocument {
+            published_at: None,
             policy_id: "security/baseline".into(),
             display_name: "Baseline".into(),
             version: 1,
@@ -5055,6 +4869,7 @@ mod tests {
             body_cbor: None,
         };
         let pkg = SoftwareAssignment {
+            published_at: None,
             package_id: "com.example.editor".into(),
             display_name: "Editor".into(),
             version: "1.0.0".into(),
@@ -5205,6 +5020,7 @@ mod tests {
             body_cbor: None,
         };
         let policy = MacOsPolicyDocument {
+            published_at: None,
             policy_id: "security/screensaver".into(),
             display_name: "Screensaver".into(),
             version: 3,
@@ -5245,6 +5061,7 @@ mod tests {
             body_cbor: None,
         };
         let pkg = SoftwareAssignment {
+            published_at: None,
             package_id: "com.example.maceditor".into(),
             display_name: "Mac Editor".into(),
             version: "2.1.0".into(),
@@ -5511,6 +5328,7 @@ mod tests {
             body_cbor: None,
         };
         let policy = LinuxPolicyDocument {
+            published_at: None,
             policy_id: "security/users".into(),
             display_name: "Managed Users".into(),
             version: 1,
@@ -5553,6 +5371,7 @@ mod tests {
             body_cbor: None,
         };
         let pkg = SoftwareAssignment {
+            published_at: None,
             package_id: "com.example.linuxagent".into(),
             display_name: "Linux Agent".into(),
             version: "1.0.0".into(),
@@ -5699,6 +5518,7 @@ mod tests {
             authenticator_type: "platform".into(),
             client_data_json_b64: None,
             challenge_id: None,
+            allow_duplicate: false,
         };
         let resp = reqwest::Client::new()
             .post(format!("{base}/v1/enroll/user"))
@@ -5745,7 +5565,7 @@ mod tests {
             .status()
     }
 
-    /// Omitting `challenge_id` causes JSON deserialization failure → 422.
+    /// Omitting `challenge_id` causes JSON deserialization failure → 400.
     #[tokio::test]
     async fn test_assert_requires_challenge() {
         let state = make_state();
@@ -5764,8 +5584,9 @@ mod tests {
             .send()
             .await
             .unwrap();
-        // axum returns 422 Unprocessable Entity for missing required fields.
-        assert_eq!(resp.status(), 422);
+        assert_eq!(resp.status(), 400);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "invalid_request");
     }
 
     /// A challenge is single-use: replaying the same challenge_id is rejected.
@@ -6020,7 +5841,7 @@ mod tests {
         assert_eq!(status2, 200, "second count=0 assertion should also succeed");
     }
 
-    /// admin_vouch missing challenge_id → 422.
+    /// admin_vouch missing challenge_id → 400 naming the field.
     #[tokio::test]
     async fn test_admin_vouch_requires_challenge() {
         let state = make_state();
@@ -6039,7 +5860,9 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 422);
+        assert_eq!(resp.status(), 400);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["message"], "Missing field challenge_id.");
     }
 
     /// admin_vouch enforces UP flag (user_present must be set).
@@ -6543,7 +6366,7 @@ mod tests {
         assert_eq!(body["has_capability"], false);
         assert_eq!(body["can_publish"], false);
         let grant = body["grant_command"].as_str().unwrap();
-        assert!(grant.contains("dds admin vouch"));
+        assert!(grant.contains("vouch --subject-urn"), "{grant}");
         assert!(grant.contains(&node_urn));
     }
 
@@ -7257,6 +7080,45 @@ mod tests {
 
             server.abort();
         }
+
+        /// A second node must not take the socket away from a running one.
+        #[tokio::test]
+        async fn a_socket_in_use_is_left_alone() {
+            let state = make_state();
+            let (svc, info) = (state.svc.clone(), state.info.clone());
+            let tmp = tempfile::tempdir().unwrap();
+            let sock = tmp.path().join("dds.sock");
+            let addr = format!("unix:{}", sock.display());
+            let start = |svc, info| {
+                let addr = addr.clone();
+                async move {
+                    super::super::serve::<MemoryBackend>(
+                        &addr,
+                        svc,
+                        info,
+                        strict_policy(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                }
+            };
+            let first = tokio::spawn(start(svc.clone(), info.clone()));
+            wait_for_socket(&sock).await;
+
+            let refused = start(svc, info).await.unwrap_err().to_string();
+            assert!(
+                refused.contains("another dds-node is already using")
+                    && refused.contains("network.api_addr"),
+                "{refused}"
+            );
+            let (status, _) = send(&sock, "GET", "/healthz").await;
+            assert!(status.is_success(), "the first node still answers");
+            first.abort();
+        }
     }
 
     // ──────────────────────────────────────────────────────────────
@@ -7705,61 +7567,6 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
-    }
-
-    // ---- L-3: log injection via untrusted identifiers ---------------
-
-    /// A `device_urn` carrying a newline must not be able to forge a
-    /// second log record in the line-oriented subscriber.
-    #[test]
-    fn l3_log_safe_neutralises_record_forgery() {
-        let forged = "urn:dev.abc\n2026-07-24T00:00:00Z  INFO admin_setup: bootstrap admin set";
-        let escaped = log_safe(forged);
-        assert!(
-            !escaped.contains('\n'),
-            "newline must not survive: {escaped:?}"
-        );
-        assert!(
-            escaped.contains("\\x0a"),
-            "newline must be visible as an escape"
-        );
-        // The legitimate prefix is still readable for diagnosis.
-        assert!(escaped.starts_with("urn:dev.abc"));
-    }
-
-    #[test]
-    fn l3_log_safe_escapes_cr_tab_and_ansi() {
-        let escaped = log_safe("a\rb\tc\x1b[31md\x7fe");
-        for raw in ['\r', '\t', '\x1b', '\x7f'] {
-            assert!(
-                !escaped.contains(raw),
-                "raw control {raw:?} must not survive: {escaped:?}"
-            );
-        }
-        assert!(escaped.contains("\\x0d"));
-        assert!(escaped.contains("\\x09"));
-        assert!(escaped.contains("\\x1b"));
-        assert!(escaped.contains("\\x7f"));
-    }
-
-    #[test]
-    fn l3_log_safe_escapes_backslash_so_escapes_are_unambiguous() {
-        // Without this, a literal `\x0a` in the input would be
-        // indistinguishable from an escaped newline.
-        assert_eq!(log_safe(r"a\x0ab"), r"a\\x0ab");
-    }
-
-    #[test]
-    fn l3_log_safe_truncates_oversized_identifiers() {
-        let escaped = log_safe(&"A".repeat(LOG_IDENT_MAX * 4));
-        assert!(escaped.ends_with("…[truncated]"));
-        assert!(escaped.len() < LOG_IDENT_MAX * 2);
-    }
-
-    #[test]
-    fn l3_log_safe_leaves_a_real_urn_untouched() {
-        let urn = "urn:dds-device.abcdefghijklmnopqrstuvwxyz234567";
-        assert_eq!(log_safe(urn), urn);
     }
 
     // ---- L-4: local-API connection bounds ---------------------------

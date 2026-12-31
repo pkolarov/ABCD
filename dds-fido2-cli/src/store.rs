@@ -61,11 +61,45 @@ pub fn default_store_path() -> PathBuf {
 }
 
 pub fn load(path: &Path) -> Result<CredentialStore, String> {
-    if !path.exists() {
-        return Ok(CredentialStore::default());
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CredentialStore::default());
+        }
+        Err(e) => return Err(file_error("read", path, &e)),
+    };
+    toml::from_str(&raw).map_err(|e| {
+        format!(
+            "The list of admins on this machine ({}) is damaged: {}",
+            path.display(),
+            e.message()
+        )
+    })
+}
+
+fn file_error(what: &str, path: &Path, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "You do not have permission to {what} the list of admins on this machine ({}). Run \
+             the command again with sudo.",
+            path.display()
+        )
+    } else {
+        format!(
+            "Cannot {what} the list of admins on this machine ({}): {e}",
+            path.display()
+        )
     }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    toml::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+/// Make sure `save` will work. The first admin of a domain can be created
+/// only once, so this is checked before the node is asked.
+pub fn check_writable(path: &Path) -> Result<(), String> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .and_then(|_| tempfile::NamedTempFile::new_in(parent))
+        .map(|_| ())
+        .map_err(|e| file_error("write", path, &e))
 }
 
 /// Atomic write: tempfile in the same parent dir, owner-only permissions
@@ -104,32 +138,28 @@ pub fn save(path: &Path, store: &CredentialStore) -> Result<(), String> {
     atomic_write_owner_only(path, format!("{header}{body}").as_bytes())
 }
 
-/// Insert a new admin credential under `label`. Refuses to overwrite an
-/// existing label unless `force` is set — this is the concrete guard
-/// against one admin's re-enrollment silently clobbering another's
+/// Refuse a name that is taken, unless `force` is set — this is the concrete
+/// guard against one admin's re-enrollment silently clobbering another's
 /// stored credential_id on a shared box.
+pub fn check_label(store: &CredentialStore, label: &str, force: bool) -> Result<(), String> {
+    if !force && store.admins.iter().any(|a| a.label == label) {
+        return Err(format!(
+            "An admin named '{label}' is already saved on this machine. Choose another name with \
+             --label, or add --force to replace it."
+        ));
+    }
+    Ok(())
+}
+
+/// Insert a new admin credential under `label`, see [`check_label`].
 pub fn add(
     store: &mut CredentialStore,
-    label: &str,
-    credential_id: &str,
-    created_at: u64,
-    urn: Option<&str>,
+    credential: AdminCredential,
     force: bool,
 ) -> Result<(), String> {
-    if let Some(pos) = store.admins.iter().position(|a| a.label == label) {
-        if !force {
-            return Err(format!(
-                "an admin credential is already stored under label {label:?} — pass --force to overwrite"
-            ));
-        }
-        store.admins.remove(pos);
-    }
-    store.admins.push(AdminCredential {
-        label: label.to_string(),
-        credential_id: credential_id.to_string(),
-        created_at,
-        urn: urn.map(str::to_string),
-    });
+    check_label(store, &credential.label, force)?;
+    store.admins.retain(|a| a.label != credential.label);
+    store.admins.push(credential);
     Ok(())
 }
 
@@ -142,28 +172,108 @@ pub fn resolve<'a>(
     store: &'a CredentialStore,
     requested_label: Option<&str>,
 ) -> Result<&'a AdminCredential, String> {
-    if let Some(label) = requested_label {
-        return store
-            .admins
-            .iter()
-            .find(|a| a.label == label)
-            .ok_or_else(|| {
-                let known: Vec<&str> = store.admins.iter().map(|a| a.label.as_str()).collect();
-                format!("no admin credential with label {label:?} on this box (known: {known:?})")
-            });
-    }
-    match store.admins.len() {
-        0 => Err(
-            "no admin credentials on this box — run `dds-fido2 admin-setup` first, \
-             or `dds-fido2 vouch` after an admin has been set up elsewhere"
+    let known: Vec<&str> = store.admins.iter().map(|a| a.label.as_str()).collect();
+    match (&store.admins[..], requested_label) {
+        ([], _) => Err(
+            "This machine has no admin key yet. Run `sudo dds-user` and choose \"Make THIS \
+             machine able to approve things\"."
                 .to_string(),
         ),
-        1 => Ok(&store.admins[0]),
-        _ => {
-            let known: Vec<&str> = store.admins.iter().map(|a| a.label.as_str()).collect();
-            Err(format!(
-                "multiple admin credentials on this box, pass --label: {known:?}"
-            ))
+        (admins, Some(label)) => admins.iter().find(|a| a.label == label).ok_or_else(|| {
+            format!(
+                "No admin named '{label}' is saved on this machine. Saved here: {}.",
+                known.join(", ")
+            )
+        }),
+        ([only], None) => Ok(only),
+        (_, None) => Err(format!(
+            "More than one admin is saved on this machine: {}. Say which one you are, for \
+             example: --label {}",
+            known.join(", "),
+            known[0]
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admin(label: &str) -> AdminCredential {
+        AdminCredential {
+            label: label.to_string(),
+            credential_id: format!("id-of-{label}"),
+            created_at: 1,
+            urn: Some(format!("urn:vouchsafe:{label}.x")),
+        }
+    }
+
+    fn store(labels: &[&str]) -> CredentialStore {
+        CredentialStore {
+            admins: labels.iter().map(|l| admin(l)).collect(),
+        }
+    }
+
+    #[test]
+    fn a_taken_name_is_refused_unless_forced() {
+        let mut s = store(&["ann"]);
+        let err = add(&mut s, admin("ann"), false).unwrap_err();
+        assert!(err.contains("'ann' is already saved"), "{err}");
+        assert!(err.contains("--label") && err.contains("--force"), "{err}");
+        let mut new = admin("ann");
+        new.credential_id = "new".into();
+        add(&mut s, new, true).unwrap();
+        assert_eq!(s.admins.len(), 1);
+        assert_eq!(s.admins[0].credential_id, "new");
+        add(&mut s, admin("jane"), false).unwrap();
+        assert_eq!(s.admins.len(), 2);
+    }
+
+    #[test]
+    fn the_admin_is_chosen_or_asked_for_never_guessed() {
+        let none = resolve(&store(&[]), None).unwrap_err();
+        assert!(none.contains("Make THIS machine able to approve"), "{none}");
+        assert_eq!(resolve(&store(&["ann"]), None).unwrap().label, "ann");
+        let two = store(&["ann", "jane"]);
+        let err = resolve(&two, None).unwrap_err();
+        assert!(
+            err.contains("ann, jane") && err.contains("--label ann"),
+            "{err}"
+        );
+        assert_eq!(resolve(&two, Some("jane")).unwrap().label, "jane");
+        let err = resolve(&two, Some("bob")).unwrap_err();
+        assert!(err.contains("'bob'") && err.contains("ann, jane"), "{err}");
+    }
+
+    #[test]
+    fn a_saved_store_is_read_back_and_damage_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/admins.toml");
+        assert!(load(&path).unwrap().admins.is_empty());
+        check_writable(&path).unwrap();
+        save(&path, &store(&["ann"])).unwrap();
+        assert_eq!(load(&path).unwrap().admins[0].label, "ann");
+        std::fs::write(&path, "[[admin").unwrap();
+        assert!(load(&path).unwrap_err().contains("is damaged"));
+    }
+
+    /// Without sudo the store is unreadable; that is not "no admins".
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_store_asks_for_sudo() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("admins.toml");
+        save(&path, &store(&["ann"])).unwrap();
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        let (read, write) = (load(&path), check_writable(&path));
+        mode(0o700).unwrap();
+        if read.is_ok() {
+            return; // Root may read everything.
+        }
+        for err in [read.err(), write.err()] {
+            assert!(err.unwrap().contains("again with sudo"));
         }
     }
 }

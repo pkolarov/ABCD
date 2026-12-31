@@ -69,18 +69,21 @@ public sealed class EnvelopeVerifier
         if (!string.Equals(env.Kind, expectedKind, StringComparison.Ordinal))
             throw new EnvelopeVerificationException("envelope kind mismatch");
         if (!string.Equals(env.DeviceUrn, _expectedDeviceUrn, StringComparison.Ordinal))
-            throw new EnvelopeVerificationException("envelope device_urn mismatch");
+            throw new EnvelopeVerificationException(
+                "envelope device_urn mismatch", EnvelopeFault.OtherDevice, env.DeviceUrn);
 
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var skew = Math.Abs(now - (long)env.IssuedAt);
         if (skew > (long)_maxClockSkew.TotalSeconds)
-            throw new EnvelopeVerificationException("envelope issued_at outside clock-skew window");
+            throw new EnvelopeVerificationException(
+                "envelope issued_at outside clock-skew window", EnvelopeFault.ClockSkew);
 
         byte[] serverPubkey;
         try { serverPubkey = Convert.FromBase64String(env.NodePubkeyB64); }
         catch (FormatException) { throw new EnvelopeVerificationException("node_pubkey_b64 malformed"); }
         if (serverPubkey.Length != 32 || !CryptographicEquals(serverPubkey, _pinnedPubkey))
-            throw new EnvelopeVerificationException("server-claimed pubkey differs from pinned pubkey");
+            throw new EnvelopeVerificationException(
+                "server-claimed pubkey differs from pinned pubkey", EnvelopeFault.OtherNodeKey);
 
         byte[] payload;
         try { payload = Convert.FromBase64String(env.PayloadB64); }
@@ -163,7 +166,28 @@ public sealed class EnvelopeVerifier
     }
 }
 
+/// What was wrong with the envelope, for the cases where the person can do something
+/// specific about it.
+public enum EnvelopeFault
+{
+    Other,
+    OtherNodeKey,
+    OtherDevice,
+    ClockSkew,
+}
+
 public sealed class EnvelopeVerificationException : Exception
 {
-    public EnvelopeVerificationException(string message) : base(message) { }
+    public EnvelopeFault Fault { get; }
+
+    /// For OtherDevice: the device the answer was made for. Not verified at that point.
+    public string? ClaimedDeviceUrn { get; }
+
+    public EnvelopeVerificationException(
+        string message, EnvelopeFault fault = EnvelopeFault.Other, string? claimedDeviceUrn = null)
+        : base(message)
+    {
+        Fault = fault;
+        ClaimedDeviceUrn = claimedDeviceUrn;
+    }
 }

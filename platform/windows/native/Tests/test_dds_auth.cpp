@@ -3,144 +3,31 @@
 //
 // Included by test_main.cpp -- do NOT compile separately.
 //
-// Since CDdsNodeHttpClient depends on WinHTTP (Windows-only), these tests
-// verify URL formatting, JSON payload construction, and JSON response
-// parsing logic using standalone reimplementations of the helper methods.
-// This lets us run layout/logic tests on any platform (including macOS CI).
+// The JSON readers are the real ones CDdsNodeHttpClient uses
+// (DdsCommon/JsonLite.h), so these tests run on any platform.
 //
 
 #include <string>
 #include <vector>
 #include <cstring>
-
-// ============================================================================
-// Standalone copies of CDdsNodeHttpClient's JSON helpers for testing.
-// These are intentionally duplicated from DdsNodeHttpClient.cpp so the test
-// file is self-contained and compilable without WinHTTP headers.
-// ============================================================================
+#include "../DdsCommon/JsonLite.h"
+#include "../DdsCommon/NodeAddress.h"
 
 namespace TestJsonHelpers
 {
-
-static std::string JsonGetString(const std::string& json, const std::string& key)
-{
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos)
-        return "";
-
-    pos += needle.size();
-    pos = json.find(':', pos);
-    if (pos == std::string::npos)
-        return "";
-    pos++;
-
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
-           json[pos] == '\r' || json[pos] == '\n'))
-        pos++;
-
-    if (pos >= json.size() || json[pos] != '"')
-        return "";
-    pos++;
-
-    std::string result;
-    while (pos < json.size() && json[pos] != '"')
+    static std::string JsonGetString(const std::string& json, const std::string& key)
     {
-        if (json[pos] == '\\' && pos + 1 < json.size())
-        {
-            pos++;
-            switch (json[pos])
-            {
-            case '"':  result += '"';  break;
-            case '\\': result += '\\'; break;
-            case '/':  result += '/';  break;
-            case 'n':  result += '\n'; break;
-            case 'r':  result += '\r'; break;
-            case 't':  result += '\t'; break;
-            default:   result += json[pos]; break;
-            }
-        }
-        else
-        {
-            result += json[pos];
-        }
-        pos++;
+        return dds::JsonStringField(json, key);
     }
-    return result;
-}
-
-static bool JsonGetBool(const std::string& json, const std::string& key, bool defaultVal)
-{
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos)
-        return defaultVal;
-
-    pos += needle.size();
-    pos = json.find(':', pos);
-    if (pos == std::string::npos)
-        return defaultVal;
-    pos++;
-
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t'))
-        pos++;
-
-    if (pos + 4 <= json.size() && json.substr(pos, 4) == "true")
-        return true;
-    if (pos + 5 <= json.size() && json.substr(pos, 5) == "false")
-        return false;
-    return defaultVal;
-}
-
-static std::vector<std::string> JsonGetObjectArray(const std::string& json, const std::string& key)
-{
-    std::vector<std::string> results;
-
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos)
-        return results;
-
-    pos += needle.size();
-    pos = json.find('[', pos);
-    if (pos == std::string::npos)
-        return results;
-    pos++;
-
-    while (pos < json.size())
+    static bool JsonGetBool(const std::string& json, const std::string& key, bool defaultVal)
     {
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
-               json[pos] == '\r' || json[pos] == '\n' || json[pos] == ','))
-            pos++;
-
-        if (pos >= json.size() || json[pos] == ']')
-            break;
-        if (json[pos] != '{')
-            break;
-
-        size_t start = pos;
-        int depth = 0;
-        while (pos < json.size())
-        {
-            if (json[pos] == '{') depth++;
-            else if (json[pos] == '}') { depth--; if (depth == 0) { pos++; break; } }
-            else if (json[pos] == '"')
-            {
-                pos++;
-                while (pos < json.size() && json[pos] != '"')
-                {
-                    if (json[pos] == '\\') pos++;
-                    pos++;
-                }
-            }
-            pos++;
-        }
-        results.push_back(json.substr(start, pos - start));
+        return dds::JsonBoolField(json, key, defaultVal);
     }
-    return results;
+    static std::vector<std::string> JsonGetObjectArray(const std::string& json, const std::string& key)
+    {
+        return dds::JsonObjectArrayField(json, key);
+    }
 }
-
-} // namespace TestJsonHelpers
 
 // ============================================================================
 // URL formatting tests
@@ -177,55 +64,24 @@ DDS_TEST(dds_node_enrolled_users_query_param)
 
 DDS_TEST(dds_node_url_parsing_strips_scheme)
 {
-    // Simulate SetBaseUrl logic: strip scheme, parse host:port
-    std::string url = "http://127.0.0.1:5551";
-
-    size_t schemeEnd = url.find("://");
-    if (schemeEnd != std::string::npos)
-        url = url.substr(schemeEnd + 3);
-
-    while (!url.empty() && url.back() == '/')
-        url.pop_back();
-
-    size_t colon = url.find(':');
-    std::string host;
-    int port = 5551;
-    if (colon != std::string::npos)
-    {
-        host = url.substr(0, colon);
-        port = atoi(url.substr(colon + 1).c_str());
-    }
-    else
-    {
-        host = url;
-    }
-
-    DDS_ASSERT(host == "127.0.0.1", "Host must be parsed correctly");
-    DDS_ASSERT(port == 5551,        "Port must be parsed correctly");
+    const dds::NodeAddress a = dds::ParseNodeAddress("http://127.0.0.1:5551");
+    DDS_ASSERT(!a.isPipe,             "http:// must select TCP");
+    DDS_ASSERT(a.host == "127.0.0.1", "Host must be parsed correctly");
+    DDS_ASSERT(a.port == 5551,        "Port must be parsed correctly");
 }
 
 DDS_TEST(dds_node_url_parsing_custom_port)
 {
-    std::string url = "http://localhost:9090/";
+    const dds::NodeAddress a = dds::ParseNodeAddress("http://localhost:9090/");
+    DDS_ASSERT(a.host == "localhost", "Host must be 'localhost'");
+    DDS_ASSERT(a.port == 9090,        "Port must be 9090");
+}
 
-    size_t schemeEnd = url.find("://");
-    if (schemeEnd != std::string::npos)
-        url = url.substr(schemeEnd + 3);
-
-    while (!url.empty() && url.back() == '/')
-        url.pop_back();
-
-    size_t colon = url.find(':');
-    std::string host;
-    int port = 5551;
-    if (colon != std::string::npos)
-    {
-        host = url.substr(0, colon);
-        port = atoi(url.substr(colon + 1).c_str());
-    }
-
-    DDS_ASSERT(host == "localhost", "Host must be 'localhost'");
-    DDS_ASSERT(port == 9090,       "Port must be 9090");
+DDS_TEST(dds_node_url_parsing_default_port)
+{
+    const dds::NodeAddress a = dds::ParseNodeAddress("http://node.example/");
+    DDS_ASSERT(a.host == "node.example", "Host without a port must be kept whole");
+    DDS_ASSERT(a.port == 5551,           "Missing port must mean the default port");
 }
 
 // ============================================================================
@@ -389,4 +245,42 @@ DDS_TEST(json_get_string_missing_key)
 
     std::string val = TestJsonHelpers::JsonGetString(json, "baz");
     DDS_ASSERT(val.empty(), "Missing key must return empty string");
+}
+
+DDS_TEST(json_get_string_unicode_escapes)
+{
+    // serde_json only escapes control characters, but the reader must not
+    // turn a \u sequence into the letters "u00e9".
+    std::string json = "{\"message\":\"caf\\u00e9 \\ud83d\\ude00 ok\"}";
+    DDS_ASSERT(dds::JsonStringField(json, "message") == "caf\xC3\xA9 \xF0\x9F\x98\x80 ok",
+               "\\u escapes, including surrogate pairs, must decode to UTF-8");
+    DDS_ASSERT(dds::JsonStringField("{\"m\":\"\\uZZZZ\"}", "m") == "?ZZZZ" ||
+               dds::JsonStringField("{\"m\":\"\\uZZZZ\"}", "m") == "?uZZZZ",
+               "a malformed escape must stay readable and never read past the end");
+}
+
+DDS_TEST(json_object_array_cut_off_reply)
+{
+    // A reply cut off in the middle must not produce a half user.
+    auto users = dds::JsonObjectArrayField("{\"users\":[{\"a\":\"1\"},{\"a\":\"2", "users");
+    DDS_ASSERT(users.size() == 1, "only complete elements may be returned");
+}
+
+DDS_TEST(json_string_array_and_uint64)
+{
+    const std::string json = "{\"groups\":[\"Users\", \"Remote \\\"X\\\"\"],\"expires_at\": 1712957100}";
+    auto g = dds::JsonStringArrayField(json, "groups");
+    DDS_ASSERT(g.size() == 2 && g[0] == "Users" && g[1] == "Remote \"X\"",
+               "string arrays must keep escaped quotes");
+    DDS_ASSERT(dds::JsonUint64Field(json, "expires_at") == 1712957100ull, "numbers must be read");
+    DDS_ASSERT(dds::JsonUint64Field(json, "groups") == 0, "a non-number must read as 0");
+}
+
+DDS_TEST(utf8_wide_round_trip)
+{
+    const std::string name = "Zo\xC3\xAB \xE4\xBD\xA0 \xF0\x9F\x94\x91";
+    DDS_ASSERT(dds::NarrowUtf8(dds::WidenUtf8(name)) == name,
+               "names outside ASCII must survive the round trip");
+    DDS_ASSERT(dds::WidenUtf8("a\xFF" "b") == L"a?b", "bad bytes must not swallow the text");
+    DDS_ASSERT(dds::WidenUtf8("ab\xE4\xBD") == L"ab??", "a cut-off character must not read past the end");
 }

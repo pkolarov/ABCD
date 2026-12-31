@@ -39,14 +39,18 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_service::define_windows_service;
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
 use windows_service::service_dispatcher;
+
+use crate::service_loop::{self, End, Report, Service};
 
 const SERVICE_NAME: &str = "DdsNode";
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
@@ -57,8 +61,14 @@ const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 /// long enough to cover a cold-boot node init (redb open, identity load,
 /// swarm bring-up).
 const PIPE_READY_TIMEOUT_SECS: u64 = 30;
-/// Poll cadence while waiting for the API pipe to appear.
-const PIPE_POLL_INTERVAL_MS: u64 = 100;
+
+/// Service-specific exit code for "the node ended by itself". Windows shows
+/// it in the event log and in `sc query DdsNode`.
+const NODE_ENDED: u32 = 1;
+
+/// Rename the log at a start once it is larger than this; one older file is
+/// kept.
+const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -72,11 +82,45 @@ const UNSEAL_FLAG: &str = "--unseal-passphrase-from";
 /// Parses `--unseal-passphrase-from <path>` from argv, unseals the DPAPI
 /// blob, and sets `DDS_NODE_PASSPHRASE` before entering the dispatcher.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    init_service_logging();
     // argv: [dds-node.exe, service-run, ...flags...]
     let args: Vec<String> = std::env::args().skip(2).collect();
-    try_unseal_passphrase_from_args(&args)?;
+    try_unseal_passphrase_from_args(&args)
+        .inspect_err(|e| tracing::error!("dds-node service did not start: {e}"))?;
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)?;
     Ok(())
+}
+
+/// A service has no console: without a file, the reason for a failed start
+/// is lost. Falls back to stdout, as before, if the file cannot be opened.
+fn init_service_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let builder = dds_node::log_text::subscriber().with_env_filter(filter);
+    match open_log() {
+        Ok(file) => builder
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init(),
+        Err(_) => builder.init(),
+    }
+}
+
+/// `%ProgramData%\DDS\logs\dds-node.log`. The directory inherits the
+/// administrators-only access rights of the data directory.
+fn open_log() -> std::io::Result<std::fs::File> {
+    let program_data =
+        std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+    let dir = PathBuf::from(program_data).join("DDS").join("logs");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("dds-node.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
+        let _ = std::fs::rename(&path, dir.join("dds-node.log.1"));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
 }
 
 /// If `--unseal-passphrase-from <path>` is present in `args`, read the
@@ -88,23 +132,19 @@ fn try_unseal_passphrase_from_args(args: &[String]) -> Result<(), Box<dyn std::e
     let Some(blob_path) = flag_value(args, UNSEAL_FLAG) else {
         return Ok(());
     };
-    match std::fs::read(blob_path) {
-        Ok(blob) => {
-            let plaintext = crate::win_dpapi::unseal(&blob)
-                .map_err(|e| format!("DPAPI unseal of {blob_path:?} failed: {e}"))?;
-            let passphrase = String::from_utf8(plaintext.to_vec())
-                .map_err(|_| "DPAPI blob is not valid UTF-8")?;
+    match dds_node::win_dpapi::unseal_file(std::path::Path::new(blob_path))? {
+        Some(passphrase) => {
             // SAFETY: service-run executes as the SCM dispatch thread before
             // tokio is started; no other thread observes the env var yet.
             unsafe {
-                std::env::set_var(crate::identity_store::PASSPHRASE_ENV, passphrase.trim());
+                std::env::set_var(crate::identity_store::PASSPHRASE_ENV, passphrase.as_str());
             }
             tracing::info!(
                 path = blob_path,
                 "DDS_NODE_PASSPHRASE unsealed from DPAPI blob"
             );
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        None => {
             // No sealed blob — fall through to plaintext mode. This is
             // normal on first install before provisioning or on dev boxes.
             tracing::warn!(
@@ -112,9 +152,6 @@ fn try_unseal_passphrase_from_args(args: &[String]) -> Result<(), Box<dyn std::e
                 "sealed passphrase blob not found — \
                  starting without DDS_NODE_PASSPHRASE (keys plaintext)"
             );
-        }
-        Err(e) => {
-            return Err(format!("failed to read sealed passphrase from {blob_path:?}: {e}").into());
         }
     }
     Ok(())
@@ -147,7 +184,8 @@ fn service_main(_args: Vec<OsString>) {
     if let Err(e) = run_service() {
         // Dispatcher writes its own log on failure, but tracing init
         // may already be running — duplicate to stderr just in case.
-        eprintln!("[dds-node service] fatal: {e:?}");
+        eprintln!("[dds-node service] fatal: {e}");
+        tracing::error!("dds-node service failed: {e}");
     }
 }
 
@@ -205,12 +243,11 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         // Same code path as `dds-node run <config>` — `cmd_run` is the
         // existing main.rs entry that loads the config, brings up the
         // P2P node + HTTP API, and blocks on `node.run()`.
-        if let Err(e) = crate::cmd_run(&cli_args).await {
-            tracing::error!(error = %e, "dds-node service exited with error");
-        }
+        crate::cmd_run(&cli_args).await.map_err(|e| e.to_string())
     });
 
-    // 2. Gate SERVICE_RUNNING on the API pipe being bound.
+    // 2. Gate SERVICE_RUNNING on the API pipe being bound, then wait for
+    //    SCM Stop / Shutdown or for the node to end by itself.
     //
     //    SCM starts DdsAuthBridge only after we report Running (it declares
     //    `<ServiceDependency Id="DdsNode" />` in DdsBundle.wxs). If we report
@@ -222,93 +259,106 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
     //    exists makes the SCM dependency mean what it says: "dds-node is ready
     //    to serve."
     //
-    //    Bounded by PIPE_READY_TIMEOUT_SECS so a node that never binds
-    //    (mis-config, crash in init) still surfaces as Running (degraded)
-    //    rather than pinning SCM at StartPending until the 60s wait_hint
-    //    lapses. We pump StartPending checkpoints while waiting, and bail to
-    //    the shutdown path if SCM asks us to stop before the API comes up.
-    if let Some(pipe_path) = ready_pipe.as_deref() {
-        let deadline = Instant::now() + Duration::from_secs(PIPE_READY_TIMEOUT_SECS);
-        let mut checkpoint = 0u32;
-        loop {
-            if named_pipe_exists(pipe_path) {
-                tracing::info!(
-                    pipe = pipe_path,
-                    "API pipe bound — reporting SERVICE_RUNNING"
-                );
-                break;
-            }
-            if shutdown_rx.try_recv().is_ok() {
-                tracing::warn!(
-                    "SCM Stop received during startup — shutting down before API came up"
-                );
-                node_handle.abort();
-                drop(runtime);
-                status_handle.set_service_status(ServiceStatus {
-                    service_type: SERVICE_TYPE,
-                    current_state: ServiceState::Stopped,
-                    controls_accepted: ServiceControlAccept::empty(),
-                    exit_code: ServiceExitCode::Win32(0),
-                    checkpoint: 0,
-                    wait_hint: Duration::ZERO,
-                    process_id: None,
-                })?;
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                tracing::warn!(
-                    pipe = pipe_path,
-                    timeout_secs = PIPE_READY_TIMEOUT_SECS,
-                    "API pipe not bound within timeout — reporting SERVICE_RUNNING anyway (degraded)"
-                );
-                break;
-            }
-            checkpoint = checkpoint.wrapping_add(1);
-            status_handle.set_service_status(ServiceStatus {
-                service_type: SERVICE_TYPE,
-                current_state: ServiceState::StartPending,
-                controls_accepted: ServiceControlAccept::empty(),
-                exit_code: ServiceExitCode::Win32(0),
-                checkpoint,
-                wait_hint: Duration::from_secs(10),
-                process_id: None,
-            })?;
-            std::thread::sleep(Duration::from_millis(PIPE_POLL_INTERVAL_MS));
+    //    Bounded by PIPE_READY_TIMEOUT_SECS so a node that is merely slow
+    //    still surfaces as Running (degraded) rather than pinning SCM at
+    //    StartPending until the 60s wait_hint lapses.
+    let end = {
+        let service = ScmService {
+            status_handle: &status_handle,
+            ready_pipe: ready_pipe.as_deref(),
+            shutdown_rx: &shutdown_rx,
+            node_ended: &|| node_handle.is_finished(),
+        };
+        let polls = Duration::from_secs(PIPE_READY_TIMEOUT_SECS).as_millis()
+            / service_loop::POLL.as_millis();
+        service_loop::supervise(&service, polls as u32)
+    };
+
+    // 3. Wind down and say how it ended. A node that ended by itself is a
+    //    failure: with exit code 0 Windows would show a clean stop.
+    let exit_code = match end {
+        End::Stopped => {
+            tracing::info!("SCM Stop received — shutting down dds-node");
+            node_handle.abort();
+            ServiceExitCode::Win32(0)
         }
-    }
-
-    // 3. Tell SCM we're up.
-    status_handle.set_service_status(ServiceStatus {
-        service_type: SERVICE_TYPE,
-        current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::ZERO,
-        process_id: None,
-    })?;
-
-    // 4. Block until SCM Stop / Shutdown.
-    let _ = shutdown_rx.recv();
-    tracing::info!("SCM Stop received — shutting down dds-node");
-
-    // Cancel the node task and let the runtime wind down. tokio's
-    // Drop on the runtime gives us a 10s grace period.
-    node_handle.abort();
+        End::NodeEnded => {
+            match runtime.block_on(node_handle) {
+                Ok(Err(e)) => tracing::error!("dds-node stopped: {e}"),
+                Ok(Ok(())) => tracing::error!("dds-node stopped without a reason"),
+                Err(e) => tracing::error!("dds-node crashed: {e}"),
+            }
+            ServiceExitCode::ServiceSpecific(NODE_ENDED)
+        }
+    };
     drop(runtime);
 
-    // 5. Tell SCM we're stopped.
     status_handle.set_service_status(ServiceStatus {
         service_type: SERVICE_TYPE,
         current_state: ServiceState::Stopped,
         controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
+        exit_code,
         checkpoint: 0,
         wait_hint: Duration::ZERO,
         process_id: None,
     })?;
 
     Ok(())
+}
+
+/// The real parts behind [`service_loop::supervise`].
+struct ScmService<'a> {
+    status_handle: &'a ServiceStatusHandle,
+    ready_pipe: Option<&'a str>,
+    shutdown_rx: &'a mpsc::Receiver<()>,
+    node_ended: &'a dyn Fn() -> bool,
+}
+
+impl Service for ScmService<'_> {
+    fn ready(&self) -> bool {
+        self.ready_pipe.is_none_or(named_pipe_exists)
+    }
+
+    fn node_ended(&self) -> bool {
+        (self.node_ended)()
+    }
+
+    fn stop_requested(&self, patience: Duration) -> bool {
+        // A closed channel means that the handler is gone: stop as well.
+        !matches!(
+            self.shutdown_rx.recv_timeout(patience),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    }
+
+    fn report(&self, report: Report) {
+        let (current_state, controls_accepted, checkpoint, wait_hint) = match report {
+            Report::Starting(n) => (
+                ServiceState::StartPending,
+                ServiceControlAccept::empty(),
+                n,
+                Duration::from_secs(10),
+            ),
+            Report::Running => (
+                ServiceState::Running,
+                ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                0,
+                Duration::ZERO,
+            ),
+        };
+        let reported = self.status_handle.set_service_status(ServiceStatus {
+            service_type: SERVICE_TYPE,
+            current_state,
+            controls_accepted,
+            exit_code: ServiceExitCode::Win32(0),
+            checkpoint,
+            wait_hint,
+            process_id: None,
+        });
+        if let Err(e) = reported {
+            tracing::warn!("Windows did not accept the service status: {e}");
+        }
+    }
 }
 
 /// If the node will serve its HTTP API over a Windows named pipe, return the
@@ -320,13 +370,12 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
 /// here to block the service from starting; `cmd_run` is the authority on
 /// config validity and will fail loudly on the task side if it's broken.
 fn pipe_ready_target(cli_args: &[String]) -> Option<String> {
-    // Mirror cmd_run's config-path resolution: first non-flag arg, else the
-    // conventional dds.toml in the working directory.
-    let config_path = cli_args
-        .iter()
-        .find(|a| !a.starts_with('-'))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("dds.toml"));
+    // Mirror cmd_run's config-path resolution.
+    let config_path = PathBuf::from(
+        crate::positional(cli_args)
+            .or_else(|| crate::flag(cli_args, "--config"))
+            .unwrap_or("dds.toml"),
+    );
     let config = dds_node::config::NodeConfig::from_file(&config_path).ok()?;
     let spec = config.network.api_addr.strip_prefix("pipe:")?;
     Some(normalize_pipe_path(spec))

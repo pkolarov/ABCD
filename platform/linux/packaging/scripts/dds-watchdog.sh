@@ -4,7 +4,7 @@
 # Linux port of platform/windows/installer/scripts/Watchdog-DdsNode.ps1
 # (watchdog plan Step 7); see also the macOS twin,
 # platform/macos/packaging/helpers/dds-watchdog.sh. Run every 5 minutes
-# by dds-watchdog.timer (OnUnitActiveSec=5min).
+# by dds-watchdog.timer (OnUnitActiveSec=5min), or by cron on OpenRC.
 #
 # Root cause this backstops: a peer can stay libp2p-connected but never
 # complete the H-12 admission handshake. The in-process fix
@@ -27,12 +27,12 @@
 #        on restart-failure or cap-hit — mirrors EventIds 1000/1001/1002).
 set -uo pipefail
 
-DATA_DIR="/var/lib/dds"
-API_SOCK="${DATA_DIR}/dds.sock"
+# shellcheck source=dds-common.sh
+. "/usr/share/dds/dds-common.sh" || exit 1
+
 STATE_FILE="${DATA_DIR}/watchdog-state.json"
 REQUIRED_CONSECUTIVE="${DDS_WATCHDOG_REQUIRED_CONSECUTIVE:-3}"
 MAX_RESTARTS_24H="${DDS_WATCHDOG_MAX_RESTARTS_24H:-3}"
-RESTART_CMD=(systemctl restart dds-node.service)
 
 CONNECTED=""
 ADMITTED=""
@@ -59,7 +59,7 @@ fi
 # Prints "<action>\t<reason>" and writes the new state file; the shell
 # below only dispatches the action. Keep this python block in lockstep
 # with the macOS twin.
-DECISION_TMP="$(mktemp /tmp/dds-watchdog-decision.XXXXXX)"
+DECISION_TMP="$(mktemp "${TMPDIR:-/tmp}/dds-watchdog-decision.XXXXXX")"
 trap 'rm -f "${DECISION_TMP}"' EXIT
 STATE_FILE="${STATE_FILE}" \
 CONNECTED="${CONNECTED}" \
@@ -173,7 +173,7 @@ REASON="${DECISION#*	}"
 
 case "${ACTION}" in
   restart)
-    if "${RESTART_CMD[@]}" 2>/dev/null; then
+    if svc_restart dds-node >/dev/null 2>&1; then
       logger -t dds-watchdog -p user.warning "${REASON}"
     else
       logger -t dds-watchdog -p user.err "${REASON} -- restart command failed"

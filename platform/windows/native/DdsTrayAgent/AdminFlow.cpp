@@ -2,46 +2,27 @@
 // Admin setup (one-time) and approval (vouch) flows.
 
 #include "AdminFlow.h"
-#include "WebAuthnHelper.h"
-#include "DdsNodeHttpClient.h"
-#include "Configuration.h"
 #include "FileLog.h"
+#include "TrayCommon.h"
+#include "WebAuthnHelper.h"
+#include "../DdsCommon/Base64Url.h"
+#include "../DdsCommon/EnrollArgs.h"
 
 #include <windows.h>
-#include <sddl.h>
-#include <commctrl.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
-#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "advapi32.lib")
 
-// ---------------------------------------------------------------------------
-// Base64url encoder (same as EnrollmentFlow.cpp)
-// ---------------------------------------------------------------------------
+static const wchar_t* const kSetupTitle   = L"DDS Admin Setup";
+static const wchar_t* const kApproveTitle = L"DDS - Approve Enrollments";
 
-static std::string Base64UrlEncode(const uint8_t* data, size_t len)
+static bool Fail(HWND hwnd, const wchar_t* title, const std::wstring& text)
 {
-    static const char table[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve((len * 4 + 2) / 3);
-    for (size_t i = 0; i < len; i += 3)
-    {
-        uint32_t n = static_cast<uint32_t>(data[i]) << 16;
-        if (i + 1 < len) n |= static_cast<uint32_t>(data[i + 1]) << 8;
-        if (i + 2 < len) n |= static_cast<uint32_t>(data[i + 2]);
-        out.push_back(table[(n >> 18) & 0x3F]);
-        out.push_back(table[(n >> 12) & 0x3F]);
-        if (i + 1 < len) out.push_back(table[(n >> 6) & 0x3F]);
-        if (i + 2 < len) out.push_back(table[n & 0x3F]);
-    }
-    for (auto& c : out)
-    {
-        if (c == '+') c = '-';
-        else if (c == '/') c = '_';
-    }
-    return out;
+    FileLog::Writef("AdminFlow: %ls: %ls\n", title, text.c_str());
+    ShowTrayMessage(hwnd, title, text, MB_OK | MB_ICONERROR);
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -49,7 +30,6 @@ static std::string Base64UrlEncode(const uint8_t* data, size_t len)
 // ---------------------------------------------------------------------------
 
 static const wchar_t* REG_KEY_PATH = L"SOFTWARE\\DDS\\AuthBridge";
-static const wchar_t* REG_ADMIN_CRED_ID = L"AdminCredentialId";
 
 static bool SaveAdminCredentialIdToRegistry(const std::vector<uint8_t>& credId)
 {
@@ -58,44 +38,11 @@ static bool SaveAdminCredentialIdToRegistry(const std::vector<uint8_t>& credId)
                         0, KEY_SET_VALUE, NULL, &hKey, NULL) != ERROR_SUCCESS)
         return false;
 
-    std::string b64 = Base64UrlEncode(credId.data(), credId.size());
+    std::string b64 = dds::Base64UrlEncode(credId.data(), credId.size());
     LONG ret = RegSetValueExA(hKey, "AdminCredentialId", 0, REG_SZ,
         reinterpret_cast<const BYTE*>(b64.c_str()), (DWORD)(b64.size() + 1));
     RegCloseKey(hKey);
     return ret == ERROR_SUCCESS;
-}
-
-// Base64url decode
-static std::vector<uint8_t> Base64UrlDecode(const std::string& input)
-{
-    std::string b64 = input;
-    for (auto& c : b64) { if (c == '-') c = '+'; else if (c == '_') c = '/'; }
-    while (b64.size() % 4 != 0) b64.push_back('=');
-
-    static const int T[256] = {
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
-        52,53,54,55,56,57,58,59,60,61,-1,-1,-1, 0,-1,-1,
-        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
-        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
-        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
-        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-    };
-    std::vector<uint8_t> out;
-    out.reserve(b64.size() * 3 / 4);
-    for (size_t i = 0; i + 3 < b64.size(); i += 4)
-    {
-        int a = T[(unsigned char)b64[i]];
-        int b = T[(unsigned char)b64[i+1]];
-        int c = T[(unsigned char)b64[i+2]];
-        int d = T[(unsigned char)b64[i+3]];
-        if (a < 0 || b < 0) break;
-        out.push_back((uint8_t)((a << 2) | (b >> 4)));
-        if (c >= 0) out.push_back((uint8_t)(((b & 0xF) << 4) | (c >> 2)));
-        if (d >= 0) out.push_back((uint8_t)(((c & 3) << 6) | d));
-    }
-    return out;
 }
 
 static bool LoadAdminCredentialIdFromRegistry(std::vector<uint8_t>& outCredId)
@@ -114,7 +61,7 @@ static bool LoadAdminCredentialIdFromRegistry(std::vector<uint8_t>& outCredId)
     if (ret != ERROR_SUCCESS || type != REG_SZ || bufLen == 0)
         return false;
 
-    outCredId = Base64UrlDecode(std::string(buf));
+    outCredId = dds::Base64UrlDecode(std::string(buf));
     return !outCredId.empty();
 }
 
@@ -122,7 +69,7 @@ static bool LoadAdminCredentialIdFromRegistry(std::vector<uint8_t>& outCredId)
 // Admin Setup Flow
 // ---------------------------------------------------------------------------
 
-bool RunAdminSetupFlow(HWND hwnd)
+bool RunAdminSetupFlow(HWND hwnd, const std::wstring& userSid)
 {
     FileLog::Write("AdminSetup: begin\n");
 
@@ -133,127 +80,85 @@ bool RunAdminSetupFlow(HWND hwnd)
     // Pre-flight: ask dds-node whether admin_setup is currently
     // accepted (C-2 gate: trusted_roots empty AND .bootstrap sentinel
     // present). Refuse here so we don't burn a FIDO2 credential slot
-    // on a request guaranteed to return HTTP 403. The pre-check needs
-    // the same transport + HMAC plumbing as the real POST.
+    // on a request guaranteed to return HTTP 403.
+    CDdsNodeHttpClient httpClient;
+    ConnectToNode(config, httpClient);
+    DdsNodeInfoResult info;
+    const std::wstring problem =
+        CheckNodeReady(httpClient, config, dds::UserMsg::ServiceNotRunning, info);
+    if (!problem.empty())
+        return Fail(hwnd, kSetupTitle, problem);
+    if (!info.adminSetupAvailable)
     {
-        CDdsNodeHttpClient preCheckClient;
-        if (!config.ApiAddr().empty()) {
-            preCheckClient.SetBaseUrl(config.ApiAddr());
-        } else {
-            preCheckClient.SetPort(config.DdsNodePort());
-        }
-        if (!config.HmacSecretPath().empty()) {
-            preCheckClient.LoadHmacSecret(config.HmacSecretPath());
-        }
-        auto info = preCheckClient.GetNodeInfo();
-        if (!info.success) {
-            FileLog::Writef("AdminSetup: pre-flight GET /v1/node/info failed: %s\n",
-                            info.errorMessage.c_str());
-            wchar_t msg[512];
-            swprintf_s(msg, L"Cannot reach dds-node:\n%hs", info.errorMessage.c_str());
-            MessageBoxW(hwnd, msg, L"DDS Admin Setup", MB_OK | MB_ICONERROR);
-            return false;
-        }
-        if (!info.adminSetupAvailable) {
-            FileLog::Write("AdminSetup: refused client-side -- admin already configured "
-                           "or .bootstrap sentinel absent\n");
-            MessageBoxW(hwnd,
-                L"Admin Setup is not available.\n\n"
-                L"Either an admin is already registered for this domain, or the "
-                L"\"\\ProgramData\\DDS\\node-data\\.bootstrap\" sentinel is absent.\n\n"
-                L"To add another admin, ask the existing admin to vouch for you "
-                L"via Approve Enrollments. To re-bootstrap, wipe node-data and "
-                L"re-run the bootstrap wizard.",
-                L"DDS Admin Setup", MB_OK | MB_ICONWARNING);
-            return false;
-        }
+        const dds::AdminState state =
+            dds::DetermineAdminState(false, false, httpClient.GetTrustedRootCount());
+        return Fail(hwnd, kSetupTitle, dds::AdminSetupBlockedText(state));
     }
 
     // Build a userId for the admin (use "admin" as the label)
     std::string adminLabel = "admin";
     std::vector<uint8_t> userId(adminLabel.begin(), adminLabel.end());
+    UserAccount account;
+    ResolveUserAccount(userSid, account); // when it fails, the name is empty
+    const std::wstring displayName = dds::AdminDisplayName(account.name);
 
-    MessageBoxW(hwnd,
-        L"Touch your security key to register it as the admin key.\n\n"
-        L"This key will be used to approve user enrollments.",
-        L"DDS Admin Setup", MB_OK | MB_ICONINFORMATION);
+    if (ShowTrayMessage(hwnd, kSetupTitle,
+            L"This registers the administrator's security key. It approves the people who "
+            L"may sign in with DDS.\n\nChoose OK, follow the Windows prompt, and touch the "
+            L"key when it blinks. The key asks for its PIN or fingerprint.",
+            MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+        return false;
 
     // AUDIT-2026-06-11 #22a: register the admin key with UV=REQUIRED so the
     // admin-vouch assertion path (which also requires UV) can succeed and
     // privileged admin actions always demand PIN/biometric, not just touch.
     auto makeResult = CWebAuthnHelper::MakeCredential(
-        hwnd, rpId, userId, L"DDS Administrator",
+        hwnd, rpId, userId, displayName,
         false /*no hmac-secret*/, true /*requireUserVerification*/);
 
     if (!makeResult.success)
     {
-        FileLog::Writef("AdminSetup: MakeCredential failed: %s\n",
-                        makeResult.errorMessage.c_str());
-        wchar_t msg[512];
-        swprintf_s(msg, L"Admin key registration failed:\n%hs",
-                   makeResult.errorMessage.c_str());
-        MessageBoxW(hwnd, msg, L"Admin Setup Error", MB_OK | MB_ICONERROR);
-        return false;
+        if (makeResult.outcome == dds::WebAuthnOutcome::Cancelled)
+            return false;
+        return Fail(hwnd, kSetupTitle, dds::WidenUtf8(makeResult.errorMessage));
     }
 
     // POST /v1/admin/setup
-    // A-2: prefer ApiAddr over the legacy DdsNodePort path so the
-    // tray agent works against bootstrap-generated node.toml that
-    // ships with `api_addr = "pipe:dds-api"` only.
-    CDdsNodeHttpClient httpClient;
-    if (!config.ApiAddr().empty()) {
-        httpClient.SetBaseUrl(config.ApiAddr());
-    } else {
-        httpClient.SetPort(config.DdsNodePort());
-    }
-    // A-3 fail-closed: load HMAC secret so response MAC verifies.
-    if (!config.HmacSecretPath().empty()) {
-        httpClient.LoadHmacSecret(config.HmacSecretPath());
-    }
-
-    std::string credIdB64 = Base64UrlEncode(
-        makeResult.credentialId.data(), makeResult.credentialId.size());
-    std::string attestB64 = Base64UrlEncode(
-        makeResult.attestationObject.data(), makeResult.attestationObject.size());
-    std::string cdhB64 = Base64UrlEncode(
-        makeResult.clientDataHash.data(), makeResult.clientDataHash.size());
-
     std::string setupJson = "{";
     setupJson += "\"label\":\"admin\",";
-    setupJson += "\"credential_id\":\"" + credIdB64 + "\",";
-    setupJson += "\"attestation_object_b64\":\"" + attestB64 + "\",";
-    setupJson += "\"client_data_hash_b64\":\"" + cdhB64 + "\",";
-    setupJson += "\"rp_id\":\"" + rpId + "\",";
-    setupJson += "\"display_name\":\"DDS Administrator\",";
+    setupJson += "\"credential_id\":\"" + dds::Base64UrlEncode(
+        makeResult.credentialId.data(), makeResult.credentialId.size()) + "\",";
+    setupJson += "\"attestation_object_b64\":\"" + dds::Base64UrlEncode(
+        makeResult.attestationObject.data(), makeResult.attestationObject.size()) + "\",";
+    setupJson += "\"client_data_hash_b64\":\"" + dds::Base64UrlEncode(
+        makeResult.clientDataHash.data(), makeResult.clientDataHash.size()) + "\",";
+    setupJson += "\"rp_id\":\"" + dds::EscapeJson(rpId) + "\",";
+    setupJson += "\"display_name\":\"" + dds::EscapeJson(dds::NarrowUtf8(displayName)) + "\",";
     setupJson += "\"authenticator_type\":\"cross-platform\"";
     setupJson += "}";
 
     DdsAdminSetupResult setupResult = httpClient.PostAdminSetup(setupJson);
-
     if (!setupResult.success)
-    {
-        FileLog::Writef("AdminSetup: dds-node failed: %s\n",
-                        setupResult.errorMessage.c_str());
-        wchar_t msg[512];
-        swprintf_s(msg, L"DDS node admin setup failed:\n%hs",
-                   setupResult.errorMessage.c_str());
-        MessageBoxW(hwnd, msg, L"Admin Setup Error", MB_OK | MB_ICONERROR);
-        return false;
-    }
-
-    // Save admin credential ID to registry for later vouch operations
-    SaveAdminCredentialIdToRegistry(makeResult.credentialId);
+        return Fail(hwnd, kSetupTitle, dds::WidenUtf8(setupResult.errorMessage));
 
     FileLog::Writef("AdminSetup: OK adminUrn='%s'\n", setupResult.adminUrn.c_str());
 
-    wchar_t successMsg[512];
-    swprintf_s(successMsg,
-        L"Admin key registered!\n\n"
-        L"Admin URN: %hs\n\n"
-        L"This device is now authorized to approve user enrollments.",
-        setupResult.adminUrn.c_str());
-    MessageBoxW(hwnd, successMsg, L"Admin Setup Complete", MB_OK | MB_ICONINFORMATION);
+    // Save admin credential ID to registry for later vouch operations
+    if (!SaveAdminCredentialIdToRegistry(makeResult.credentialId))
+    {
+        FileLog::Writef("AdminSetup: the admin key could not be saved. To correct it, set "
+                        "HKLM\\SOFTWARE\\DDS\\AuthBridge\\AdminCredentialId (REG_SZ) to '%s'\n",
+                        dds::Base64UrlEncode(makeResult.credentialId.data(),
+                                             makeResult.credentialId.size()).c_str());
+        ShowTrayMessage(hwnd, kSetupTitle, dds::UserText(dds::UserMsg::AdminKeyNotRemembered),
+                        MB_OK | MB_ICONWARNING);
+        return true;
+    }
 
+    ShowTrayMessage(hwnd, kSetupTitle,
+        L"The administrator key is registered.\n\nThis PC can approve people now: when "
+        L"somebody has registered their key, choose Approve Enrollments in the DDS tray menu.",
+        MB_OK | MB_ICONINFORMATION);
     return true;
 }
 
@@ -264,6 +169,7 @@ bool RunAdminSetupFlow(HWND hwnd)
 struct ApprovalDlgParam
 {
     std::vector<DdsEnrolledUser> users;
+    size_t leftOut;
     int selectedIndex;
     bool ok;
 };
@@ -275,12 +181,12 @@ static INT_PTR CALLBACK ApprovalDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPAR
     case WM_INITDIALOG:
     {
         SetWindowLongPtrW(hDlg, GWLP_USERDATA, lParam);
-        SetWindowTextW(hDlg, L"DDS Admin — Approve Enrollments");
+        SetWindowTextW(hDlg, kApproveTitle);
 
         auto* p = reinterpret_cast<ApprovalDlgParam*>(lParam);
 
         // Create label
-        CreateWindowW(L"STATIC", L"Select a user to approve:",
+        CreateWindowW(L"STATIC", L"Select the person to approve:",
             WS_CHILD | WS_VISIBLE, 10, 10, 440, 20, hDlg,
             NULL, NULL, NULL);
 
@@ -293,16 +199,14 @@ static INT_PTR CALLBACK ApprovalDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPAR
         for (size_t i = 0; i < p->users.size(); i++)
         {
             const auto& u = p->users[i];
-            // Format: "DisplayName (URN) [Status]"
-            wchar_t item[512];
-            wchar_t nameW[256] = {};
-            wchar_t urnW[160] = {};
-            MultiByteToWideChar(CP_UTF8, 0, u.displayName.c_str(), -1, nameW, 256);
-            MultiByteToWideChar(CP_UTF8, 0, u.subjectUrn.c_str(), -1, urnW, 160);
-            const wchar_t* status = u.vouched ? L"Approved" : L"Pending";
-            swprintf_s(item, L"%s (%s) [%s]", nameW, urnW, status);
-            SendMessageW(hList, LB_ADDSTRING, 0, (LPARAM)item);
+            const std::wstring item = dds::ApprovalListItem(
+                dds::WidenUtf8(u.displayName), dds::WidenUtf8(u.subjectUrn), u.vouched);
+            SendMessageW(hList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
         }
+
+        CreateWindowW(L"STATIC", dds::ApprovalLeftOutText(p->leftOut).c_str(),
+            WS_CHILD | WS_VISIBLE, 10, 222, 270, 50, hDlg,
+            NULL, NULL, NULL);
 
         // Buttons
         CreateWindowW(L"BUTTON", L"Approve",
@@ -312,6 +216,7 @@ static INT_PTR CALLBACK ApprovalDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPAR
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             375, 225, 75, 28, hDlg, (HMENU)IDCANCEL, NULL, NULL);
 
+        SetForegroundWindow(hDlg);
         return TRUE;
     }
     case WM_COMMAND:
@@ -322,8 +227,8 @@ static INT_PTR CALLBACK ApprovalDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPAR
             int sel = (int)SendMessageW(hList, LB_GETCURSEL, 0, 0);
             if (sel == LB_ERR)
             {
-                MessageBoxW(hDlg, L"Please select a user to approve.",
-                            L"No Selection", MB_OK | MB_ICONWARNING);
+                ShowTrayMessage(hDlg, kApproveTitle, L"Select a person in the list first.",
+                                MB_OK | MB_ICONWARNING);
                 return TRUE;
             }
             p->selectedIndex = sel;
@@ -356,51 +261,51 @@ bool RunAdminApproveFlow(HWND hwnd)
     config.Load();
     std::string rpId = config.RpId();
 
+    CDdsNodeHttpClient httpClient;
+    ConnectToNode(config, httpClient);
+    DdsNodeInfoResult info;
+    const std::wstring problem =
+        CheckNodeReady(httpClient, config, dds::UserMsg::ServiceNotRunning, info);
+    if (!problem.empty())
+        return Fail(hwnd, kApproveTitle, problem);
+
     // Load admin credential ID from registry
     std::vector<uint8_t> adminCredId;
-    if (!LoadAdminCredentialIdFromRegistry(adminCredId))
-    {
-        MessageBoxW(hwnd,
-            L"No admin key found. Run Admin Setup first.",
-            L"Admin Approval", MB_OK | MB_ICONWARNING);
-        return false;
-    }
+    const bool keyKnownHere = LoadAdminCredentialIdFromRegistry(adminCredId);
+    const wchar_t* blocked = dds::ApproveBlockedText(dds::DetermineAdminState(
+        keyKnownHere, info.adminSetupAvailable, httpClient.GetTrustedRootCount()));
+    if (blocked != nullptr)
+        return Fail(hwnd, kApproveTitle, blocked);
 
-    // Fetch enrolled users from dds-node — prefer ApiAddr (A-2).
-    CDdsNodeHttpClient httpClient;
-    if (!config.ApiAddr().empty()) {
-        httpClient.SetBaseUrl(config.ApiAddr());
-    } else {
-        httpClient.SetPort(config.DdsNodePort());
-    }
-    // A-3 fail-closed: load HMAC secret so response MAC verifies.
-    if (!config.HmacSecretPath().empty()) {
-        httpClient.LoadHmacSecret(config.HmacSecretPath());
-    }
-
+    // Fetch enrolled users from dds-node
     DdsEnrolledUsersResult usersResult = httpClient.GetEnrolledUsers(config.DeviceUrn());
-
     if (!usersResult.success)
-    {
-        FileLog::Writef("AdminApprove: GetEnrolledUsers failed: %s\n",
-                        usersResult.errorMessage.c_str());
-        wchar_t msg[512];
-        swprintf_s(msg, L"Failed to fetch enrolled users:\n%hs",
-                   usersResult.errorMessage.c_str());
-        MessageBoxW(hwnd, msg, L"Admin Approval Error", MB_OK | MB_ICONERROR);
-        return false;
-    }
+        return Fail(hwnd, kApproveTitle, dds::WidenUtf8(usersResult.errorMessage));
 
-    if (usersResult.users.empty())
+    auto& users = usersResult.users;
+    const size_t received = users.size();
+    users.erase(std::remove_if(users.begin(), users.end(), [](const DdsEnrolledUser& u) {
+                    return dds::HasUnsafeIdCharacter(dds::WidenUtf8(u.subjectUrn));
+                }), users.end());
+    const size_t leftOut = received - users.size();
+    if (users.empty() && leftOut > 0)
+        return Fail(hwnd, kApproveTitle, dds::ApprovalLeftOutText(leftOut));
+
+    if (users.empty())
     {
-        MessageBoxW(hwnd, L"No enrolled users found.",
-                    L"Admin Approval", MB_OK | MB_ICONINFORMATION);
+        ShowTrayMessage(hwnd, kApproveTitle,
+            L"Nobody has registered a security key yet. When somebody registers their key, "
+            L"they appear here. A key registered on another PC can take a minute to arrive.",
+            MB_OK | MB_ICONINFORMATION);
         return false;
     }
+    std::stable_partition(users.begin(), users.end(),
+                          [](const DdsEnrolledUser& u) { return !u.vouched; });
 
     // Show user selection dialog
     ApprovalDlgParam dlgParam;
-    dlgParam.users = usersResult.users;
+    dlgParam.users = users;
+    dlgParam.leftOut = leftOut;
     dlgParam.selectedIndex = -1;
     dlgParam.ok = false;
 
@@ -443,82 +348,51 @@ bool RunAdminApproveFlow(HWND hwnd)
     // bind to this nonce for the hash check to pass.
     DdsChallengeResult adminChallenge = httpClient.GetAdminChallenge();
     if (!adminChallenge.success)
-    {
-        FileLog::Writef("AdminApprove: GetAdminChallenge failed: %s\n",
-                        adminChallenge.errorMessage.c_str());
-        MessageBoxW(hwnd,
-            L"Failed to fetch admin challenge from DDS node.",
-            L"Admin Approval Error", MB_OK | MB_ICONERROR);
-        return false;
-    }
+        return Fail(hwnd, kApproveTitle, dds::WidenUtf8(adminChallenge.errorMessage));
 
     // Admin touches authenticator for proof-of-presence
-    MessageBoxW(hwnd,
-        L"Touch your admin security key to approve this enrollment.",
-        L"DDS Admin Approval", MB_OK | MB_ICONINFORMATION);
+    const std::wstring name = dds::WidenUtf8(
+        subject.displayName.empty() ? subject.subjectUrn : subject.displayName);
+    if (ShowTrayMessage(hwnd, kApproveTitle,
+            L"Approve " + name + L"?\n\nID: " + dds::WidenUtf8(subject.subjectUrn) +
+            L"\n\nChoose OK, follow the Windows prompt, and touch the "
+            L"ADMINISTRATOR key when it blinks.",
+            MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+        return false;
 
     auto assertResult = CWebAuthnHelper::GetAssertionProof(
         hwnd, rpId, adminCredId, adminChallenge.challengeB64url);
 
     if (!assertResult.success)
     {
-        FileLog::Writef("AdminApprove: GetAssertion failed: %s\n",
-                        assertResult.errorMessage.c_str());
-        wchar_t msg[512];
-        swprintf_s(msg, L"Admin assertion failed:\n%hs",
-                   assertResult.errorMessage.c_str());
-        MessageBoxW(hwnd, msg, L"Admin Approval Error", MB_OK | MB_ICONERROR);
-        return false;
+        if (assertResult.outcome == dds::WebAuthnOutcome::Cancelled)
+            return false;
+        return Fail(hwnd, kApproveTitle, dds::WidenUtf8(assertResult.errorMessage));
     }
 
     // POST /v1/admin/vouch
-    std::string credIdB64 = Base64UrlEncode(
-        adminCredId.data(), adminCredId.size());
-    std::string authDataB64 = Base64UrlEncode(
+    dds::AdminGrantRequest grant;
+    grant.subjectUrn        = subject.subjectUrn;
+    grant.purpose           = "dds:session"; // sign-in, and nothing else
+    grant.credentialId      = dds::Base64UrlEncode(adminCredId.data(), adminCredId.size());
+    grant.challengeId       = adminChallenge.challengeId;
+    grant.authenticatorData = dds::Base64UrlEncode(
         assertResult.authenticatorData.data(), assertResult.authenticatorData.size());
-    std::string sigB64 = Base64UrlEncode(
-        assertResult.signature.data(), assertResult.signature.size());
-    std::string cdhB64 = Base64UrlEncode(
+    grant.clientDataHash    = dds::Base64UrlEncode(
         assertResult.clientDataHash.data(), assertResult.clientDataHash.size());
+    grant.signature         = dds::Base64UrlEncode(
+        assertResult.signature.data(), assertResult.signature.size());
 
-    // The enrolled user's subject_urn is available directly from the
-    // /v1/enrolled-users response (the "subject_urn" field).
-
-    std::string vouchJson = "{";
-    vouchJson += "\"subject_urn\":\"" + subject.subjectUrn + "\",";
-    vouchJson += "\"credential_id\":\"" + credIdB64 + "\",";
-    vouchJson += "\"challenge_id\":\"" + adminChallenge.challengeId + "\",";
-    vouchJson += "\"authenticator_data\":\"" + authDataB64 + "\",";
-    vouchJson += "\"client_data_hash\":\"" + cdhB64 + "\",";
-    vouchJson += "\"signature\":\"" + sigB64 + "\"";
-    vouchJson += "}";
-
-    DdsAdminVouchResult vouchResult = httpClient.PostAdminVouch(vouchJson);
+    DdsAdminVouchResult vouchResult = httpClient.PostAdminVouch(dds::AdminGrantJson(grant));
 
     if (!vouchResult.success)
-    {
-        FileLog::Writef("AdminApprove: vouch failed: %s\n",
-                        vouchResult.errorMessage.c_str());
-        wchar_t msg[512];
-        swprintf_s(msg, L"Vouch request failed:\n%hs",
-                   vouchResult.errorMessage.c_str());
-        MessageBoxW(hwnd, msg, L"Admin Approval Error", MB_OK | MB_ICONERROR);
-        return false;
-    }
+        return Fail(hwnd, kApproveTitle, dds::WidenUtf8(vouchResult.errorMessage));
 
     FileLog::Writef("AdminApprove: vouch OK jti='%s' subjectUrn='%s' adminUrn='%s'\n",
                     vouchResult.vouchJti.c_str(),
                     vouchResult.subjectUrn.c_str(),
                     vouchResult.adminUrn.c_str());
 
-    wchar_t successMsg[512];
-    swprintf_s(successMsg,
-        L"User approved!\n\n"
-        L"Subject: %hs\n"
-        L"Vouched by: %hs",
-        vouchResult.subjectUrn.c_str(),
-        vouchResult.adminUrn.c_str());
-    MessageBoxW(hwnd, successMsg, L"Approval Complete", MB_OK | MB_ICONINFORMATION);
-
+    ShowTrayMessage(hwnd, kApproveTitle, dds::ApproveDoneText(name), MB_OK | MB_ICONINFORMATION);
     return true;
 }

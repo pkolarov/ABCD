@@ -1039,6 +1039,7 @@ async fn spawn_node(org: &str) -> Result<(DdsNode, TempDir), Box<dyn std::error:
         },
         trusted_roots: Vec::new(),
         bootstrap_admin_urn: None,
+        promoted_roots: Vec::new(),
         identity_path: None,
         expiry_scan_interval_secs: 60,
         unanchored_identity_ttl_days: 30,

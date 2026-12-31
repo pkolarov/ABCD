@@ -50,8 +50,14 @@ EOF
 DEVICE_URN="$(plutil -extract urn raw -o - "${RESP_JSON}")"
 echo "${DEVICE_URN}" > "${RUN_ROOT}/device-urn.txt"
 
+# H-3: the agent accepts answers only from the node with this key and does
+# not start without it.
+NODE_PUBKEY_B64="$(curl -sSf "${NODE_URL%/}/v1/node/info" | plutil -extract node_pubkey_b64 raw -o - -)"
+[[ -n "${NODE_PUBKEY_B64}" ]] || { echo "Could not read the public key of the node at ${NODE_URL}" >&2; exit 1; }
+
 cat > "${RUN_ROOT}/agent.env" <<EOF
 DdsPolicyAgent__DeviceUrn=${DEVICE_URN}
+DdsPolicyAgent__PinnedNodePubkeyB64=${NODE_PUBKEY_B64}
 DdsPolicyAgent__NodeBaseUrl=${NODE_URL%/}
 DdsPolicyAgent__PollIntervalSeconds=10
 DdsPolicyAgent__StateDir=${RUN_ROOT}/state

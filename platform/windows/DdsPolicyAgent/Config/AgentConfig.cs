@@ -33,11 +33,23 @@ public sealed class AgentConfig
     /// Directory for persistent agent state (applied-state.json).
     /// Default: %ProgramData%\DDS on Windows, ./dds-agent-state elsewhere.
     /// </summary>
-    public string StateDir { get; set; } = OperatingSystem.IsWindows()
+    public string StateDir { get; set; } = DefaultStateDir;
+
+    private static string DefaultStateDir => OperatingSystem.IsWindows()
         ? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "DDS")
         : "./dds-agent-state";
+
+    /// <summary>An empty StateDir in the settings file means the default.</summary>
+    public string ResolveStateDir()
+        => string.IsNullOrWhiteSpace(StateDir) ? DefaultStateDir : StateDir;
+
+    /// <summary>
+    /// The settings file in use, for messages. Set by the program, not by
+    /// the settings file.
+    /// </summary>
+    public string ConfigPath { get; internal set; } = "appsettings.json";
 
     /// <summary>
     /// <b>H-2 (security review)</b>: base64-standard-with-padding

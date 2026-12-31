@@ -4,9 +4,8 @@
 //
 // Included by test_main.cpp -- do NOT compile separately.
 //
-// The wiring is short enough to mirror inline (matching the existing
-// test_dds_bridge_selection.cpp pattern). The contract this file
-// pins:
+// Address parsing is the real dds::ParseNodeAddress that
+// CDdsNodeHttpClient::SetBaseUrl uses. The contract this file pins:
 //   - When `CDdsConfiguration::ApiAddr()` returns non-empty, the
 //     bridge MUST forward the value to
 //     `CDdsNodeHttpClient::SetBaseUrl` so the `pipe:<name>` and
@@ -18,17 +17,10 @@
 //   - SetBaseUrl's `pipe:` parser must canonicalise both
 //     `pipe:<name>` and `pipe:\\.\pipe\<name>` to the same bare
 //     pipe name, since the MSI / Rust node accept either form.
-//
-// If the inline branch in `DdsAuthBridgeMain::Initialize` ever
-// drifts (e.g. somebody re-adds an unconditional `SetPort` call
-// after `SetBaseUrl`), these tests still pass because they exercise
-// the contract directly rather than the call site — but the
-// duplicate logic here is intentional: it captures the invariant
-// in one place where a reviewer can audit it without chasing
-// through registry-loading machinery.
 
 #include <cstdint>
 #include <string>
+#include "../DdsCommon/NodeAddress.h"
 
 namespace TestApiAddrResolve
 {
@@ -43,42 +35,10 @@ struct Wiring
     std::string pipeName;    // valid only when transport == Pipe (bare, no \\.\pipe\)
 };
 
-// Mirrors `CDdsNodeHttpClient::SetBaseUrl` -- pipe scheme detection
-// and bare-name normalisation for the `\\.\pipe\` prefix.
 static Wiring ParseBaseUrl(const std::string& url)
 {
-    Wiring w{};
-
-    if (url.rfind("pipe:", 0) == 0)
-    {
-        std::string spec = url.substr(5);
-        const std::string kPipePrefix = "\\\\.\\pipe\\";
-        if (spec.rfind(kPipePrefix, 0) == 0)
-            spec = spec.substr(kPipePrefix.size());
-        w.transport = Transport::Pipe;
-        w.pipeName = spec;
-        return w;
-    }
-
-    w.transport = Transport::Tcp;
-    std::string s = url;
-    size_t schemeEnd = s.find("://");
-    if (schemeEnd != std::string::npos)
-        s = s.substr(schemeEnd + 3);
-    while (!s.empty() && s.back() == '/')
-        s.pop_back();
-    size_t colon = s.find(':');
-    if (colon != std::string::npos)
-    {
-        w.host = s.substr(0, colon);
-        w.port = static_cast<uint16_t>(std::stoi(s.substr(colon + 1)));
-    }
-    else
-    {
-        w.host = s;
-        w.port = 5551;
-    }
-    return w;
+    const dds::NodeAddress a = dds::ParseNodeAddress(url);
+    return { a.isPipe ? Transport::Pipe : Transport::Tcp, a.host, a.port, a.pipeName };
 }
 
 // Mirrors the inline decision in `DdsAuthBridgeMain::Initialize`:

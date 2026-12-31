@@ -45,10 +45,15 @@ public:
     CCtapHidDevice(const CCtapHidDevice&) = delete;
     CCtapHidDevice& operator=(const CCtapHidDevice&) = delete;
 
-    // Enumerate present HID interfaces, open the first whose top-level collection
-    // advertises the FIDO usage page (0xF1D0), and run CTAPHID_INIT to allocate a
-    // channel. Returns false (with outError set) if no authenticator is found or
-    // the INIT handshake fails.
+    // Device paths of all present HID interfaces whose top-level collection
+    // advertises the FIDO usage page (0xF1D0).
+    static std::vector<std::wstring> ListFidoPaths();
+
+    // Open one of these paths and run CTAPHID_INIT to allocate a channel.
+    bool Open(const std::wstring& path, std::string& outError);
+
+    // Open the first one. Returns false (with outError set) if no authenticator is
+    // found or the INIT handshake fails.
     bool OpenFirst(std::string& outError);
 
     void Close();
@@ -60,6 +65,10 @@ public:
     // is waiting for the user's touch instead of blocking for the full timeout.
     void SetCancelEvent(HANDLE hCancel) { m_hCancel = hCancel; }
     bool WasCancelled() const { return m_cancelled; }
+
+    // True once Windows reported a failed read or write, i.e. the key was most
+    // likely pulled out.
+    bool IoFailed() const { return m_ioFailed; }
 
     // Send a CTAP2 command (command byte + CBOR params, exactly what
     // CCtap2Protocol::Build*Command produces) via CTAPHID_CBOR and return the raw
@@ -75,6 +84,9 @@ public:
               bool* pTimedOut = nullptr);
 
 private:
+    // Open a HID path if it is a FIDO device with usable report lengths.
+    static HANDLE OpenFidoPath(const wchar_t* path, USHORT& outLen, USHORT& inLen);
+
     bool Init(std::string& outError);
 
     // Write one logical CTAPHID message (splitting into init + continuation
@@ -100,4 +112,5 @@ private:
     USHORT   m_inLen{ 65 };         // InputReportByteLength
     HANDLE   m_hCancel{ nullptr };  // optional external cancel event (not owned)
     bool     m_cancelled{ false };  // set once a wait observed the cancel event
+    bool     m_ioFailed{ false };   // set once a read or write failed
 };

@@ -334,6 +334,7 @@ async fn spawn_node(
             epoch_rotation_secs: 86_400,
         },
         trusted_roots: trusted_roots.to_vec(),
+        promoted_roots: Vec::new(),
         bootstrap_admin_urn: None,
         identity_path: None,
         expiry_scan_interval_secs: 60,

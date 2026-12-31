@@ -13,10 +13,16 @@
 #include "EventLogger.h"
 #include "FileLog.h"
 #include "ctap2/ctap_authenticator.h"  // raw-CTAP fallback (WebAuthn 0x8000401A)
+#include "PublicState.h"
+#include "../DdsCommon/Base64Url.h"
+#include "../DdsCommon/SignInRules.h"
+#include "../DdsCommon/UserListRules.h"
+#include "../DdsCommon/UserMessages.h"
 #include <algorithm>
 #include <ctime>
 #include <string.h>
 #include <lm.h>          // NetGetJoinInformation
+#include <dsgetdc.h>     // DsGetDcNameW
 #include <sddl.h>        // ConvertStringSidToSidW
 #include <bcrypt.h>       // BCryptGenRandom for challenge
 #include <winsvc.h>       // OpenSCManager / StartService for NgcSvc kick
@@ -122,63 +128,32 @@ static void EnsureNgcSvcRunning()
     CloseServiceHandle(hScm);
 }
 
-// Base64url encode (no padding) for dds-node JSON
-static std::string Base64UrlEncode(const uint8_t* data, size_t len)
+using dds::Base64UrlDecode;
+using dds::Base64UrlEncode;
+using dds::UserMsg;
+using dds::UserText;
+
+static std::vector<uint8_t> CredentialIdBytes(const std::wstring& credentialIdB64)
 {
-    static const char table[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve((len * 4 + 2) / 3);
-    for (size_t i = 0; i < len; i += 3)
-    {
-        uint32_t n = static_cast<uint32_t>(data[i]) << 16;
-        if (i + 1 < len) n |= static_cast<uint32_t>(data[i + 1]) << 8;
-        if (i + 2 < len) n |= static_cast<uint32_t>(data[i + 2]);
-        out.push_back(table[(n >> 18) & 0x3F]);
-        out.push_back(table[(n >> 12) & 0x3F]);
-        if (i + 1 < len) out.push_back(table[(n >> 6) & 0x3F]);
-        if (i + 2 < len) out.push_back(table[n & 0x3F]);
-    }
-    // Convert to base64url: '+' -> '-', '/' -> '_', strip '='
-    for (auto& c : out)
-    {
-        if (c == '+') c = '-';
-        else if (c == '/') c = '_';
-    }
-    return out;
+    return Base64UrlDecode(dds::NarrowUtf8(credentialIdB64));
 }
 
-static std::vector<uint8_t> Base64UrlDecode(const std::string& input)
+static std::wstring CredentialIdText(const std::vector<uint8_t>& credentialId)
 {
-    std::string b64 = input;
-    for (auto& c : b64) { if (c == '-') c = '+'; else if (c == '_') c = '/'; }
-    while (b64.size() % 4 != 0) b64.push_back('=');
-    static const int T[256] = {
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
-        52,53,54,55,56,57,58,59,60,61,-1,-1,-1, 0,-1,-1,
-        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
-        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
-        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
-        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-    };
-    std::vector<uint8_t> out;
-    out.reserve(b64.size() * 3 / 4);
-    for (size_t i = 0; i + 3 < b64.size(); i += 4)
-    {
-        int a = T[(unsigned char)b64[i]];
-        int b = T[(unsigned char)b64[i+1]];
-        bool cPadded = (b64[i + 2] == '=');
-        bool dPadded = (b64[i + 3] == '=');
-        int c = cPadded ? -1 : T[(unsigned char)b64[i+2]];
-        int d = dPadded ? -1 : T[(unsigned char)b64[i+3]];
-        if (a < 0 || b < 0) break;
-        out.push_back((uint8_t)((a << 2) | (b >> 4)));
-        if (c >= 0) out.push_back((uint8_t)(((b & 0xF) << 4) | (c >> 2)));
-        if (c >= 0 && d >= 0) out.push_back((uint8_t)(((c & 3) << 6) | d));
-    }
-    return out;
+    return dds::WidenUtf8(Base64UrlEncode(credentialId.data(), credentialId.size()));
+}
+
+// FALSE when this PC is in a domain and no domain controller answers. Used only
+// after an account lookup failed, so the extra network round trip is rare.
+static bool DirectoryAnswers(dds::JoinState joinState)
+{
+    if (joinState == dds::JoinState::Workgroup)
+        return true;
+    PDOMAIN_CONTROLLER_INFOW pInfo = nullptr;
+    const DWORD err = DsGetDcNameW(NULL, NULL, NULL, NULL, DS_FORCE_REDISCOVERY, &pInfo);
+    if (pInfo)
+        NetApiBufferFree(pInfo);
+    return err == NO_ERROR;
 }
 
 static void SecureZeroWString(std::wstring& value)
@@ -231,6 +206,8 @@ static bool LocalUserExists(PCWSTR pszUsername)
     return status == NERR_Success;
 }
 
+// outError of the functions below is for the log only; the person sees
+// UserMsg::AccountWriteFailed.
 static bool ResolveLocalUserSid(PCWSTR pszUsername, std::wstring& outSid, std::wstring& outError)
 {
     DWORD sidSize = 0, domainSize = 0;
@@ -545,8 +522,13 @@ BOOL CDdsAuthBridgeMain::Initialize(_In_ HANDLE hStopEvent)
     if (!m_vault.Load())
     {
         CEventLogger::LogWarning(EVENT_ID::SERVICE_START_FAILED,
-            L"Credential vault failed to load -- starting with empty vault");
+            L"Credential vault could not be read -- it is read again at the next sign-in");
     }
+    else
+    {
+        m_vault.PublishAccounts();
+    }
+    dds::PublishProvisioned(dds::DomainFileVisible());
 
     // AD-14: load configurable stale-vault cooldown (default 15 min).
     // Spec §4.5: cooldown duration MUST remain ≤ AD lockout reset window.
@@ -629,26 +611,59 @@ void CDdsAuthBridgeMain::Shutdown()
 // Helpers
 // ============================================================================
 
+// The worker's answers. Its client may be gone and the slot may belong to the
+// next logon screen, whose requests have the same numbers: every program starts
+// to count at 1.
+BOOL CDdsAuthBridgeMain::SendToSignIn(
+    _In_ const AuthOperation& op, _In_ UINT16 msgType,
+    _In_reads_bytes_(payloadLen) const BYTE* pPayload, _In_ DWORD payloadLen)
+{
+    return m_pipeServer.SendResponseToClient(op.pClientCtx, op.clientId, msgType, op.seqId,
+                                             pPayload, payloadLen);
+}
+
 void CDdsAuthBridgeMain::SendAuthProgress(
-    _In_ IPC_CLIENT_CONTEXT* pClientCtx, _In_ UINT32 seqId,
-    _In_ UINT32 state, _In_ PCWSTR message)
+    _In_ const AuthOperation& op, _In_ UINT32 state, _In_ PCWSTR message)
 {
     IPC_RESP_DDS_AUTH_PROGRESS progress = {};
     progress.state = state;
     wcscpy_s(progress.message, message);
-
-    m_pipeServer.SendNotification(pClientCtx, IPC_MSG::DDS_AUTH_PROGRESS, seqId,
+    SendToSignIn(op, IPC_MSG::DDS_AUTH_PROGRESS,
         reinterpret_cast<const BYTE*>(&progress), sizeof(progress));
+}
+
+static IPC_RESP_DDS_AUTH_ERROR MakeAuthError(_In_ UINT32 errorCode, _In_ PCWSTR message)
+{
+    IPC_RESP_DDS_AUTH_ERROR errResp = {};
+    errResp.error_code = errorCode;
+    wcsncpy_s(errResp.message, message, _TRUNCATE); // may come from the node
+    return errResp;
+}
+
+void CDdsAuthBridgeMain::SendAuthError(
+    _In_ const AuthOperation& op, _In_ UINT32 errorCode, _In_ PCWSTR message)
+{
+    const IPC_RESP_DDS_AUTH_ERROR errResp = MakeAuthError(errorCode, message);
+    SendToSignIn(op, IPC_MSG::DDS_AUTH_ERROR,
+        reinterpret_cast<const BYTE*>(&errResp), sizeof(errResp));
+}
+
+void CDdsAuthBridgeMain::SendAuthError(
+    _In_ const AuthOperation& op, _In_ UINT32 errorCode, _In_ dds::UserMsg message,
+    _In_ const char* logReason)
+{
+    FileLog::Writef("DdsAuth.worker: seqId=%u failed: error=%lu (%s)\n",
+                    op.seqId, static_cast<unsigned long>(errorCode), logReason);
+    SendAuthError(op, errorCode, UserText(message));
 }
 
 void CDdsAuthBridgeMain::SendAuthError(
     _In_ IPC_CLIENT_CONTEXT* pClientCtx, _In_ UINT32 seqId,
-    _In_ UINT32 errorCode, _In_ PCWSTR message)
+    _In_ UINT32 errorCode, _In_ dds::UserMsg message, _In_ const char* logReason)
 {
-    IPC_RESP_DDS_AUTH_ERROR errResp = {};
-    errResp.error_code = errorCode;
-    wcscpy_s(errResp.message, message);
-
+    FileLog::Writef("DdsAuth: seqId=%u failed: error=%lu (%s)\n",
+                    seqId, static_cast<unsigned long>(errorCode), logReason);
+    const IPC_RESP_DDS_AUTH_ERROR errResp = MakeAuthError(errorCode, UserText(message));
     m_pipeServer.SendResponse(pClientCtx, IPC_MSG::DDS_AUTH_ERROR, seqId,
         reinterpret_cast<const BYTE*>(&errResp), sizeof(errResp));
 }
@@ -662,94 +677,22 @@ dds::JoinState CDdsAuthBridgeMain::GetJoinState()
 // AD-14 — Stale-vault cooldown
 // ============================================================================
 //
-// The cooldown map is keyed on the FIDO2 credential_id (base64url, exact
-// case). base64url is case-sensitive ('A' = byte 0, 'a' = byte 26 in the
-// decode table), so the bridge MUST NOT case-fold the key — doing so would
-// collide truly-different credentials. The CP and bridge always exchange
-// the same exact string for a given enrollment (CP echoes back the same
-// `_pszCredentialId` it received from the tile enumeration), so a literal
-// match is sufficient.
-//
-// One credential_id maps to one vault entry to one SID, so we don't need
-// the SID in the key — the bridge can still resolve the affected SID via
-// the vault if needed.
+// The rules are in DdsCommon/StaleCooldown.h: keyed by the literal base64url
+// credential id of the key that was used, released when the stored password is
+// refreshed.
 //
 // Lifetime: in-memory, lost on service restart (intentional — a restart is
 // itself a reasonable retry boundary and the goal is rate-limiting, not
 // audit). Configurable via HKLM\SOFTWARE\DDS\AuthBridge\StaleVaultCooldownMs.
 
-void CDdsAuthBridgeMain::MarkStaleCooldown(_In_ const std::wstring& credentialId)
+UINT32 CDdsAuthBridgeMain::HeldBackReason(
+    _In_ const std::wstring& credentialId,
+    _In_ const std::vector<uint8_t>& entryIv)
 {
-    if (credentialId.empty())
-        return;
-
-    ULONGLONG expiry = GetTickCount64() + m_staleCooldownMs;
-
     EnterCriticalSection(&m_csCooldown);
-    m_staleCooldown[credentialId] = expiry;
+    const UINT32 reason = m_staleCooldown.Check(credentialId, entryIv, GetTickCount64());
     LeaveCriticalSection(&m_csCooldown);
-
-    FileLog::Writef("StaleCooldown: marked credId-prefix='%.16ls' expiry+=%llums\n",
-                    credentialId.c_str(),
-                    static_cast<unsigned long long>(m_staleCooldownMs));
-}
-
-BOOL CDdsAuthBridgeMain::IsStaleCooldownActive(_In_ const std::wstring& credentialId)
-{
-    if (credentialId.empty())
-        return FALSE;
-
-    ULONGLONG now = GetTickCount64();
-    BOOL active = FALSE;
-
-    EnterCriticalSection(&m_csCooldown);
-    auto it = m_staleCooldown.find(credentialId);
-    if (it != m_staleCooldown.end())
-    {
-        if (it->second > now)
-        {
-            active = TRUE;
-        }
-        else
-        {
-            // Expired — prune so the map stays bounded.
-            m_staleCooldown.erase(it);
-        }
-    }
-    LeaveCriticalSection(&m_csCooldown);
-
-    return active;
-}
-
-void CDdsAuthBridgeMain::ClearStaleCooldown(_In_ const std::wstring& credentialId)
-{
-    if (credentialId.empty())
-        return;
-
-    EnterCriticalSection(&m_csCooldown);
-    m_staleCooldown.erase(credentialId);
-    LeaveCriticalSection(&m_csCooldown);
-
-    FileLog::Writef("StaleCooldown: cleared credId-prefix='%.16ls'\n",
-                    credentialId.c_str());
-}
-
-UINT32 CDdsAuthBridgeMain::NtStatusToStaleError(_In_ INT32 ntStatus)
-{
-    // Spec §4.4 mapping. The CP only sends a report for these three NTSTATUSes
-    // (any other failure is either non-DDS or not stale-password-related), but
-    // the bridge tolerates anything and silently no-ops on unknown codes.
-    switch (static_cast<UINT32>(ntStatus))
-    {
-    case 0xC000006DUL: // STATUS_LOGON_FAILURE
-        return IPC_ERROR::STALE_VAULT_PASSWORD;
-    case 0xC0000224UL: // STATUS_PASSWORD_MUST_CHANGE
-        return IPC_ERROR::AD_PASSWORD_CHANGE_REQUIRED;
-    case 0xC0000071UL: // STATUS_PASSWORD_EXPIRED
-        return IPC_ERROR::AD_PASSWORD_EXPIRED;
-    default:
-        return 0;
-    }
+    return reason;
 }
 
 BOOL CDdsAuthBridgeMain::HandleDdsReportLogonResult(
@@ -766,8 +709,8 @@ BOOL CDdsAuthBridgeMain::HandleDdsReportLogonResult(
     const IPC_REQ_DDS_REPORT_LOGON_RESULT* pReq =
         reinterpret_cast<const IPC_REQ_DDS_REPORT_LOGON_RESULT*>(pPayload);
 
-    UINT32 mapped = NtStatusToStaleError(pReq->ntStatus);
-    if (mapped == 0)
+    const UINT32 mapped = dds::NtStatusToStaleError(pReq->ntStatus);
+    if (mapped == IPC_ERROR::SUCCESS)
     {
         FileLog::Writef("ReportLogonResult: NTSTATUS=0x%08lX is not a stale-password code; ignoring\n",
                         static_cast<unsigned long>(static_cast<UINT32>(pReq->ntStatus)));
@@ -785,8 +728,20 @@ BOOL CDdsAuthBridgeMain::HandleDdsReportLogonResult(
         return TRUE;
     }
 
-    MarkStaleCooldown(credentialId);
-    FileLog::Writef("ReportLogonResult: cooldown installed (NTSTATUS=0x%08lX -> error=%lu)\n",
+    // Remember which stored password was refused, so a refreshed one is used
+    // at once.
+    std::vector<uint8_t> entryIv;
+    if (const auto entry = m_vault.FindByCredentialId(CredentialIdBytes(credentialId)))
+        entryIv = entry->iv;
+
+    EnterCriticalSection(&m_csCooldown);
+    m_staleCooldown.Mark(credentialId, mapped, entryIv, GetTickCount64(), m_staleCooldownMs);
+    LeaveCriticalSection(&m_csCooldown);
+
+    FileLog::Writef("ReportLogonResult: credId-prefix='%.16ls' held back for %llu ms "
+                    "(NTSTATUS=0x%08lX -> error=%lu)\n",
+                    credentialId.c_str(),
+                    static_cast<unsigned long long>(m_staleCooldownMs),
                     static_cast<unsigned long>(static_cast<UINT32>(pReq->ntStatus)),
                     static_cast<unsigned long>(mapped));
     return TRUE;
@@ -808,9 +763,10 @@ BOOL CDdsAuthBridgeMain::HandleDdsClearStale(
 
     WCHAR credIdBuf[IPC_MAX_CREDENTIAL_ID_LEN]{};
     wcsncpy_s(credIdBuf, pReq->credential_id, _TRUNCATE);
-    std::wstring credentialId(credIdBuf);
 
-    ClearStaleCooldown(credentialId);
+    EnterCriticalSection(&m_csCooldown);
+    m_staleCooldown.Clear(credIdBuf);
+    LeaveCriticalSection(&m_csCooldown);
     return TRUE;
 }
 
@@ -856,7 +812,7 @@ BOOL CALLBACK CDdsAuthBridgeMain::OnIpcRequest(
         return pSelf->HandleDdsCtapFallback(pClientCtx, pHeader->seqId);
 
     case IPC_MSG::DDS_LIST_USERS:
-        return pSelf->HandleDdsListUsers(pClientCtx, pHeader->seqId);
+        return pSelf->HandleDdsListUsers(pClientCtx, pHeader->seqId, pPayload, payloadLen);
 
     case IPC_MSG::DDS_REPORT_LOGON_RESULT:
         // AD-14: fire-and-forget; never replies, even on error.
@@ -910,7 +866,9 @@ BOOL CALLBACK CDdsAuthBridgeMain::OnIpcRequest(
     // Unknown or malformed
     IPC_RESP_AUTH_ERROR errResp = {};
     errResp.errorCode = IPC_ERROR::SERVICE_ERROR;
-    wcscpy_s(errResp.message, L"Unknown or malformed request");
+    wcscpy_s(errResp.message, UserText(UserMsg::SignInFailed));
+    FileLog::Writef("OnIpcRequest: unknown or malformed request type=0x%04X len=%lu\n",
+                    pHeader->msgType, payloadLen);
     pSelf->m_pipeServer.SendResponse(pClientCtx, IPC_MSG::AUTH_ERROR, pHeader->seqId,
         reinterpret_cast<const BYTE*>(&errResp), sizeof(errResp));
 
@@ -972,14 +930,12 @@ BOOL CDdsAuthBridgeMain::HandleDdsStartAuth(
         SetEvent(m_hCtapCancel);               // abort a worker blocked in raw-CTAP HID I/O
         HANDLE oldThread = m_activeAuth.hThread;
         m_activeAuth.hThread = NULL; // claim the slot; worker will not double-close
-        UINT64 oldToken = m_activeAuth.opToken;
 
         LeaveCriticalSection(&m_csAuth);
         // The CTAP call is now interruptible, so the old worker aborts promptly;
-        // wait to completion so its cleanup runs before we reuse the slot. The
-        // opToken guard in DdsAuthWorkerThread is the backstop if this ever times
-        // out (the abandoned worker then leaves m_activeAuth untouched).
-        (void)oldToken;
+        // wait to completion so its cleanup runs before we reuse the slot. A worker
+        // that is still waiting for dds-node after that time sees by its opToken
+        // that the slot has a new owner: it stops and leaves m_activeAuth alone.
         WaitForSingleObject(oldThread, 10000);
         CloseHandle(oldThread);
         EnterCriticalSection(&m_csAuth);
@@ -995,7 +951,7 @@ BOOL CDdsAuthBridgeMain::HandleDdsStartAuth(
     {
         LeaveCriticalSection(&m_csAuth);
         SendAuthError(pClientCtx, seqId, IPC_ERROR::SERVICE_ERROR,
-            L"Invalid DDS_START_AUTH payload");
+            UserMsg::SignInFailed, "DDS_START_AUTH payload too short");
         return TRUE;
     }
 
@@ -1004,34 +960,16 @@ BOOL CDdsAuthBridgeMain::HandleDdsStartAuth(
     // The actual endpoint device URN comes from the bridge service config.
     std::wstring subjectUrn(pReq->device_urn);
     std::wstring credentialId(pReq->credential_id);
-    std::wstring rpIdW(pReq->rp_id);
+    const std::string requestedRpId = dds::NarrowUtf8(pReq->rp_id);
 
-    // Reload vault from disk — it may have been updated by the tray agent
-    m_vault.Load();
+    // Reload vault from disk — it may have been updated by the tray agent. When
+    // the file cannot be read right now the entries from the last load are still
+    // good for a sign-in.
+    const bool vaultLoaded = m_vault.Load();
 
-    // Convert RP ID to narrow string for HTTP and vault use.
-    char rpIdA[256]{};
-    WideCharToMultiByte(CP_UTF8, 0, rpIdW.c_str(), -1, rpIdA, sizeof(rpIdA), nullptr, nullptr);
-
-    {
-        char urnA[160]{}, credA[160]{};
-        WideCharToMultiByte(CP_UTF8, 0, subjectUrn.c_str(), -1, urnA, sizeof(urnA), nullptr, nullptr);
-        WideCharToMultiByte(CP_UTF8, 0, credentialId.c_str(), -1, credA, sizeof(credA), nullptr, nullptr);
-        FileLog::Writef("DdsStartAuth: subject='%s' device='%s' credId='%s' rp='%s'\n",
-                        urnA, m_config.DeviceUrn().c_str(), credA, rpIdA);
-    }
-
-    // AD-14: bail out before WebAuthn / Kerberos serialization if a stale
-    // cooldown is active for this credential. Spec §4.5: short-circuit
-    // STALE_VAULT_PASSWORD before any auth ceremony to avoid AD lockout.
-    if (IsStaleCooldownActive(credentialId))
-    {
-        LeaveCriticalSection(&m_csAuth);
-        SendAuthError(pClientCtx, seqId, IPC_ERROR::STALE_VAULT_PASSWORD,
-            L"Your DDS stored password may be out of date. Sign in normally "
-            L"with your Windows password, then refresh DDS from the system tray.");
-        return TRUE;
-    }
+    FileLog::Writef("DdsStartAuth: subject='%s' device='%s' credId='%s' rp='%s'\n",
+                    dds::NarrowUtf8(subjectUrn).c_str(), m_config.DeviceUrn().c_str(),
+                    dds::NarrowUtf8(credentialId).c_str(), requestedRpId.c_str());
 
     // AD-08: gate the auth path by JoinState *before* the WebAuthn ceremony so
     // an unsupported host or a missing vault entry never causes the user to
@@ -1039,54 +977,67 @@ BOOL CDdsAuthBridgeMain::HandleDdsStartAuth(
     // PRE_ENROLLMENT_REQUIRED / UNSUPPORTED_HOST IPC errors carry the
     // canonical user-visible strings from §4.4.
     const dds::JoinState joinState = GetJoinState();
-    if (joinState == dds::JoinState::EntraOnlyJoined ||
-        joinState == dds::JoinState::Unknown)
+    const dds::FailureText hostRefusal = dds::HostRefusal(joinState);
+    if (hostRefusal.errorCode != IPC_ERROR::SUCCESS)
     {
         LeaveCriticalSection(&m_csAuth);
         FileLog::Writef("DdsStartAuth: refusing — JoinState=%ls\n",
                         dds::JoinStateName(joinState));
-        // §4.4 canonical strings: Unknown gets its own text — a workgroup
-        // box with a transiently failing probe must not be told it is
-        // Entra-joined.
-        SendAuthError(pClientCtx, seqId, IPC_ERROR::UNSUPPORTED_HOST,
-            (joinState == dds::JoinState::Unknown)
-                ? L"DDS could not classify this machine. Please retry after the DDS services have been able to detect the host state."
-                : L"DDS sign-in is not yet supported on Entra-joined machines.");
+        // §4.4 canonical strings: Unknown gets its own code and text — a PC
+        // whose probe fails for a moment must not be told it is Entra-joined.
+        SendAuthError(pClientCtx, seqId, hostRefusal.errorCode,
+            hostRefusal.msg, "host cannot sign people in");
         return TRUE;
     }
 
     // Look up vault entry by the credential_id from the request.
     // The credential_id is base64url-encoded; the vault stores raw bytes.
-    const VaultEntry* pMatchedEntry = nullptr;
-    {
-        // Convert wide credential_id to narrow UTF-8 for base64url decode
-        char credIdNarrow[256]{};
-        WideCharToMultiByte(CP_UTF8, 0, credentialId.c_str(), -1,
-                            credIdNarrow, sizeof(credIdNarrow), nullptr, nullptr);
-        std::vector<uint8_t> credIdBytes = Base64UrlDecode(std::string(credIdNarrow));
-        if (!credIdBytes.empty())
-            pMatchedEntry = m_vault.FindByCredentialId(credIdBytes);
-    }
+    const std::optional<VaultEntry> matchedEntry =
+        m_vault.FindByCredentialId(CredentialIdBytes(credentialId));
 
-    if (pMatchedEntry)
+    if (matchedEntry)
     {
         FileLog::Writef("DdsStartAuth: matched vault entry sid='%ls' credIdLen=%zu\n",
-                        pMatchedEntry->userSid.c_str(), pMatchedEntry->credentialId.size());
+                        matchedEntry->userSid.c_str(), matchedEntry->credentialId.size());
+
+        // AD-14: bail out before WebAuthn / Kerberos serialization if Windows
+        // recently refused the stored password of every key of this person.
+        // Spec §4.5: short-circuit before any auth ceremony to avoid AD lockout.
+        UINT32 heldBack = IPC_ERROR::SUCCESS;
+        if (UsableEntries(*matchedEntry, heldBack).empty())
+        {
+            LeaveCriticalSection(&m_csAuth);
+            const dds::TileText* text = dds::FindTileText(heldBack);
+            SendAuthError(pClientCtx, seqId, heldBack,
+                text ? text->msg : UserMsg::StalePassword, "stored password held back");
+            return TRUE;
+        }
     }
     else
     {
+        // The key may well have a stored password in the file we could not read.
+        // A first-claim sign-in would replace the account's password, so never
+        // start one on a guess.
+        if (!vaultLoaded)
+        {
+            LeaveCriticalSection(&m_csAuth);
+            SendAuthError(pClientCtx, seqId, IPC_ERROR::VAULT_ERROR,
+                UserMsg::SignInDataUnreadable, "vault not readable");
+            return TRUE;
+        }
+
         // AD-08: AD/Hybrid hosts cannot bootstrap a local account, so refuse
         // before the FIDO2 ceremony with a specific PRE_ENROLLMENT_REQUIRED
         // error instead of letting the claim path run and fail later. The
         // generic in-claim domain-join check at the worker level becomes
         // dead code once this gate is in place.
-        if (joinState != dds::JoinState::Workgroup)
+        if (dds::DecideStartAuth(joinState, false) != dds::StartAuthDecision::ClaimMode)
         {
             LeaveCriticalSection(&m_csAuth);
             FileLog::Writef("DdsStartAuth: refusing claim — JoinState=%ls (no vault entry)\n",
                             dds::JoinStateName(joinState));
             SendAuthError(pClientCtx, seqId, IPC_ERROR::PRE_ENROLLMENT_REQUIRED,
-                L"DDS sign-in is available only after enrollment on this AD-joined machine.");
+                UserMsg::PreEnrollmentRequired, "no vault entry on a joined host");
             return TRUE;
         }
 
@@ -1095,7 +1046,7 @@ BOOL CDdsAuthBridgeMain::HandleDdsStartAuth(
         {
             LeaveCriticalSection(&m_csAuth);
             SendAuthError(pClientCtx, seqId, IPC_ERROR::SERVICE_ERROR,
-                L"Device URN is not configured for first-account claim");
+                UserMsg::DeviceNotSetUp, "device URN is not configured");
             return TRUE;
         }
     }
@@ -1110,14 +1061,20 @@ BOOL CDdsAuthBridgeMain::HandleDdsStartAuth(
     m_activeAuth.seqId = seqId;
     m_activeAuth.authMethod = IPC_AUTH_METHOD::FIDO2;
     m_activeAuth.deviceUrn = m_config.DeviceUrn();
-    m_activeAuth.userSid = pMatchedEntry ? pMatchedEntry->userSid : L"";
+    m_activeAuth.userSid = matchedEntry ? matchedEntry->userSid : L"";
     m_activeAuth.subjectUrn = subjectUrn;
     m_activeAuth.credentialId = credentialId;
-    m_activeAuth.rpId = rpIdA[0] ? std::string(rpIdA) : m_config.RpId();
-    m_activeAuth.claimMode = pMatchedEntry ? FALSE : TRUE;
+    // The CP sends a built-in default; the configured RP ID (Admin Guide, RpId)
+    // or the one the key was registered under decides.
+    m_activeAuth.rpId = dds::EffectiveRpId(matchedEntry ? matchedEntry->rpId : std::string(),
+                                           m_config.RpId());
+    if (m_activeAuth.rpId != requestedRpId)
+        FileLog::Writef("DdsStartAuth: using rp='%s' instead of the requested one\n",
+                        m_activeAuth.rpId.c_str());
+    m_activeAuth.claimMode = matchedEntry ? FALSE : TRUE;
     m_activeAuth.claimSaltLen = 0;
     ZeroMemory(m_activeAuth.claimSalt, sizeof(m_activeAuth.claimSalt));
-    if (!pMatchedEntry)
+    if (!matchedEntry)
     {
         m_activeAuth.claimSaltLen = 32;
         if (!BCRYPT_SUCCESS(BCryptGenRandom(NULL, m_activeAuth.claimSalt, m_activeAuth.claimSaltLen,
@@ -1127,7 +1084,7 @@ BOOL CDdsAuthBridgeMain::HandleDdsStartAuth(
             ResetAuthOperation(m_activeAuth, hEvt);
             LeaveCriticalSection(&m_csAuth);
             SendAuthError(pClientCtx, seqId, IPC_ERROR::SERVICE_ERROR,
-                L"Failed to generate claim salt");
+                UserMsg::SignInFailed, "BCryptGenRandom(claim salt)");
             return TRUE;
         }
     }
@@ -1147,12 +1104,36 @@ BOOL CDdsAuthBridgeMain::HandleDdsStartAuth(
         ResetAuthOperation(m_activeAuth, hEvt);
         LeaveCriticalSection(&m_csAuth);
         SendAuthError(pClientCtx, seqId, IPC_ERROR::SERVICE_ERROR,
-            L"Failed to start authentication thread");
+            UserMsg::SignInFailed, "CreateThread");
         return TRUE;
     }
 
     LeaveCriticalSection(&m_csAuth);
     return TRUE;
+}
+
+// Caller holds m_csAuth.
+bool CDdsAuthBridgeMain::IsActiveSignIn(_In_opt_ const IPC_CLIENT_CONTEXT* pClientCtx,
+                                        _In_ UINT32 seqId) const
+{
+    return m_activeAuth.hThread != NULL &&
+           dds::SameSignIn({ m_activeAuth.pClientCtx, m_activeAuth.clientId, m_activeAuth.seqId },
+                           { pClientCtx, pClientCtx ? pClientCtx->clientId : 0, seqId });
+}
+
+// True when the person cancelled this sign-in or a newer one took its place.
+// The credential provider is told, so that it does not wait until its own time
+// limit and freeze the logon screen.
+bool CDdsAuthBridgeMain::EndIfSignInIsOver(_In_ const AuthOperation* pOp)
+{
+    EnterCriticalSection(&m_csAuth);
+    const bool over = dds::SignInOver(m_activeAuth.opToken, pOp->opToken,
+                                      m_activeAuth.cancelled != FALSE);
+    LeaveCriticalSection(&m_csAuth);
+    if (over)
+        SendAuthError(*pOp, IPC_ERROR::USER_CANCELLED,
+            UserMsg::Cancelled, "cancelled by the person or by a newer sign-in");
+    return over;
 }
 
 // ============================================================================
@@ -1170,16 +1151,18 @@ BOOL CDdsAuthBridgeMain::HandleDdsAuthResponse(
     if (payloadLen < sizeof(IPC_REQ_DDS_AUTH_RESPONSE))
     {
         SendAuthError(pClientCtx, seqId, IPC_ERROR::SERVICE_ERROR,
-            L"Invalid DDS_AUTH_RESPONSE payload");
+            UserMsg::SignInFailed, "DDS_AUTH_RESPONSE payload too short");
         return TRUE;
     }
 
+    // A late answer to an earlier sign-in, or one from another connection, must
+    // not be taken for the answer to the sign-in that runs now.
     EnterCriticalSection(&m_csAuth);
-    if (m_activeAuth.hThread == NULL)
+    if (!IsActiveSignIn(pClientCtx, seqId))
     {
         LeaveCriticalSection(&m_csAuth);
         SendAuthError(pClientCtx, seqId, IPC_ERROR::SERVICE_ERROR,
-            L"No active auth operation to receive response");
+            UserMsg::SignInFailed, "DDS_AUTH_RESPONSE for no active sign-in");
         return TRUE;
     }
 
@@ -1206,20 +1189,11 @@ BOOL CDdsAuthBridgeMain::HandleDdsCtapFallback(
     FileLog::Writef("DdsCtapFallback: seqId=%u — CP requested raw-CTAP getAssertion\n", seqId);
 
     EnterCriticalSection(&m_csAuth);
-    // Validate BOTH the seqId and the sender identity: seqId is a per-connection
-    // counter (not globally unique), so a stale/other SYSTEM pipe client could
-    // otherwise match the active op's seqId and divert it onto the CTAP path.
-    // Require the same client slot + clientId that initiated the auth, mirroring
-    // the password-delivery identity check.
-    if (m_activeAuth.hThread == NULL ||
-        m_activeAuth.seqId != seqId ||
-        pClientCtx == nullptr ||
-        pClientCtx != m_activeAuth.pClientCtx ||
-        pClientCtx->clientId != m_activeAuth.clientId)
+    if (!IsActiveSignIn(pClientCtx, seqId))
     {
         LeaveCriticalSection(&m_csAuth);
         SendAuthError(pClientCtx, seqId, IPC_ERROR::SERVICE_ERROR,
-            L"No active auth operation for CTAP fallback");
+            UserMsg::SignInFailed, "DDS_CTAP_FALLBACK for no active sign-in");
         return TRUE;
     }
 
@@ -1297,8 +1271,8 @@ bool CDdsAuthBridgeMain::RunCtapFallbackFill(_In_ AuthOperation* pOp,
         strnlen(pChallenge->challenge_b64url, sizeof(pChallenge->challenge_b64url)));
     if (rpId.empty() || challengeB64.empty())
     {
-        SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::SERVICE_ERROR,
-            L"CTAP fallback: missing rpId/challenge");
+        SendAuthError(*pOp, IPC_ERROR::SERVICE_ERROR,
+            UserMsg::SignInFailed, "CTAP fallback: missing rpId/challenge");
         return false;
     }
     std::string clientDataJson =
@@ -1309,8 +1283,8 @@ bool CDdsAuthBridgeMain::RunCtapFallbackFill(_In_ AuthOperation* pOp,
     if (!Sha256Bytes(reinterpret_cast<const uint8_t*>(clientDataJson.data()),
                      clientDataJson.size(), clientDataHash))
     {
-        SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::SERVICE_ERROR,
-            L"CTAP fallback: clientDataHash failed");
+        SendAuthError(*pOp, IPC_ERROR::SERVICE_ERROR,
+            UserMsg::SignInFailed, "CTAP fallback: clientDataHash");
         return false;
     }
 
@@ -1343,13 +1317,13 @@ bool CDdsAuthBridgeMain::RunCtapFallbackFill(_In_ AuthOperation* pOp,
     }
     if (creds.empty())
     {
-        SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::NO_CREDENTIAL,
-            L"CTAP fallback: no credential with a valid salt");
+        SendAuthError(*pOp, IPC_ERROR::NO_CREDENTIAL,
+            UserMsg::PasswordNotOpened, "CTAP fallback: no credential with a valid salt");
         return false;
     }
 
-    SendAuthProgress(pOp->pClientCtx, pOp->seqId, IPC_AUTH_STATE::USER_PRESENCE,
-        L"Touch your security key...");
+    SendAuthProgress(*pOp, IPC_AUTH_STATE::USER_PRESENCE,
+        UserText(UserMsg::TouchNow));
 
     // Use a window strictly shorter than the CP's AUTH_TIMEOUT_MS budget, and make
     // the call interruptible via m_hCtapCancel (signaled by cancel/supersede/
@@ -1359,12 +1333,15 @@ bool CDdsAuthBridgeMain::RunCtapFallbackFill(_In_ AuthOperation* pOp,
     if (!a.success)
     {
         FileLog::Writef("DdsAuth.worker: CTAP fallback failed: %s\n", a.error.c_str());
-        UINT32 ec = IPC_ERROR::AUTH_FAILED;
-        const wchar_t* msg = L"Security-key sign-in failed.";
-        if (a.cancelled) { ec = IPC_ERROR::USER_CANCELLED; msg = L"Authentication cancelled"; }
-        else if (a.timedOut) { ec = IPC_ERROR::AUTH_TIMEOUT; msg = L"Timed out waiting for your security key."; }
-        else if (a.noCredentialPresent) { ec = IPC_ERROR::NO_CREDENTIAL; msg = L"Insert the enrolled security key and try again."; }
-        SendAuthError(pOp->pClientCtx, pOp->seqId, ec, msg);
+        dds::CtapFailure f;
+        f.cancelled           = a.cancelled;
+        f.timedOut            = a.timedOut;
+        f.noDevice            = a.noDevice;
+        f.ioError             = a.ioError;
+        f.noCredentialPresent = a.noCredentialPresent;
+        f.ctapStatus          = a.ctapStatus;
+        const dds::FailureText text = dds::CtapFailureToMessage(f);
+        SendAuthError(*pOp, text.errorCode, text.msg, "CTAP fallback");
         return false;
     }
 
@@ -1413,29 +1390,43 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
                     pOp->seqId, pOp->rpId.c_str());
 
     // Step 1: Find an existing vault entry for this credential, if any.
-    const VaultEntry* pVaultEntry = nullptr;
-    std::vector<uint8_t> requestedCredIdBytes;
-    {
-        char credIdNarrow[256]{};
-        WideCharToMultiByte(CP_UTF8, 0, pOp->credentialId.c_str(), -1,
-                            credIdNarrow, sizeof(credIdNarrow), nullptr, nullptr);
-        requestedCredIdBytes = Base64UrlDecode(std::string(credIdNarrow));
-        if (!requestedCredIdBytes.empty())
-            pVaultEntry = m_vault.FindByCredentialId(requestedCredIdBytes);
-    }
-
+    // These are copies: a user-list request on another pipe connection reloads
+    // the vault while this sign-in is running.
+    const std::vector<uint8_t> requestedCredIdBytes = CredentialIdBytes(pOp->credentialId);
     if (requestedCredIdBytes.empty())
     {
-        SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::SERVICE_ERROR,
-            L"Credential ID could not be decoded");
+        SendAuthError(*pOp, IPC_ERROR::SERVICE_ERROR,
+            UserMsg::SignInFailed, "credential ID could not be decoded");
         return;
     }
 
-    if (pVaultEntry)
+    std::optional<VaultEntry> vaultEntry = m_vault.FindByCredentialId(requestedCredIdBytes);
+    std::vector<VaultEntry>   offered;
+    if (vaultEntry)
     {
+        UINT32 heldBack = IPC_ERROR::SUCCESS;
+        offered = UsableEntries(*vaultEntry, heldBack);
+        if (offered.empty())
+        {
+            const dds::TileText* text = dds::FindTileText(heldBack);
+            SendAuthError(*pOp, heldBack,
+                text ? text->msg : UserMsg::StalePassword, "stored password held back");
+            return;
+        }
+        // The tile's own key may be the one that is held back.
+        const bool tileKeyUsable = std::any_of(offered.begin(), offered.end(),
+            [&](const VaultEntry& e) { return e.credentialId == requestedCredIdBytes; });
+        if (!tileKeyUsable)
+            vaultEntry = offered.front();
+        // The key may have been registered since this sign-in began. It then is no
+        // first sign-in any more: that would change the account's password and
+        // store it so that no key can open it (claimSalt is not the salt sent
+        // below).
+        pOp->claimMode = FALSE;
+
         FileLog::Writef("DdsAuth.worker: using vault entry (credIdLen=%zu rp='%s' sid='%ls')\n",
-                        pVaultEntry->credentialId.size(), pVaultEntry->rpId.c_str(),
-                        pVaultEntry->userSid.c_str());
+                        vaultEntry->credentialId.size(), vaultEntry->rpId.c_str(),
+                        vaultEntry->userSid.c_str());
     }
     else if (pOp->claimMode)
     {
@@ -1443,9 +1434,8 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
     }
     else
     {
-        FileLog::Write("DdsAuth.worker: vault lookup failed -- no matching credential\n");
-        SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::NO_CREDENTIAL,
-            L"No credential found for user");
+        SendAuthError(*pOp, IPC_ERROR::NO_CREDENTIAL,
+            UserMsg::KeyNotRegistered, "no matching vault entry");
         return;
     }
 
@@ -1455,39 +1445,43 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
     DdsChallengeResult serverChallenge = m_httpClient.GetSessionChallenge();
     if (!serverChallenge.success)
     {
-        FileLog::Writef("DdsAuth.worker: failed to fetch server challenge: %s\n",
-                        serverChallenge.errorMessage.c_str());
-        SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::SERVICE_ERROR,
-            L"Could not obtain authentication challenge from DDS node");
+        FileLog::Writef("DdsAuth.worker: failed to fetch server challenge: HTTP %u '%s'\n",
+                        serverChallenge.httpStatus, serverChallenge.errorCode.c_str());
+        SendAuthError(*pOp, IPC_ERROR::SERVICE_ERROR,
+            dds::WidenUtf8(serverChallenge.errorMessage).c_str());
         return;
     }
     FileLog::Writef("DdsAuth.worker: obtained challenge '%s'\n",
                     serverChallenge.challengeId.c_str());
+    if (EndIfSignInIsOver(pOp))
+        return;
 
     // Step 2b: Build and send DDS_AUTH_CHALLENGE to CP (includes server challenge).
     IPC_RESP_DDS_AUTH_CHALLENGE challenge = {};
 
     // Copy credential ID
-    DWORD credIdLen = static_cast<DWORD>((std::min)(requestedCredIdBytes.size(),
+    const std::vector<uint8_t>& firstCredId =
+        vaultEntry ? vaultEntry->credentialId : requestedCredIdBytes;
+    DWORD credIdLen = static_cast<DWORD>((std::min)(firstCredId.size(),
                                              sizeof(challenge.credential_id)));
-    memcpy(challenge.credential_id, requestedCredIdBytes.data(), credIdLen);
+    memcpy(challenge.credential_id, firstCredId.data(), credIdLen);
     challenge.credential_id_len = credIdLen;
 
-    // RP ID comes from the existing vault entry or the configured/requested value.
+    // RP ID comes from the existing vault entry or the configuration.
     strncpy_s(challenge.rp_id,
-              pVaultEntry ? pVaultEntry->rpId.c_str() : pOp->rpId.c_str(),
+              vaultEntry ? vaultEntry->rpId.c_str() : pOp->rpId.c_str(),
               _TRUNCATE);
 
     // Existing accounts reuse the persisted hmac-secret salt. First claim
     // uses the temporary salt generated in HandleDdsStartAuth and carried in
     // the active auth operation.
     DWORD saltLen = 0;
-    if (pVaultEntry)
+    if (vaultEntry)
     {
-        saltLen = static_cast<DWORD>((std::min)(pVaultEntry->salt.size(),
+        saltLen = static_cast<DWORD>((std::min)(vaultEntry->salt.size(),
                                          sizeof(challenge.salt)));
         if (saltLen > 0)
-            memcpy(challenge.salt, pVaultEntry->salt.data(), saltLen);
+            memcpy(challenge.salt, vaultEntry->salt.data(), saltLen);
     }
     else
     {
@@ -1500,36 +1494,35 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
     // Multi-credential auto-select: offer EVERY credential enrolled for this
     // Windows user so the authenticator can use whichever key is physically
     // present. The representative entry resolved above gives us the SID;
-    // expand to all of the user's vault entries. Each carries its own
+    // expand to all of the user's vault entries, except those whose stored
+    // password Windows refused a moment ago (AD-14). Each carries its own
     // hmac-secret salt, which must travel with its credential_id (the password
     // blob is sealed under the hmac output derived from that salt). creds[0]
     // mirrors the legacy single fields. Claim mode (no vault entry) keeps
     // cred_count == 0, so the CP falls back to the single legacy fields.
     challenge.cred_count = 0;
-    if (pVaultEntry)
+    if (vaultEntry)
     {
-        std::vector<const VaultEntry*> userEntries =
-            m_vault.FindByUserSid(pVaultEntry->userSid);
-        for (const VaultEntry* e : userEntries)
+        for (const VaultEntry& e : offered)
         {
             if (challenge.cred_count >= IPC_MAX_DDS_AUTH_CREDS)
                 break;
-            if (!e || e->credentialId.empty())
+            if (e.credentialId.empty())
                 continue;
             IPC_DDS_AUTH_CRED& slot = challenge.creds[challenge.cred_count];
             const DWORD cl = static_cast<DWORD>(
-                (std::min)(e->credentialId.size(), sizeof(slot.credential_id)));
-            memcpy(slot.credential_id, e->credentialId.data(), cl);
+                (std::min)(e.credentialId.size(), sizeof(slot.credential_id)));
+            memcpy(slot.credential_id, e.credentialId.data(), cl);
             slot.credential_id_len = cl;
             const DWORD sl = static_cast<DWORD>(
-                (std::min)(e->salt.size(), sizeof(slot.salt)));
+                (std::min)(e.salt.size(), sizeof(slot.salt)));
             if (sl > 0)
-                memcpy(slot.salt, e->salt.data(), sl);
+                memcpy(slot.salt, e.salt.data(), sl);
             slot.salt_len = sl;
             challenge.cred_count++;
         }
         FileLog::Writef("DdsAuth.worker: offering %lu credential(s) for sid='%ls'\n",
-                        (unsigned long)challenge.cred_count, pVaultEntry->userSid.c_str());
+                        (unsigned long)challenge.cred_count, vaultEntry->userSid.c_str());
     }
 
     // Populate server challenge fields so the CP uses the server nonce in WebAuthn.
@@ -1539,37 +1532,36 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
     FileLog::Writef("DdsAuth.worker: sending AUTH_CHALLENGE (credIdLen=%u saltLen=%u credCount=%lu challengeId='%s')\n",
                     credIdLen, saltLen, (unsigned long)challenge.cred_count, challenge.challenge_id);
 
-    m_pipeServer.SendNotification(pOp->pClientCtx, IPC_MSG::DDS_AUTH_CHALLENGE, pOp->seqId,
-        reinterpret_cast<const BYTE*>(&challenge), sizeof(challenge));
+    if (!SendToSignIn(*pOp, IPC_MSG::DDS_AUTH_CHALLENGE,
+            reinterpret_cast<const BYTE*>(&challenge), sizeof(challenge)))
+    {
+        FileLog::Write("DdsAuth.worker: the client is gone, sign-in ends\n");
+        return;
+    }
 
-    SendAuthProgress(pOp->pClientCtx, pOp->seqId,
-        IPC_AUTH_STATE::USER_PRESENCE, L"Touch your security key or use Windows Hello...");
+    SendAuthProgress(*pOp,
+        IPC_AUTH_STATE::USER_PRESENCE, UserText(UserMsg::TouchNow));
 
     // Step 4: Wait for DDS_AUTH_RESPONSE from CP (up to 60 seconds)
     DWORD waitResult = WaitForSingleObject(pOp->hResponseEvent, IPC_PIPE::AUTH_TIMEOUT_MS);
 
     // After the event fires, copy response data from m_activeAuth (the original)
     // into our local copy. HandleDdsAuthResponse writes to m_activeAuth, not our
-    // local pOp, so we must read it back under the lock.
+    // local pOp, so we must read it back under the lock - unless the slot already
+    // belongs to the next sign-in.
+    bool ctapFallback = false;
     EnterCriticalSection(&m_csAuth);
-    pOp->cancelled        = m_activeAuth.cancelled;
-    pOp->responseReceived = m_activeAuth.responseReceived;
-    bool ctapFallback     = m_activeAuth.ctapFallback;
-    if (m_activeAuth.responseReceived)
-        memcpy(&pOp->responseData, &m_activeAuth.responseData, sizeof(pOp->responseData));
+    if (m_activeAuth.opToken == pOp->opToken)
+    {
+        pOp->responseReceived = m_activeAuth.responseReceived;
+        ctapFallback          = m_activeAuth.ctapFallback != FALSE;
+        if (m_activeAuth.responseReceived)
+            memcpy(&pOp->responseData, &m_activeAuth.responseData, sizeof(pOp->responseData));
+    }
     LeaveCriticalSection(&m_csAuth);
 
-    if (pOp->cancelled)
-    {
-        FileLog::Write("DdsAuth.worker: cancelled by client\n");
-        // Tell the original client (CP) so its blocking AuthenticateDds()
-        // call returns immediately. Without this the CP would still wait
-        // for DDS_AUTH_COMPLETE for its own timeout, freezing the LogonUI
-        // even though the bridge has already given up.
-        SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::USER_CANCELLED,
-            L"Authentication cancelled");
+    if (EndIfSignInIsOver(pOp))
         return;
-    }
 
     if (ctapFallback)
     {
@@ -1589,16 +1581,16 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
         if (waitResult == WAIT_TIMEOUT)
         {
             FileLog::Write("DdsAuth.worker: timed out waiting for WebAuthn response from CP\n");
-            SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::AUTH_TIMEOUT,
-                L"Authentication timed out waiting for authenticator");
+            SendAuthError(*pOp, IPC_ERROR::AUTH_TIMEOUT,
+                UserMsg::TouchTimeout, "no WebAuthn response in time");
             return;
         }
 
         if (!pOp->responseReceived)
         {
             FileLog::Write("DdsAuth.worker: response event signaled but no data\n");
-            SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::SERVICE_ERROR,
-                L"Internal error: no response data");
+            SendAuthError(*pOp, IPC_ERROR::SERVICE_ERROR,
+                UserMsg::SignInFailed, "response event signaled but no data");
             return;
         }
     }
@@ -1625,14 +1617,14 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
                         "(authDataLen=%u sigLen=%u credIdLen=%u hmacLen=%u) — rejecting\n",
                         pResp->authenticator_data_len, pResp->signature_len,
                         pResp->credential_id_len, pResp->hmac_secret_len);
-        SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::SERVICE_ERROR,
-            L"Malformed authentication response");
+        SendAuthError(*pOp, IPC_ERROR::SERVICE_ERROR,
+            UserMsg::SignInFailed, "malformed AUTH_RESPONSE");
         return;
     }
 
     // Step 5: Build assertion JSON and POST to dds-node /v1/session/assert
-    SendAuthProgress(pOp->pClientCtx, pOp->seqId,
-        IPC_AUTH_STATE::PROCESSING, L"Verifying assertion with DDS node...");
+    SendAuthProgress(*pOp,
+        IPC_AUTH_STATE::PROCESSING, L"Checking your sign-in...");
 
     std::string credIdB64 = Base64UrlEncode(pResp->credential_id, pResp->credential_id_len);
     std::string authDataB64 = Base64UrlEncode(pResp->authenticator_data, pResp->authenticator_data_len);
@@ -1661,41 +1653,33 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
 
     if (!assertResult.success)
     {
-        FileLog::Writef("DdsAuth.worker: dds-node assert failed: %s\n",
-                        assertResult.errorMessage.c_str());
-        wchar_t errMsg[256];
-        swprintf_s(errMsg, L"DDS node verification failed: %hs",
-                   assertResult.errorMessage.c_str());
-        SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::AUTH_FAILED, errMsg);
+        FileLog::Writef("DdsAuth.worker: dds-node assert failed: HTTP %u '%s'\n",
+                        assertResult.httpStatus, assertResult.errorCode.c_str());
+        SendAuthError(*pOp, IPC_ERROR::AUTH_FAILED,
+            dds::WidenUtf8(assertResult.errorMessage).c_str());
         return;
     }
 
     FileLog::Writef("DdsAuth.worker: dds-node assert OK (tokenLen=%zu)\n",
                     assertResult.tokenCborB64.size());
 
-    if (pOp->cancelled)
-    {
-        FileLog::Write("DdsAuth.worker: cancelled by client\n");
-        // Tell the original client (CP) so its blocking AuthenticateDds()
-        // call returns immediately. Without this the CP would still wait
-        // for DDS_AUTH_COMPLETE for its own timeout, freezing the LogonUI
-        // even though the bridge has already given up.
-        SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::USER_CANCELLED,
-            L"Authentication cancelled");
+    // Cancelled while dds-node was checking the touch: hand over no password and
+    // create no account.
+    if (EndIfSignInIsOver(pOp))
         return;
-    }
 
     if (pResp->hmac_secret_len != 32)
     {
         FileLog::Writef("DdsAuth.worker: invalid hmac-secret length: %u (expected 32)\n",
                         pResp->hmac_secret_len);
-        SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::AUTH_FAILED,
-            L"Authenticator did not return hmac-secret output");
+        SendAuthError(*pOp, IPC_ERROR::AUTH_FAILED,
+            UserMsg::KeyCannotProtectPassword, "no hmac-secret output");
         return;
     }
 
     std::wstring password;
     std::wstring resolvedSid = pOp->userSid;
+    std::vector<uint8_t> usedCredId = requestedCredIdBytes;
     std::string claimedUsernameUtf8;
     std::string claimedSubjectUrnUtf8;
     if (!pOp->claimMode)
@@ -1703,51 +1687,49 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
         // Multi-credential auto-select: the CP offered every credential
         // enrolled for this user and the authenticator signed with whichever
         // key it physically held — which may NOT be the representative entry
-        // (`pVaultEntry`) the tile carried. The password blob and salt are
+        // the tile carried. The password blob and salt are
         // per-credential, so we MUST decrypt with the vault entry that matches
         // the credential the assertion actually used (pResp->credential_id),
         // not the representative. Re-resolve here; fall back to the
         // representative only if the lookup somehow misses.
-        const VaultEntry* pUsedEntry = nullptr;
+        const std::vector<uint8_t> reportedCredId(
+            pResp->credential_id, pResp->credential_id + pResp->credential_id_len);
+        VaultEntry usedEntry = *vaultEntry;
+        const auto used = std::find_if(offered.begin(), offered.end(),
+            [&](const VaultEntry& e) { return e.credentialId == reportedCredId; });
+        if (used == offered.end())
         {
-            std::vector<uint8_t> usedCredId(
-                pResp->credential_id,
-                pResp->credential_id + pResp->credential_id_len);
-            if (!usedCredId.empty())
-                pUsedEntry = m_vault.FindByCredentialId(usedCredId);
-        }
-        if (!pUsedEntry)
-        {
-            FileLog::Write("DdsAuth.worker: used credential not in vault — "
+            FileLog::Write("DdsAuth.worker: used credential was not offered — "
                            "falling back to representative entry\n");
-            pUsedEntry = pVaultEntry;
         }
-        else if (pUsedEntry != pVaultEntry)
+        else
         {
-            FileLog::Writef("DdsAuth.worker: authenticator used a different "
-                            "enrolled credential than the tile's representative "
-                            "(sid='%ls') — decrypting with the used entry\n",
-                            pUsedEntry->userSid.c_str());
+            if (used->credentialId != vaultEntry->credentialId)
+                FileLog::Writef("DdsAuth.worker: authenticator used a different "
+                                "enrolled credential than the tile's representative "
+                                "(sid='%ls') — decrypting with the used entry\n",
+                                used->userSid.c_str());
+            usedEntry = *used;
         }
 
         if (!CCredentialVault::DecryptPassword(pResp->hmac_secret, pResp->hmac_secret_len,
-                                               *pUsedEntry, password))
+                                               usedEntry, password))
         {
-            FileLog::Write("DdsAuth.worker: password decryption failed (wrong key or corrupt vault)\n");
-            SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::VAULT_ERROR,
-                L"Failed to decrypt stored password — re-enrollment may be required");
+            SendAuthError(*pOp, IPC_ERROR::VAULT_ERROR,
+                UserMsg::PasswordNotOpened, "password decryption (wrong key or corrupt vault)");
             return;
         }
+        usedCredId = usedEntry.credentialId;
 
         // Keep the resolved SID consistent with the credential actually used.
-        resolvedSid = pUsedEntry->userSid;
+        resolvedSid = usedEntry.userSid;
 
         FileLog::Write("DdsAuth.worker: password decrypted successfully\n");
     }
     else
     {
-        SendAuthProgress(pOp->pClientCtx, pOp->seqId,
-            IPC_AUTH_STATE::PROCESSING, L"Claiming local Windows account...");
+        SendAuthProgress(*pOp,
+            IPC_AUTH_STATE::PROCESSING, L"Preparing your Windows account...");
 
         // AD-08: the JoinState gate now lives in HandleDdsStartAuth, which
         // refuses non-Workgroup claims with PRE_ENROLLMENT_REQUIRED /
@@ -1757,10 +1739,9 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
         // gate cannot silently fall back to the claim path on AD/Hybrid.
         if (GetJoinState() != dds::JoinState::Workgroup)
         {
-            SendAuthError(pOp->pClientCtx, pOp->seqId,
+            SendAuthError(*pOp,
                 IPC_ERROR::PRE_ENROLLMENT_REQUIRED,
-                L"DDS sign-in is available only after enrollment on this "
-                L"AD-joined machine.");
+                UserMsg::PreEnrollmentRequired, "claim on a host that is not a workgroup PC");
             return;
         }
 
@@ -1772,26 +1753,35 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
         DdsWindowsClaimResult claimResult = m_httpClient.PostWindowsClaim(claimJson);
         if (!claimResult.success)
         {
-            wchar_t errMsg[384];
-            swprintf_s(errMsg, L"DDS node claim authorization failed: %hs",
-                       claimResult.errorMessage.c_str());
-            SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::AUTH_FAILED, errMsg);
+            FileLog::Writef("DdsAuth.worker: claim refused: HTTP %u '%s'\n",
+                            claimResult.httpStatus, claimResult.errorCode.c_str());
+            SendAuthError(*pOp, IPC_ERROR::AUTH_FAILED,
+                dds::WidenUtf8(claimResult.errorMessage).c_str());
+            return;
+        }
+
+        // The new password exists only in the vault, so make sure the vault can
+        // be written back before the account's password is changed.
+        if (!m_vault.Load())
+        {
+            SendAuthError(*pOp, IPC_ERROR::VAULT_ERROR,
+                UserMsg::SignInDataUnreadable, "vault not readable before the claim");
             return;
         }
 
         if (!GenerateClaimPassword(password))
         {
-            SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::SERVICE_ERROR,
-                L"Failed to generate a local account password");
+            SendAuthError(*pOp, IPC_ERROR::SERVICE_ERROR,
+                UserMsg::SignInFailed, "generating the account password");
             return;
         }
 
         std::wstring accountError;
         if (!UpsertClaimedLocalAccount(claimResult, password, resolvedSid, accountError))
         {
-            SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::AUTH_FAILED,
-                accountError.empty() ? L"Failed to create or update the claimed local account"
-                                     : accountError.c_str());
+            FileLog::Writef("DdsAuth.worker: account update failed: %ls\n", accountError.c_str());
+            SendAuthError(*pOp, IPC_ERROR::AUTH_FAILED,
+                UserMsg::AccountWriteFailed, "creating or updating the claimed account");
             SecureZeroWString(password);
             return;
         }
@@ -1806,7 +1796,7 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
                 entry.displayName = L"";
         }
         if (entry.displayName.empty() && !Utf8ToWideString(claimResult.username, entry.displayName))
-            entry.displayName = L"Claimed User";
+            entry.displayName = resolvedSid;
         entry.credentialId = requestedCredIdBytes;
         entry.rpId = pOp->rpId;
         entry.salt.assign(pOp->claimSalt, pOp->claimSalt + pOp->claimSaltLen);
@@ -1820,17 +1810,19 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
         if (!CCredentialVault::EncryptPassword(
                 pResp->hmac_secret, pResp->hmac_secret_len, password.c_str(), entry))
         {
-            SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::VAULT_ERROR,
-                L"Failed to wrap the claimed account password with hmac-secret");
+            SendAuthError(*pOp, IPC_ERROR::VAULT_ERROR,
+                UserMsg::SignInDataNotSaved, "wrapping the claimed account password");
             SecureZeroWString(password);
             return;
         }
 
-        m_vault.Load();
-        if (!m_vault.EnrollUser(entry) || !m_vault.Save())
+        // The account has a new password, so the entries of the person's other
+        // keys no longer work. Without them such a key makes a first sign-in of
+        // its own instead of failing with "password out of date".
+        if (!m_vault.Load() || !m_vault.EnrollUserExclusive(entry))
         {
-            SendAuthError(pOp->pClientCtx, pOp->seqId, IPC_ERROR::VAULT_ERROR,
-                L"Claimed account was created but the local vault could not be updated");
+            SendAuthError(*pOp, IPC_ERROR::VAULT_ERROR,
+                UserMsg::SignInDataNotSaved, "vault update after the claim");
             SecureZeroWString(password);
             return;
         }
@@ -1853,6 +1845,8 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
             wcscpy_s(result.domain, L".");
 
         // Look up account name from SID
+        bool  found = false;
+        DWORD lookupError = ERROR_INVALID_SID;
         PSID pSid = NULL;
         if (ConvertStringSidToSidW(resolvedSid.c_str(), &pSid))
         {
@@ -1862,20 +1856,39 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
             if (LookupAccountSidW(NULL, pSid, userName, &userLen,
                                   domainName, &domLen, &sidUse))
             {
+                found = true;
                 wcsncpy_s(result.username, userName, _TRUNCATE);
                 // Prefer domain from LookupAccountSid if available
                 if (domainName[0] != L'\0')
                     wcsncpy_s(result.domain, domainName, _TRUNCATE);
             }
+            else
+            {
+                lookupError = GetLastError();
+            }
             LocalFree(pSid);
         }
-    }
 
-    if (pOp->claimMode && !claimedUsernameUtf8.empty())
-    {
-        std::wstring claimedUsernameWide;
-        if (Utf8ToWideString(claimedUsernameUtf8, claimedUsernameWide))
-            wcsncpy_s(result.username, claimedUsernameWide.c_str(), _TRUNCATE);
+        const std::wstring claimedUsername =
+            pOp->claimMode ? dds::WidenUtf8(claimedUsernameUtf8) : std::wstring();
+        const dds::AccountLookup outcome = dds::AccountLookupOutcome(
+            found, lookupError, !claimedUsername.empty(),
+            found || DirectoryAnswers(GetJoinState()));
+        if (outcome == dds::AccountLookup::AccountGone ||
+            outcome == dds::AccountLookup::TryLater)
+        {
+            // Without a name Windows would refuse the sign-in and the person
+            // would be told that the stored password is old.
+            SecureZeroWString(password);
+            FileLog::Writef("DdsAuth.worker: LookupAccountSid('%ls') failed: %lu\n",
+                            resolvedSid.c_str(), lookupError);
+            const dds::FailureText failure = dds::AccountLookupFailure(outcome);
+            SendAuthError(*pOp, failure.errorCode, failure.msg,
+                "account lookup");
+            return;
+        }
+        if (!claimedUsername.empty())
+            wcsncpy_s(result.username, claimedUsername.c_str(), _TRUNCATE);
     }
 
     wcsncpy_s(result.password, password.c_str(), _TRUNCATE);
@@ -1901,6 +1914,8 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
               resolvedSubjectUrn.empty() ? resolvedSid.c_str() : resolvedSubjectUrn.c_str(),
               _TRUNCATE);
     result.expires_at = assertResult.expiresAt; // from dds-node response
+    // The CP reports a refused password for this key, which need not be the tile's.
+    wcsncpy_s(result.credential_id, CredentialIdText(usedCredId).c_str(), _TRUNCATE);
 
     // AUDIT-2026-06-11 #17: deliver the decrypted password ONLY if the pipe slot
     // still belongs to the client that initiated this auth. During the ~60s wait
@@ -1908,8 +1923,7 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
     // different SYSTEM client; SendResponseToClient validates the unique clientId
     // under the server lock and refuses to send to a recycled/closed slot, so
     // one client's password can never be delivered to another.
-    if (!m_pipeServer.SendResponseToClient(pOp->pClientCtx, pOp->clientId,
-            IPC_MSG::DDS_AUTH_COMPLETE, pOp->seqId,
+    if (!SendToSignIn(*pOp, IPC_MSG::DDS_AUTH_COMPLETE,
             reinterpret_cast<const BYTE*>(&result), sizeof(result)))
     {
         FileLog::Write("DdsAuth.worker: initiating client gone/recycled — "
@@ -1942,57 +1956,7 @@ void CDdsAuthBridgeMain::ExecuteDdsAuth(_In_ AuthOperation* pOp)
 // management and the wire format of the response.
 namespace {
 
-struct StagedUserEntry
-{
-    std::wstring subjectUrn;
-    std::wstring displayName;
-    std::wstring credentialId; // base64url-encoded
-};
-
-// Extract the Windows-user grouping key (the SID) from a DDS subject URN.
-// Enrollment uses the Windows SID as the Vouchsafe label, so the URN is
-// `urn:vouchsafe:<SID>.<hash>` on the dds-node path and a bare SID on the
-// vault-synthesis fallback path. Stripping the scheme prefix and taking the
-// text up to the first '.' yields the SID in both cases (a SID never contains
-// a '.'). Two enrollments of the same user therefore share a key.
-std::wstring GroupKeyFromSubjectUrn(const std::wstring& urn)
-{
-    static const std::wstring kPrefix = L"urn:vouchsafe:";
-    std::wstring s = urn;
-    if (s.rfind(kPrefix, 0) == 0)
-        s = s.substr(kPrefix.size());
-    const size_t dot = s.find(L'.');
-    if (dot != std::wstring::npos)
-        s = s.substr(0, dot);
-    return s;
-}
-
-// Collapse multiple enrollments of the same Windows user to a single tile.
-// A user with several FIDO2 credentials (backup keys, or re-enrollments —
-// every WebAuthn create() mints a fresh credential_id) shows up once. The
-// auth flow then offers ALL of that user's credentials to the authenticator
-// (see HandleDdsStartAuth's FindByUserSid expansion), which uses whichever
-// key it holds. The kept entry's credential_id is only a representative the
-// bridge uses to resolve the user's SID; every credential is offered at auth.
-std::vector<StagedUserEntry> CollapseByUser(const std::vector<StagedUserEntry>& in)
-{
-    std::vector<StagedUserEntry> out;
-    std::vector<std::wstring> seen;
-    for (const auto& e : in)
-    {
-        const std::wstring key = GroupKeyFromSubjectUrn(e.subjectUrn);
-        bool dup = false;
-        for (const auto& k : seen)
-        {
-            if (k == key) { dup = true; break; }
-        }
-        if (dup)
-            continue;
-        seen.push_back(key);
-        out.push_back(e);
-    }
-    return out;
-}
+using dds::StagedUserEntry;
 
 BOOL SendDdsUserListResponse(
     CIpcPipeServer& pipeServer,
@@ -2000,19 +1964,31 @@ BOOL SendDdsUserListResponse(
     UINT32 seqId,
     UINT32 statusCode,
     const wchar_t* statusText,
+    DWORD maxResponseBytes,
     const std::vector<StagedUserEntry>& entries)
 {
-    BYTE buffer[IPC_PIPE::BUFFER_SIZE]{};
-    IPC_RESP_DDS_USER_LIST* pList = reinterpret_cast<IPC_RESP_DDS_USER_LIST*>(buffer);
-
-    // Collapse multiple credentials of the same Windows user to one tile.
     // Every caller of this function funnels through here, so both the
-    // dds-node and vault-synthesis paths get one-tile-per-user for free.
-    const std::vector<StagedUserEntry> collapsed = CollapseByUser(entries);
+    // dds-node and vault-synthesis paths get one tile per person for free.
+    const size_t capacity = dds::UserListCapacity(
+        maxResponseBytes, sizeof(IPC_MESSAGE_HEADER), sizeof(IPC_RESP_DDS_USER_LIST),
+        sizeof(IPC_DDS_USER_ENTRY), IPC_MAX_USERS);
+    size_t dropped = 0;
+    const std::vector<StagedUserEntry> collapsed =
+        dds::PrepareUserList(entries, capacity, dropped);
+    if (dropped > 0)
+    {
+        FileLog::Writef("DdsListUsers: %zu person(s) get no logon tile: at most %zu fit\n",
+                        dropped, capacity);
+        static volatile LONG s_reported = 0; // the list is requested often
+        if (InterlockedExchange(&s_reported, 1) == 0)
+            CEventLogger::LogWarning(EVENT_ID::USER_LIST_TOO_LONG,
+                L"More people are enrolled on this PC than the logon screen can list. "
+                L"The others must sign in with their Windows password.");
+    }
 
-    const size_t maxUsers =
-        (sizeof(buffer) - sizeof(IPC_RESP_DDS_USER_LIST)) / sizeof(IPC_DDS_USER_ENTRY);
-    const UINT32 count = static_cast<UINT32>((std::min)(collapsed.size(), maxUsers));
+    const UINT32 count = static_cast<UINT32>(collapsed.size());
+    std::vector<BYTE> buffer(sizeof(IPC_RESP_DDS_USER_LIST) + count * sizeof(IPC_DDS_USER_ENTRY), 0);
+    IPC_RESP_DDS_USER_LIST* pList = reinterpret_cast<IPC_RESP_DDS_USER_LIST*>(buffer.data());
 
     pList->count = count;
     pList->status_code = statusCode;
@@ -2020,7 +1996,7 @@ BOOL SendDdsUserListResponse(
         wcsncpy_s(pList->status_text, statusText, _TRUNCATE);
 
     IPC_DDS_USER_ENTRY* pEntries = reinterpret_cast<IPC_DDS_USER_ENTRY*>(
-        buffer + sizeof(IPC_RESP_DDS_USER_LIST));
+        buffer.data() + sizeof(IPC_RESP_DDS_USER_LIST));
     for (UINT32 i = 0; i < count; ++i)
     {
         ZeroMemory(&pEntries[i], sizeof(IPC_DDS_USER_ENTRY));
@@ -2029,35 +2005,61 @@ BOOL SendDdsUserListResponse(
         wcsncpy_s(pEntries[i].credential_id, collapsed[i].credentialId.c_str(), _TRUNCATE);
     }
 
-    const DWORD totalSize =
-        sizeof(IPC_RESP_DDS_USER_LIST) + count * sizeof(IPC_DDS_USER_ENTRY);
     return pipeServer.SendResponse(
-        pClientCtx, IPC_MSG::DDS_USER_LIST, seqId, buffer, totalSize);
+        pClientCtx, IPC_MSG::DDS_USER_LIST, seqId,
+        buffer.data(), static_cast<DWORD>(buffer.size()));
 }
 
 } // namespace
 
+// Entries of the same person that may be used now. Empty when Windows recently
+// refused all of their stored passwords; `heldBack` is then the reason, the one
+// of the tile's own key first.
+std::vector<VaultEntry> CDdsAuthBridgeMain::UsableEntries(
+    _In_ const VaultEntry& tileEntry, _Out_ UINT32& heldBack)
+{
+    heldBack = HeldBackReason(CredentialIdText(tileEntry.credentialId), tileEntry.iv);
+    std::vector<VaultEntry> usable;
+    for (VaultEntry& e : m_vault.FindByUserSid(tileEntry.userSid))
+    {
+        const UINT32 reason = HeldBackReason(CredentialIdText(e.credentialId), e.iv);
+        if (reason == IPC_ERROR::SUCCESS)
+            usable.push_back(std::move(e));
+        else if (heldBack == IPC_ERROR::SUCCESS)
+            heldBack = reason;
+    }
+    return usable;
+}
+
 BOOL CDdsAuthBridgeMain::HandleDdsListUsers(
     _In_ IPC_CLIENT_CONTEXT* pClientCtx,
-    _In_ UINT32 seqId)
+    _In_ UINT32 seqId,
+    _In_reads_bytes_opt_(payloadLen) const BYTE* pPayload,
+    _In_ DWORD payloadLen)
 {
+    // Callers built before max_response_bytes read at most BUFFER_SIZE bytes.
+    DWORD maxResponseBytes = IPC_PIPE::BUFFER_SIZE;
+    if (pPayload != nullptr && payloadLen >= sizeof(IPC_REQ_DDS_LIST_USERS))
+    {
+        const DWORD wanted =
+            reinterpret_cast<const IPC_REQ_DDS_LIST_USERS*>(pPayload)->max_response_bytes;
+        maxResponseBytes = (std::min)(wanted, IPC_PIPE::RESPONSE_BUFFER_SIZE);
+    }
+
     // AD-09: refuse Entra-only / Unknown hosts up front with a status-bearing
     // empty DDS_USER_LIST so CP can show the §4.4 unsupported text. An empty
     // vector alone is ambiguous — the new status_code carries the intent.
     const dds::JoinState joinState = GetJoinState();
-    if (joinState == dds::JoinState::EntraOnlyJoined ||
-        joinState == dds::JoinState::Unknown)
+    const dds::FailureText hostRefusal = dds::HostRefusal(joinState);
+    if (hostRefusal.errorCode != IPC_ERROR::SUCCESS)
     {
         FileLog::Writef("DdsListUsers: refusing — JoinState=%ls\n",
                         dds::JoinStateName(joinState));
         // §4.4: same Unknown / Entra-only split as HandleDdsStartAuth.
         return SendDdsUserListResponse(
             m_pipeServer, pClientCtx, seqId,
-            IPC_ERROR::UNSUPPORTED_HOST,
-            (joinState == dds::JoinState::Unknown)
-                ? L"DDS could not classify this machine. Please retry after the DDS services have been able to detect the host state."
-                : L"DDS sign-in is not yet supported on Entra-joined machines.",
-            {});
+            hostRefusal.errorCode, UserText(hostRefusal.msg),
+            maxResponseBytes, {});
     }
 
     FileLog::Write("DdsListUsers: fetching from dds-node\n");
@@ -2066,13 +2068,18 @@ BOOL CDdsAuthBridgeMain::HandleDdsListUsers(
     // The vault is the source of truth for "this user can actually sign in
     // here". Refresh it once so the AD/Hybrid intersection (and the synthesized
     // fallback below) see any enrollments the tray agent just added.
-    m_vault.Load();
-    const auto& vaultEntries = m_vault.GetEntries();
+    if (m_vault.Load())
+        m_vault.PublishAccounts();
+    else
+        FileLog::Write("DdsListUsers: vault not readable now, using the last copy\n");
+    // The PC may have joined or left its domain since this service started.
+    dds::PublishProvisioned(dds::DomainFileVisible());
+    const std::vector<VaultEntry> vaultEntries = m_vault.GetEntries();
 
     if (!result.success)
     {
-        FileLog::Writef("DdsListUsers: dds-node request failed: %s\n",
-                        result.errorMessage.c_str());
+        FileLog::Writef("DdsListUsers: dds-node request failed: HTTP %u '%s'\n",
+                        result.httpStatus, result.errorCode.c_str());
 
         // AD-09: the legacy fallback called HandleListUsers, which returned
         // IPC_MSG::USER_LIST — the DDS CP rejects that message type. Synthesize
@@ -2086,9 +2093,8 @@ BOOL CDdsAuthBridgeMain::HandleDdsListUsers(
             StagedUserEntry e;
             e.subjectUrn   = v.userSid;
             e.displayName  = v.displayName.empty() ? v.userSid : v.displayName;
-            std::string b64 = Base64UrlEncode(v.credentialId.data(), v.credentialId.size());
-            std::wstring b64w(b64.begin(), b64.end());
-            e.credentialId = std::move(b64w);
+            e.credentialId = CredentialIdText(v.credentialId);
+            e.vaulted      = true;
             synthesized.push_back(std::move(e));
         }
 
@@ -2096,7 +2102,7 @@ BOOL CDdsAuthBridgeMain::HandleDdsListUsers(
                         synthesized.size());
         return SendDdsUserListResponse(
             m_pipeServer, pClientCtx, seqId,
-            IPC_ERROR::SUCCESS, L"", synthesized);
+            IPC_ERROR::SUCCESS, L"", maxResponseBytes, synthesized);
     }
 
     // AD-09: on AD/Hybrid hosts, intersect the dds-node user list with the
@@ -2104,53 +2110,31 @@ BOOL CDdsAuthBridgeMain::HandleDdsListUsers(
     // machine cannot complete a sign-in here — surfacing them produces
     // tiles that always fail with PRE_ENROLLMENT_REQUIRED. Workgroup hosts
     // continue to see the full list (they can still claim).
-    const bool intersectWithVault =
-        (joinState == dds::JoinState::AdJoined ||
-         joinState == dds::JoinState::HybridJoined);
-
     std::vector<StagedUserEntry> staged;
     staged.reserve(result.users.size());
     for (const auto& u : result.users)
     {
-        if (intersectWithVault)
-        {
-            std::vector<uint8_t> credIdBytes = Base64UrlDecode(u.credentialId);
-            if (credIdBytes.empty() || m_vault.FindByCredentialId(credIdBytes) == nullptr)
-            {
-                continue;
-            }
-        }
-
         StagedUserEntry e;
-        // Convert UTF-8 → UTF-16 with explicit length so the wide buffer is
-        // correctly sized; the existing helper `wcsncpy_s` truncates on
-        // overflow.
-        wchar_t wbuf[IPC_MAX_URN_LEN]{};
-        MultiByteToWideChar(CP_UTF8, 0, u.subjectUrn.c_str(), -1,
-                            wbuf, _countof(wbuf));
-        e.subjectUrn = wbuf;
+        const std::vector<uint8_t> credIdBytes = Base64UrlDecode(u.credentialId);
+        e.vaulted = !credIdBytes.empty() && m_vault.FindByCredentialId(credIdBytes).has_value();
+        e.vouched = u.vouched;
+        if (!dds::KeepOnThisHost(joinState, e.vaulted))
+            continue;
 
-        wchar_t dbuf[IPC_MAX_DISPLAY_NAME_LEN]{};
-        MultiByteToWideChar(CP_UTF8, 0, u.displayName.c_str(), -1,
-                            dbuf, _countof(dbuf));
-        e.displayName = dbuf;
-
-        wchar_t cbuf[IPC_MAX_CREDENTIAL_ID_LEN]{};
-        MultiByteToWideChar(CP_UTF8, 0, u.credentialId.c_str(), -1,
-                            cbuf, _countof(cbuf));
-        e.credentialId = cbuf;
-
+        e.subjectUrn   = dds::WidenUtf8(u.subjectUrn);
+        e.displayName  = dds::WidenUtf8(u.displayName);
+        e.credentialId = dds::WidenUtf8(u.credentialId);
         staged.push_back(std::move(e));
     }
 
     FileLog::Writef("DdsListUsers: returning %zu user(s) from dds-node "
-                    "(intersect=%d, joinState=%ls)\n",
-                    staged.size(), intersectWithVault ? 1 : 0,
+                    "(joinState=%ls)\n",
+                    staged.size(),
                     dds::JoinStateName(joinState));
 
     return SendDdsUserListResponse(
         m_pipeServer, pClientCtx, seqId,
-        IPC_ERROR::SUCCESS, L"", staged);
+        IPC_ERROR::SUCCESS, L"", maxResponseBytes, staged);
 }
 
 // ============================================================================
@@ -2177,7 +2161,7 @@ BOOL CDdsAuthBridgeMain::HandleListUsers(
     _In_ IPC_CLIENT_CONTEXT* pClientCtx,
     _In_ UINT32 seqId)
 {
-    const auto& entries = m_vault.GetEntries();
+    const std::vector<VaultEntry> entries = m_vault.GetEntries();
 
     // Build response: header + N user entries
     BYTE buffer[IPC_PIPE::BUFFER_SIZE];
@@ -2219,7 +2203,13 @@ BOOL CDdsAuthBridgeMain::HandleCancelAuth(
 {
     EnterCriticalSection(&m_csAuth);
 
-    if (m_activeAuth.hThread != NULL)
+    // Only the connection that started the sign-in may cancel it, and only the
+    // sign-in it means: a late cancel must not hit the next attempt.
+    // targetSeqId 0 means "whatever is running", as older callers send it.
+    if (m_activeAuth.hThread != NULL &&
+        pClientCtx == m_activeAuth.pClientCtx &&
+        pClientCtx->clientId == m_activeAuth.clientId &&
+        (pReq->targetSeqId == 0 || pReq->targetSeqId == m_activeAuth.seqId))
     {
         m_activeAuth.cancelled = TRUE;
         // Wake the worker immediately — without this, the worker stays
@@ -2235,7 +2225,7 @@ BOOL CDdsAuthBridgeMain::HandleCancelAuth(
     }
     else
     {
-        FileLog::Write("CancelAuth: no active auth to cancel\n");
+        FileLog::Write("CancelAuth: no matching auth to cancel\n");
     }
 
     LeaveCriticalSection(&m_csAuth);
@@ -2243,7 +2233,7 @@ BOOL CDdsAuthBridgeMain::HandleCancelAuth(
     // Send acknowledgment
     IPC_RESP_AUTH_ERROR resp = {};
     resp.errorCode = IPC_ERROR::AUTH_CANCELLED;
-    wcscpy_s(resp.message, L"Authentication cancelled");
+    wcscpy_s(resp.message, UserText(UserMsg::Cancelled));
     return m_pipeServer.SendResponse(pClientCtx, IPC_MSG::AUTH_ERROR, seqId,
         reinterpret_cast<const BYTE*>(&resp), sizeof(resp));
 }
@@ -2271,13 +2261,14 @@ BOOL CDdsAuthBridgeMain::HandleUnenrollUser(
     _In_ const IPC_REQ_UNENROLL_USER* pReq)
 {
     std::wstring sid(pReq->sid);
-    bool removed = m_vault.UnenrollUser(sid);
+    // Load first: saving an old copy would drop what the tray just added.
+    const bool removed = m_vault.Load() && m_vault.UnenrollUser(sid);
 
     IPC_RESP_ENROLL_RESULT result = {};
     result.success = removed ? TRUE : FALSE;
     wcscpy_s(result.message, removed
         ? L"Enrollment removed successfully."
-        : L"No enrollment found for this user.");
+        : UserText(UserMsg::SignInDataNotSaved));
 
     return m_pipeServer.SendResponse(pClientCtx, IPC_MSG::ENROLL_RESULT, seqId,
         reinterpret_cast<const BYTE*>(&result), sizeof(result));

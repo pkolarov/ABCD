@@ -6,16 +6,16 @@ Node identity (`node_key.bin`) and libp2p keypair (`p2p_key.bin`)
 sit at rest under `data_dir`. Without `DDS_NODE_PASSPHRASE`, both files
 are plaintext (mode 0600 root) — see
 [`identity_store.rs`](../dds-node/src/identity_store.rs) and
-[`p2p_identity.rs`](../dds-node/src/p2p_identity.rs). The macOS bootstrap
-deliberately leaves them plaintext
-([`dds-bootstrap-domain.sh:95`](../platform/macos/packaging/dds-bootstrap-domain.sh)
+[`p2p_identity.rs`](../dds-node/src/p2p_identity.rs). The macOS and Linux
+bootstrap scripts deliberately leave them plaintext on the first machine
+([`dds-bootstrap-domain.sh`](../platform/macos/packaging/dds-bootstrap-domain.sh)
 sets `DDS_NODE_PASSPHRASE=""`) because the LaunchDaemon needs to start
 unattended at boot — there's no admin around to type a passphrase or
 touch a FIDO2 key.
 
 The architectural intent is to bind the wrap key to OS-resident hardware
 storage. The TODO at
-[`service.rs:2718`](../dds-node/src/service.rs) (security review M-22)
+[`service.rs`](../dds-node/src/service.rs) (security review M-22)
 captures this:
 
 > bind the wrap key to OS-bound storage (DPAPI on Windows, Keychain on
@@ -59,7 +59,7 @@ on the live host — that's a separate problem (M-22, key-resident-in-TPM).
   unseal. So no service-dependency ordering is needed.
 - **Service hook**:
   - **OpenRC**: `/etc/conf.d/dds-node` (sourced before `start_pre` and
-    `start-stop-daemon`) calls `dds-tpm-unseal` and exports
+    `supervise-daemon`) calls `dds-tpm-unseal` and exports
     `DDS_NODE_PASSPHRASE`.
   - **systemd**: `ExecStartPre=` runs `dds-tpm-unseal --env-file
     /run/dds/passphrase.env`; `EnvironmentFile=-/run/dds/passphrase.env`
@@ -76,7 +76,9 @@ hosts without a TPM still boot, just with plaintext node keys.
   `/Library/Keychains/System.keychain`. On Apple Silicon, the
   underlying wrap key is held in the SEP; on Intel Macs, the SEP isn't
   used here but the System Keychain master key is sealed against the
-  hardware via the per-machine `SystemKey` blob.
+  hardware via the per-machine `SystemKey` blob. The item has the service
+  `DDS Node Passphrase` and the account `dds-node`. Older versions used the
+  short hostname as the account; those items are still found.
 - **Tools**: `/usr/bin/security` (built-in).
 - **Boot timing**: `securityd` unlocks the System Keychain very early
   in boot using `/var/db/SystemKey` — well before any LaunchDaemon
@@ -93,7 +95,9 @@ hosts without a TPM still boot, just with plaintext node keys.
   existing keychain entry or seals a fresh one before writing
   `node_key.bin` / `p2p_key.bin`. End-user flow after `installer
   -pkg ...` is therefore exactly one command:
-  `sudo dds-node provision /path/to/provision.dds`. See
+  `sudo dds-node provision /path/to/provision.dds`. Only the packaged node in
+  the standard data folder does this; with another `--data-dir` set
+  `DDS_NODE_PASSPHRASE` yourself. See
   [`provision.rs::try_auto_seal_passphrase`](../dds-node/src/provision.rs).
 - **Helpers** (in
   [`platform/macos/packaging/helpers/`](../platform/macos/packaging/helpers/)):
@@ -162,21 +166,21 @@ seal step.
 ### Linux — explicit seal first
 
 ```sh
-# 1. Seal a passphrase under the TPM (PCR-policy choices belong to
-#    the operator — see SEALED-PASSPHRASE.md).
-pass="$(sudo /usr/local/sbin/dds-tpm-seal /var/lib/dds/node)"
+# Seal a new passphrase under the TPM and join with it. This also starts the
+# services and registers this machine. (PCR-policy choices belong to the
+# operator, see SEALED-PASSPHRASE.md.)
+sudo sh -c '
+  DDS_NODE_PASSPHRASE="$(/usr/local/sbin/dds-tpm-seal /var/lib/dds/node)" &&
+  export DDS_NODE_PASSPHRASE &&
+  exec /usr/bin/dds-node provision /path/to/provision.dds'
 
-# 2. Provision with the passphrase set.
-sudo env DDS_NODE_PASSPHRASE="$pass" \
-    dds-node provision <bundle.dds> --data-dir /var/lib/dds/node --no-start
-unset pass
-
-# 3. Start the service. OpenRC conf.d / systemd ExecStartPre= unseals
-#    at every start.
-sudo rc-service dds-node start          # OpenRC
-# or:
-sudo systemctl enable --now dds-node    # systemd
+# Only if it ends with "setup is NOT finished". It opens the sealed keys itself.
+sudo dds-node provision --resume
 ```
+
+The passphrase stays inside the root shell. As an argument of `sudo env` every
+user could read it in the list of processes, and sudo would write it into its log.
+OpenRC `conf.d` and systemd `ExecStartPre=` unseal it at every start.
 
 ### Windows — automatic (as of 2026-05-08)
 
@@ -185,7 +189,7 @@ before generating any node keys. The MSI service registration always
 passes `--unseal-passphrase-from %ProgramData%\DDS\node-passphrase.dpapi`.
 
 ```powershell
-sudo installer C:\path\to\DDS-Platform-Windows-X.Y.Z.msi
+msiexec /i DDS-<version>-x64.msi
 # Then run Bootstrap-DdsDomain.ps1 — sealed passphrase and encrypted
 # node identity are set up automatically as part of the script.
 ```
@@ -197,9 +201,11 @@ provisioned from a bundle rather than bootstrapped):
 # 1. Seal a passphrase.
 $env:DDS_NODE_PASSPHRASE = & dds-node.exe seal-passphrase
 # 2. Provision (keys land encrypted).
-& dds-node.exe provision C:\path\to\bundle.dds --data-dir C:\ProgramData\DDS\node
+& dds-node.exe provision --no-start C:\path\to\bundle.dds
 # 3. Clear the env var.
 Remove-Item Env:\DDS_NODE_PASSPHRASE
+# 4. Register this PC and start the services.
+& "C:\Program Files\DDS\bin\Enroll-DdsDevice.ps1"
 # Service unseals from %ProgramData%\DDS\node-passphrase.dpapi at each start.
 ```
 
@@ -229,7 +235,7 @@ var, and falls through if any precondition is missing.
 
 | Symptom | Likely cause | Recovery |
 |---|---|---|
-| Service starts but `WARN refusing to overwrite encrypted identity at … with plaintext` | Seal blobs missing/corrupt; sealed passphrase isn't reaching dds-node, but a previous run wrote encrypted blobs | Verify `/dev/tpm0` exists and helper works (`dds-tpm-unseal /var/lib/dds/node`); restore seal blobs from backup, or set `DDS_ALLOW_PLAINTEXT_DOWNGRADE=1` for one start to drop encryption |
+| Service starts but `WARN refusing to overwrite encrypted identity at … with plaintext` | Seal blobs missing/corrupt; sealed passphrase isn't reaching dds-node, but a previous run wrote encrypted blobs | Verify `/dev/tpm0` exists and helper works (`dds-tpm-unseal /var/lib/dds/node`); restore seal blobs from backup, or set `DDS_NODE_ALLOW_PLAINTEXT_DOWNGRADE=1` for one start to drop encryption |
 | `dds-tpm-unseal` exits 1 silently | TPM not present, tpm2-tools missing, or seal blobs absent | Falls through deliberately — node boots plaintext. If that's not the intent, install tpm2-tools and re-seal. |
 | Re-imaged host with same `data_dir` backup | TPM owner-hierarchy primary key is host-bound — sealed blobs from the old TPM won't unseal on the new one | Restore from a `dds-node` backup that includes plaintext keys (DR procedure), then re-seal on the new host |
 

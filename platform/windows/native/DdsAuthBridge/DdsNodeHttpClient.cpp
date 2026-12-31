@@ -4,7 +4,8 @@
 
 #include "DdsNodeHttpClient.h"
 #include "FileLog.h"
-#include <sstream>
+#include "../DdsCommon/JsonLite.h"
+#include "../DdsCommon/NodeAddress.h"
 #include <algorithm>
 #include <bcrypt.h>
 #include <wincrypt.h>
@@ -27,52 +28,22 @@ CDdsNodeHttpClient::~CDdsNodeHttpClient()
 
 void CDdsNodeHttpClient::SetBaseUrl(const std::string& baseUrl)
 {
-    // **H-7 step-2b (security review)**: recognise the `pipe:` scheme
-    // used by the Rust server's named-pipe listener. The Rust config
-    // accepts either a bare name (pipe:dds-api) or a fully-qualified
-    // pipe path (pipe:\\.\pipe\dds-api); we normalise both to a bare
-    // pipe name in m_pipeName because CreateFile below always
-    // prefixes \\.\pipe\ itself.
-    if (baseUrl.rfind("pipe:", 0) == 0)
+    // **H-7 step-2b (security review)**: ParseNodeAddress recognises the
+    // `pipe:` scheme used by the Rust server's named-pipe listener and
+    // normalises both accepted forms to a bare pipe name, because CreateFile
+    // below always prefixes \\.\pipe\ itself.
+    const dds::NodeAddress address = dds::ParseNodeAddress(baseUrl);
+    if (address.isPipe)
     {
-        std::string spec = baseUrl.substr(5);
-        // Strip leading `\\.\pipe\` if present.
-        const std::string kLocalPipePrefix = "\\\\.\\pipe\\";
-        if (spec.rfind(kLocalPipePrefix, 0) == 0)
-            spec = spec.substr(kLocalPipePrefix.size());
-        m_pipeName = Utf8ToWide(spec);
+        m_pipeName = Utf8ToWide(address.pipeName);
         m_transport = Transport::Pipe;
         return;
     }
 
     m_transport = Transport::Tcp;
     m_pipeName.clear();
-
-    // Parse "http://host:port" -- minimal parsing for localhost use.
-    // Expected forms: "http://127.0.0.1:5551", "http://localhost:5551"
-    std::string url = baseUrl;
-
-    // Strip scheme
-    size_t schemeEnd = url.find("://");
-    if (schemeEnd != std::string::npos)
-        url = url.substr(schemeEnd + 3);
-
-    // Strip trailing slash
-    while (!url.empty() && url.back() == '/')
-        url.pop_back();
-
-    // Split host:port
-    size_t colon = url.find(':');
-    if (colon != std::string::npos)
-    {
-        m_host = Utf8ToWide(url.substr(0, colon));
-        m_port = static_cast<INTERNET_PORT>(atoi(url.substr(colon + 1).c_str()));
-    }
-    else
-    {
-        m_host = Utf8ToWide(url);
-        m_port = 5551;
-    }
+    m_host = Utf8ToWide(address.host);
+    m_port = static_cast<INTERNET_PORT>(address.port);
 }
 
 void CDdsNodeHttpClient::SetPort(DWORD port)
@@ -300,6 +271,30 @@ bool CDdsNodeHttpClient::VerifyResponseMac(
     return true;
 }
 
+namespace
+{
+    // Turn a failed call into the sentence the person sees. The raw code goes
+    // to the log, where support needs it.
+    template <class Result>
+    void SetFailure(Result& result, dds::NodeCall call, dds::NodeLink link,
+                    DWORD httpStatus, const std::string& body)
+    {
+        dds::NodeFailure f;
+        f.call    = call;
+        f.link    = link;
+        f.status  = httpStatus;
+        f.code    = dds::JsonStringField(body, "error");
+        f.message = dds::JsonStringField(body, "message");
+
+        result.success      = false;
+        result.httpStatus   = httpStatus;
+        result.errorCode    = f.code;
+        result.errorMessage = dds::NarrowUtf8(dds::NodeFailureText(f));
+        FileLog::Writef("DdsNodeHttpClient: request failed: link=%d HTTP %lu error='%s'\n",
+                        static_cast<int>(link), httpStatus, f.code.c_str());
+    }
+}
+
 // ============================================================================
 // POST /v1/session/assert
 // ============================================================================
@@ -313,13 +308,13 @@ DdsAssertResult CDdsNodeHttpClient::PostSessionAssert(const std::string& asserti
                     assertionJson.size());
 
     std::string responseBody;
+    dds::NodeLink link = dds::NodeLink::Answered;
     DWORD httpStatus = SendRequest(L"POST", L"/v1/session/assert",
-                                   &assertionJson, responseBody);
+                                   &assertionJson, responseBody, link);
 
     if (httpStatus == 0)
     {
-        result.errorMessage = "Connection to dds-node failed (is it running?)";
-        FileLog::Write("DdsNodeHttpClient: POST /v1/session/assert -- connection failed\n");
+        SetFailure(result, dds::NodeCall::Assert, link, httpStatus, responseBody);
         return result;
     }
 
@@ -331,33 +326,11 @@ DdsAssertResult CDdsNodeHttpClient::PostSessionAssert(const std::string& asserti
         result.success = true;
         result.sessionId    = JsonGetString(responseBody, "session_id");
         result.tokenCborB64 = JsonGetString(responseBody, "token_cbor_b64");
-        // Parse expires_at as a number (the JSON helper only does strings,
-        // so extract the raw digits after the key).
-        result.expiresAt = 0;
-        {
-            std::string needle = "\"expires_at\"";
-            size_t pos = responseBody.find(needle);
-            if (pos != std::string::npos) {
-                pos += needle.size();
-                pos = responseBody.find(':', pos);
-                if (pos != std::string::npos) {
-                    pos++;
-                    while (pos < responseBody.size() && responseBody[pos] == ' ') pos++;
-                    result.expiresAt = strtoull(responseBody.c_str() + pos, nullptr, 10);
-                }
-            }
-        }
+        result.expiresAt    = JsonGetUint64(responseBody, "expires_at");
     }
     else
     {
-        result.success = false;
-        result.errorMessage = JsonGetString(responseBody, "error");
-        if (result.errorMessage.empty())
-        {
-            char buf[64];
-            sprintf_s(buf, "dds-node returned HTTP %lu", httpStatus);
-            result.errorMessage = buf;
-        }
+        SetFailure(result, dds::NodeCall::Assert, link, httpStatus, responseBody);
     }
 
     return result;
@@ -386,12 +359,12 @@ DdsEnrolledUsersResult CDdsNodeHttpClient::GetEnrolledUsers(const std::string& d
                     deviceUrn.c_str());
 
     std::string responseBody;
-    DWORD httpStatus = SendRequest(L"GET", path.c_str(), nullptr, responseBody);
+    dds::NodeLink link = dds::NodeLink::Answered;
+    DWORD httpStatus = SendRequest(L"GET", path.c_str(), nullptr, responseBody, link);
 
     if (httpStatus == 0)
     {
-        result.errorMessage = "Connection to dds-node failed (is it running?)";
-        FileLog::Write("DdsNodeHttpClient: GET /v1/enrolled-users -- connection failed\n");
+        SetFailure(result, dds::NodeCall::Query, link, httpStatus, responseBody);
         return result;
     }
 
@@ -410,20 +383,13 @@ DdsEnrolledUsersResult CDdsNodeHttpClient::GetEnrolledUsers(const std::string& d
             user.subjectUrn   = JsonGetString(obj, "subject_urn");
             user.displayName  = JsonGetString(obj, "display_name");
             user.credentialId = JsonGetString(obj, "credential_id");
-            user.subjectUrn   = JsonGetString(obj, "subject_urn");
-            user.vouched      = (obj.find("\"vouched\":true") != std::string::npos);
+            user.vouched      = JsonGetBool(obj, "vouched", false);
             result.users.push_back(std::move(user));
         }
     }
     else
     {
-        result.errorMessage = JsonGetString(responseBody, "error");
-        if (result.errorMessage.empty())
-        {
-            char buf[64];
-            sprintf_s(buf, "dds-node returned HTTP %lu", httpStatus);
-            result.errorMessage = buf;
-        }
+        SetFailure(result, dds::NodeCall::Query, link, httpStatus, responseBody);
     }
 
     return result;
@@ -442,12 +408,13 @@ DdsNodeInfoResult CDdsNodeHttpClient::GetNodeInfo()
     FileLog::Write("DdsNodeHttpClient: GET /v1/node/info\n");
 
     std::string responseBody;
-    DWORD httpStatus = SendRequest(L"GET", L"/v1/node/info", nullptr, responseBody);
+    dds::NodeLink link = dds::NodeLink::Answered;
+    DWORD httpStatus = SendRequest(L"GET", L"/v1/node/info", nullptr, responseBody, link);
+    result.link = link;
 
     if (httpStatus == 0)
     {
-        result.errorMessage = "Connection to dds-node failed (is it running?)";
-        FileLog::Write("DdsNodeHttpClient: GET /v1/node/info -- connection failed\n");
+        SetFailure(result, dds::NodeCall::Query, link, httpStatus, responseBody);
         return result;
     }
 
@@ -466,16 +433,18 @@ DdsNodeInfoResult CDdsNodeHttpClient::GetNodeInfo()
     }
     else
     {
-        result.errorMessage = JsonGetString(responseBody, "error");
-        if (result.errorMessage.empty())
-        {
-            char buf[64];
-            sprintf_s(buf, "dds-node returned HTTP %lu", httpStatus);
-            result.errorMessage = buf;
-        }
+        SetFailure(result, dds::NodeCall::Query, link, httpStatus, responseBody);
     }
 
     return result;
+}
+
+int CDdsNodeHttpClient::GetTrustedRootCount()
+{
+    std::string responseBody;
+    dds::NodeLink link = dds::NodeLink::Answered;
+    const DWORD httpStatus = SendRequest(L"GET", L"/v1/status", nullptr, responseBody, link);
+    return dds::TrustedRootCount(httpStatus, responseBody);
 }
 
 // ============================================================================
@@ -491,12 +460,13 @@ DdsEnrollResult CDdsNodeHttpClient::PostEnrollUser(const std::string& enrollJson
                     enrollJson.size());
 
     std::string responseBody;
+    dds::NodeLink link = dds::NodeLink::Answered;
     DWORD httpStatus = SendRequest(L"POST", L"/v1/enroll/user",
-                                   &enrollJson, responseBody);
+                                   &enrollJson, responseBody, link);
 
     if (httpStatus == 0)
     {
-        result.errorMessage = "Connection to dds-node failed (is it running?)";
+        SetFailure(result, dds::NodeCall::Enroll, link, httpStatus, responseBody);
         return result;
     }
 
@@ -510,13 +480,7 @@ DdsEnrollResult CDdsNodeHttpClient::PostEnrollUser(const std::string& enrollJson
     }
     else
     {
-        result.errorMessage = JsonGetString(responseBody, "error");
-        if (result.errorMessage.empty())
-        {
-            char buf[64];
-            sprintf_s(buf, "dds-node returned HTTP %lu", httpStatus);
-            result.errorMessage = buf;
-        }
+        SetFailure(result, dds::NodeCall::Enroll, link, httpStatus, responseBody);
     }
 
     return result;
@@ -526,25 +490,27 @@ DdsEnrollResult CDdsNodeHttpClient::PostEnrollUser(const std::string& enrollJson
 // POST /v1/admin/setup
 // ============================================================================
 
-DdsAdminSetupResult CDdsNodeHttpClient::PostAdminSetup(const std::string& setupJson)
+DdsAdminSetupResult CDdsNodeHttpClient::PostAdminSetup(const std::string& setupJson,
+                                                      bool anotherAdmin)
 {
     DdsAdminSetupResult result = {};
     result.success = false;
 
-    FileLog::Writef("DdsNodeHttpClient: POST /v1/admin/setup (bodyLen=%zu)\n",
-                    setupJson.size());
+    const wchar_t* path = anotherAdmin ? L"/v1/admin/request" : L"/v1/admin/setup";
+    FileLog::Writef("DdsNodeHttpClient: POST %ls (bodyLen=%zu)\n", path, setupJson.size());
 
     std::string responseBody;
-    DWORD httpStatus = SendRequest(L"POST", L"/v1/admin/setup",
-                                   &setupJson, responseBody);
+    dds::NodeLink link = dds::NodeLink::Answered;
+    DWORD httpStatus = SendRequest(L"POST", path,
+                                   &setupJson, responseBody, link);
 
     if (httpStatus == 0)
     {
-        result.errorMessage = "Connection to dds-node failed (is it running?)";
+        SetFailure(result, dds::NodeCall::AdminSetup, link, httpStatus, responseBody);
         return result;
     }
 
-    FileLog::Writef("DdsNodeHttpClient: POST /v1/admin/setup -> HTTP %lu\n", httpStatus);
+    FileLog::Writef("DdsNodeHttpClient: POST %ls -> HTTP %lu\n", path, httpStatus);
 
     if (httpStatus == 200)
     {
@@ -553,13 +519,7 @@ DdsAdminSetupResult CDdsNodeHttpClient::PostAdminSetup(const std::string& setupJ
     }
     else
     {
-        result.errorMessage = JsonGetString(responseBody, "error");
-        if (result.errorMessage.empty())
-        {
-            char buf[64];
-            sprintf_s(buf, "dds-node returned HTTP %lu", httpStatus);
-            result.errorMessage = buf;
-        }
+        SetFailure(result, dds::NodeCall::AdminSetup, link, httpStatus, responseBody);
     }
 
     return result;
@@ -578,12 +538,13 @@ DdsAdminVouchResult CDdsNodeHttpClient::PostAdminVouch(const std::string& vouchJ
                     vouchJson.size());
 
     std::string responseBody;
+    dds::NodeLink link = dds::NodeLink::Answered;
     DWORD httpStatus = SendRequest(L"POST", L"/v1/admin/vouch",
-                                   &vouchJson, responseBody);
+                                   &vouchJson, responseBody, link);
 
     if (httpStatus == 0)
     {
-        result.errorMessage = "Connection to dds-node failed (is it running?)";
+        SetFailure(result, dds::NodeCall::Vouch, link, httpStatus, responseBody);
         return result;
     }
 
@@ -598,13 +559,45 @@ DdsAdminVouchResult CDdsNodeHttpClient::PostAdminVouch(const std::string& vouchJ
     }
     else
     {
-        result.errorMessage = JsonGetString(responseBody, "error");
-        if (result.errorMessage.empty())
-        {
-            char buf[64];
-            sprintf_s(buf, "dds-node returned HTTP %lu", httpStatus);
-            result.errorMessage = buf;
-        }
+        SetFailure(result, dds::NodeCall::Vouch, link, httpStatus, responseBody);
+    }
+
+    return result;
+}
+
+// ============================================================================
+// POST /v1/admin/renew (an administrator's own registration, another year)
+// ============================================================================
+
+DdsAdminRenewResult CDdsNodeHttpClient::PostAdminRenew(const std::string& json)
+{
+    DdsAdminRenewResult result = {};
+    result.success = false;
+
+    FileLog::Writef("DdsNodeHttpClient: POST /v1/admin/renew (bodyLen=%zu)\n",
+                    json.size());
+
+    std::string responseBody;
+    dds::NodeLink link = dds::NodeLink::Answered;
+    DWORD httpStatus = SendRequest(L"POST", L"/v1/admin/renew",
+                                   &json, responseBody, link);
+
+    if (httpStatus == 0)
+    {
+        SetFailure(result, dds::NodeCall::Vouch, link, httpStatus, responseBody);
+        return result;
+    }
+
+    FileLog::Writef("DdsNodeHttpClient: POST /v1/admin/renew -> HTTP %lu\n", httpStatus);
+
+    if (httpStatus == 200)
+    {
+        result.success = true;
+        result.responseBody = responseBody;
+    }
+    else
+    {
+        SetFailure(result, dds::NodeCall::Vouch, link, httpStatus, responseBody);
     }
 
     return result;
@@ -623,12 +616,13 @@ DdsAdminRevokeVouchResult CDdsNodeHttpClient::PostAdminRevokeVouch(const std::st
                     json.size());
 
     std::string responseBody;
+    dds::NodeLink link = dds::NodeLink::Answered;
     DWORD httpStatus = SendRequest(L"POST", L"/v1/admin/revoke-vouch",
-                                   &json, responseBody);
+                                   &json, responseBody, link);
 
     if (httpStatus == 0)
     {
-        result.errorMessage = "Connection to dds-node failed (is it running?)";
+        SetFailure(result, dds::NodeCall::RevokeVouch, link, httpStatus, responseBody);
         return result;
     }
 
@@ -641,13 +635,7 @@ DdsAdminRevokeVouchResult CDdsNodeHttpClient::PostAdminRevokeVouch(const std::st
     }
     else
     {
-        result.errorMessage = JsonGetString(responseBody, "error");
-        if (result.errorMessage.empty())
-        {
-            char buf[64];
-            sprintf_s(buf, "dds-node returned HTTP %lu", httpStatus);
-            result.errorMessage = buf;
-        }
+        SetFailure(result, dds::NodeCall::RevokeVouch, link, httpStatus, responseBody);
     }
 
     return result;
@@ -659,62 +647,40 @@ DdsAdminRevokeVouchResult CDdsNodeHttpClient::PostAdminRevokeVouch(const std::st
 
 DdsChallengeResult CDdsNodeHttpClient::GetSessionChallenge()
 {
-    FileLog::Write("DdsNodeHttpClient: GET /v1/session/challenge\n");
-    std::string responseBody;
-    DWORD httpStatus = SendRequest(L"GET", L"/v1/session/challenge", nullptr, responseBody);
-    if (httpStatus == 0)
-    {
-        DdsChallengeResult r = {};
-        r.errorMessage = "Connection to dds-node failed";
-        return r;
-    }
-    FileLog::Writef("DdsNodeHttpClient: GET /v1/session/challenge -> HTTP %lu\n", httpStatus);
-    return ParseChallengeResponse(httpStatus, responseBody);
+    return GetChallenge(L"/v1/session/challenge", dds::NodeCall::Challenge);
 }
 
 DdsChallengeResult CDdsNodeHttpClient::GetAdminChallenge()
 {
-    FileLog::Write("DdsNodeHttpClient: GET /v1/admin/challenge\n");
-    std::string responseBody;
-    DWORD httpStatus = SendRequest(L"GET", L"/v1/admin/challenge", nullptr, responseBody);
-    if (httpStatus == 0)
-    {
-        DdsChallengeResult r = {};
-        r.errorMessage = "Connection to dds-node failed";
-        return r;
-    }
-    FileLog::Writef("DdsNodeHttpClient: GET /v1/admin/challenge -> HTTP %lu\n", httpStatus);
-    return ParseChallengeResponse(httpStatus, responseBody);
+    // Not at the logon screen: the person is signed in already.
+    return GetChallenge(L"/v1/admin/challenge", dds::NodeCall::Query);
 }
 
-DdsChallengeResult CDdsNodeHttpClient::ParseChallengeResponse(DWORD httpStatus, const std::string& responseBody)
+DdsChallengeResult CDdsNodeHttpClient::GetChallenge(const wchar_t* path, dds::NodeCall call)
 {
     DdsChallengeResult result = {};
-    result.success = false;
+    std::string responseBody;
+    dds::NodeLink link = dds::NodeLink::Answered;
 
-    if (httpStatus == 200)
-    {
-        result.challengeId     = JsonGetString(responseBody, "challenge_id");
-        result.challengeB64url = JsonGetString(responseBody, "challenge_b64url");
-        result.expiresAt       = JsonGetUint64(responseBody, "expires_at");
+    FileLog::Writef("DdsNodeHttpClient: GET %ls\n", path);
+    const DWORD httpStatus = SendRequest(L"GET", path, nullptr, responseBody, link);
+    FileLog::Writef("DdsNodeHttpClient: GET %ls -> HTTP %lu\n", path, httpStatus);
 
-        if (result.challengeId.empty() || result.challengeB64url.empty())
-        {
-            result.errorMessage = "challenge response missing required fields";
-            return result;
-        }
-        result.success = true;
-    }
-    else
+    if (httpStatus != 200)
     {
-        result.errorMessage = JsonGetString(responseBody, "error");
-        if (result.errorMessage.empty())
-        {
-            char buf[64];
-            sprintf_s(buf, "dds-node returned HTTP %lu for challenge", httpStatus);
-            result.errorMessage = buf;
-        }
+        SetFailure(result, call, link, httpStatus, responseBody);
+        return result;
     }
+
+    result.challengeId     = JsonGetString(responseBody, "challenge_id");
+    result.challengeB64url = JsonGetString(responseBody, "challenge_b64url");
+    result.expiresAt       = JsonGetUint64(responseBody, "expires_at");
+    if (result.challengeId.empty() || result.challengeB64url.empty())
+    {
+        SetFailure(result, call, dds::NodeLink::NoAnswer, httpStatus, responseBody);
+        return result;
+    }
+    result.success = true;
     return result;
 }
 
@@ -731,12 +697,13 @@ DdsWindowsClaimResult CDdsNodeHttpClient::PostWindowsClaim(const std::string& cl
                     claimJson.size());
 
     std::string responseBody;
+    dds::NodeLink link = dds::NodeLink::Answered;
     DWORD httpStatus = SendRequest(L"POST", L"/v1/windows/claim-account",
-                                   &claimJson, responseBody);
+                                   &claimJson, responseBody, link);
 
     if (httpStatus == 0)
     {
-        result.errorMessage = "Connection to dds-node failed (is it running?)";
+        SetFailure(result, dds::NodeCall::Claim, link, httpStatus, responseBody);
         return result;
     }
 
@@ -761,13 +728,7 @@ DdsWindowsClaimResult CDdsNodeHttpClient::PostWindowsClaim(const std::string& cl
     }
     else
     {
-        result.errorMessage = JsonGetString(responseBody, "error");
-        if (result.errorMessage.empty())
-        {
-            char buf[64];
-            sprintf_s(buf, "dds-node returned HTTP %lu", httpStatus);
-            result.errorMessage = buf;
-        }
+        SetFailure(result, dds::NodeCall::Claim, link, httpStatus, responseBody);
     }
 
     return result;
@@ -782,18 +743,21 @@ DWORD CDdsNodeHttpClient::SendRequest(
     const wchar_t* verb,
     const wchar_t* path,
     const std::string* requestBody,
-    std::string& responseBody)
+    std::string& responseBody,
+    dds::NodeLink& link)
 {
+    link = dds::NodeLink::NoAnswer; // until the reply is complete and verified
     if (m_transport == Transport::Pipe)
-        return SendRequestPipe(verb, path, requestBody, responseBody);
-    return SendRequestWinHttp(verb, path, requestBody, responseBody);
+        return SendRequestPipe(verb, path, requestBody, responseBody, link);
+    return SendRequestWinHttp(verb, path, requestBody, responseBody, link);
 }
 
 DWORD CDdsNodeHttpClient::SendRequestWinHttp(
     const wchar_t* verb,
     const wchar_t* path,
     const std::string* requestBody,
-    std::string& responseBody)
+    std::string& responseBody,
+    dds::NodeLink& link)
 {
     responseBody.clear();
     DWORD httpStatus = 0;
@@ -858,7 +822,10 @@ DWORD CDdsNodeHttpClient::SendRequestWinHttp(
 
     if (!bResult)
     {
-        FileLog::Writef("DdsNodeHttpClient: WinHttpSendRequest failed: %lu\n", GetLastError());
+        const DWORD err = GetLastError();
+        if (err == ERROR_WINHTTP_CANNOT_CONNECT)
+            link = dds::NodeLink::NotRunning;
+        FileLog::Writef("DdsNodeHttpClient: WinHttpSendRequest failed: %lu\n", err);
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
@@ -962,6 +929,7 @@ DWORD CDdsNodeHttpClient::SendRequestWinHttp(
         return 0;
     }
 
+    link = dds::NodeLink::Answered;
     return httpStatus;
 }
 
@@ -1030,7 +998,8 @@ DWORD CDdsNodeHttpClient::SendRequestPipe(
     const wchar_t* verb,
     const wchar_t* path,
     const std::string* requestBody,
-    std::string& responseBody)
+    std::string& responseBody,
+    dds::NodeLink& link)
 {
     responseBody.clear();
 
@@ -1064,6 +1033,10 @@ DWORD CDdsNodeHttpClient::SendRequestPipe(
     // wait. The budget is deliberately short so a genuinely-down node does
     // not stall the logon screen — it falls back to the vault as before.
     const DWORD kConnectBudgetMs = 3000;
+    // Whoever serves the pipe may learn who calls, but not act as the caller:
+    // that is LocalSystem or an administrator, and while DdsNode is stopped any
+    // program can take the pipe name.
+    const DWORD kPipeFlags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
     const ULONGLONG connectStart = GetTickCount64();
     HANDLE hPipe = INVALID_HANDLE_VALUE;
     for (;;)
@@ -1074,7 +1047,7 @@ DWORD CDdsNodeHttpClient::SendRequestPipe(
             0,                      // no sharing
             nullptr,                // default security
             OPEN_EXISTING,
-            0,                      // default attributes
+            kPipeFlags,
             nullptr);
         if (hPipe != INVALID_HANDLE_VALUE)
             break;
@@ -1087,6 +1060,10 @@ DWORD CDdsNodeHttpClient::SendRequestPipe(
             FileLog::Writef(
                 "DdsNodeHttpClient: CreateFile(pipe) failed: %lu (waited %llu ms)\n",
                 err, elapsed);
+            if (err == ERROR_ACCESS_DENIED)
+                link = dds::NodeLink::AccessDenied;
+            else if (err == ERROR_FILE_NOT_FOUND)
+                link = dds::NodeLink::NotRunning;
             return 0;
         }
 
@@ -1263,233 +1240,37 @@ DWORD CDdsNodeHttpClient::SendRequestPipe(
         responseBody.clear();
         return 0;
     }
+    link = dds::NodeLink::Answered;
     return status;
 }
 
 // ============================================================================
-// Minimal JSON helpers
-//
-// These handle the simple flat-object JSON that dds-node returns.
-// No external JSON library dependency.
+// Minimal JSON helpers: see DdsCommon/JsonLite.h
 // ============================================================================
 
 std::string CDdsNodeHttpClient::JsonGetString(const std::string& json, const std::string& key)
 {
-    // Look for "key":"value" or "key": "value"
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos)
-        return "";
-
-    // Skip past key and colon
-    pos += needle.size();
-    pos = json.find(':', pos);
-    if (pos == std::string::npos)
-        return "";
-    pos++; // skip ':'
-
-    // Skip whitespace
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
-           json[pos] == '\r' || json[pos] == '\n'))
-        pos++;
-
-    if (pos >= json.size() || json[pos] != '"')
-        return "";
-
-    pos++; // skip opening quote
-
-    // Read until unescaped closing quote
-    std::string result;
-    while (pos < json.size() && json[pos] != '"')
-    {
-        if (json[pos] == '\\' && pos + 1 < json.size())
-        {
-            pos++; // skip backslash
-            switch (json[pos])
-            {
-            case '"':  result += '"';  break;
-            case '\\': result += '\\'; break;
-            case '/':  result += '/';  break;
-            case 'n':  result += '\n'; break;
-            case 'r':  result += '\r'; break;
-            case 't':  result += '\t'; break;
-            default:   result += json[pos]; break;
-            }
-        }
-        else
-        {
-            result += json[pos];
-        }
-        pos++;
-    }
-
-    return result;
+    return dds::JsonStringField(json, key);
 }
 
 uint64_t CDdsNodeHttpClient::JsonGetUint64(const std::string& json, const std::string& key)
 {
-    // Extract an unquoted numeric value for a given key, e.g. "expires_at":1712957100
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos)
-        return 0;
-
-    pos += needle.size();
-    pos = json.find(':', pos);
-    if (pos == std::string::npos)
-        return 0;
-    pos++; // skip ':'
-
-    // Skip whitespace
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
-           json[pos] == '\r' || json[pos] == '\n'))
-        pos++;
-
-    // Numeric value: read digits (no leading quote expected)
-    if (pos >= json.size() || json[pos] == '"')
-        return 0;
-
-    char* end = nullptr;
-    return std::strtoull(json.c_str() + pos, &end, 10);
+    return dds::JsonUint64Field(json, key);
 }
 
 bool CDdsNodeHttpClient::JsonGetBool(const std::string& json, const std::string& key, bool defaultVal)
 {
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos)
-        return defaultVal;
-
-    pos += needle.size();
-    pos = json.find(':', pos);
-    if (pos == std::string::npos)
-        return defaultVal;
-    pos++;
-
-    // Skip whitespace
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t'))
-        pos++;
-
-    if (pos + 4 <= json.size() && json.substr(pos, 4) == "true")
-        return true;
-    if (pos + 5 <= json.size() && json.substr(pos, 5) == "false")
-        return false;
-
-    return defaultVal;
+    return dds::JsonBoolField(json, key, defaultVal);
 }
 
 std::vector<std::string> CDdsNodeHttpClient::JsonGetObjectArray(const std::string& json, const std::string& key)
 {
-    std::vector<std::string> results;
-
-    // Find "key": [...]
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos)
-        return results;
-
-    pos += needle.size();
-    pos = json.find('[', pos);
-    if (pos == std::string::npos)
-        return results;
-    pos++; // skip '['
-
-    // Extract each {...} object
-    while (pos < json.size())
-    {
-        // Skip whitespace and commas
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
-               json[pos] == '\r' || json[pos] == '\n' || json[pos] == ','))
-            pos++;
-
-        if (pos >= json.size() || json[pos] == ']')
-            break;
-
-        if (json[pos] != '{')
-            break;
-
-        // Find matching closing brace (no nested objects expected)
-        size_t start = pos;
-        int depth = 0;
-        while (pos < json.size())
-        {
-            if (json[pos] == '{') depth++;
-            else if (json[pos] == '}') { depth--; if (depth == 0) { pos++; break; } }
-            else if (json[pos] == '"')
-            {
-                // Skip string content (handle escaped quotes)
-                pos++;
-                while (pos < json.size() && json[pos] != '"')
-                {
-                    if (json[pos] == '\\') pos++;
-                    pos++;
-                }
-            }
-            pos++;
-        }
-
-        results.push_back(json.substr(start, pos - start));
-    }
-
-    return results;
+    return dds::JsonObjectArrayField(json, key);
 }
 
 std::vector<std::string> CDdsNodeHttpClient::JsonGetStringArray(const std::string& json, const std::string& key)
 {
-    std::vector<std::string> results;
-
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos)
-        return results;
-
-    pos += needle.size();
-    pos = json.find('[', pos);
-    if (pos == std::string::npos)
-        return results;
-    pos++;
-
-    while (pos < json.size())
-    {
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
-               json[pos] == '\r' || json[pos] == '\n' || json[pos] == ','))
-            pos++;
-
-        if (pos >= json.size() || json[pos] == ']')
-            break;
-        if (json[pos] != '"')
-            break;
-
-        pos++;
-        std::string value;
-        while (pos < json.size() && json[pos] != '"')
-        {
-            if (json[pos] == '\\' && pos + 1 < json.size())
-            {
-                pos++;
-                switch (json[pos])
-                {
-                case '"':  value += '"';  break;
-                case '\\': value += '\\'; break;
-                case '/':  value += '/';  break;
-                case 'n':  value += '\n'; break;
-                case 'r':  value += '\r'; break;
-                case 't':  value += '\t'; break;
-                default:   value += json[pos]; break;
-                }
-            }
-            else
-            {
-                value += json[pos];
-            }
-            pos++;
-        }
-        results.push_back(std::move(value));
-        if (pos < json.size() && json[pos] == '"')
-            pos++;
-    }
-
-    return results;
+    return dds::JsonStringArrayField(json, key);
 }
 
 std::wstring CDdsNodeHttpClient::Utf8ToWide(const std::string& s)

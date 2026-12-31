@@ -75,6 +75,8 @@ attempt".
 | `enroll.user` | informational | `service.rs::enroll_user` | New user enrollment ceremony completed. |
 | `enroll.device` | informational | `service.rs::enroll_device` | New device enrolled. |
 | `admin.bootstrap` | **notice** | `service.rs::admin_setup` | Bootstrap admin established. Only emitted once per domain in steady state. A second occurrence is suspicious. |
+| `admin.renew` | **notice** | `service.rs::admin_renew` | An administrator renewed their registration with their own security key. Expected about once a year for each administrator. |
+| `admin.request` | **notice** | `service.rs::admin_request` | A key was registered for another administrator. It gives no power until an `admin.vouch` of purpose `dds:admin` names it; one that nobody expected is worth a look. |
 | `admin.vouch` | informational | `service.rs::admin_vouch` | An admin vouched another principal. |
 | `apply.applied` | informational | `service.rs::record_applied` | Agent reported a successful apply *without* a `kind` discriminator (legacy pre-2026-04-28 agents) **or** a kind that does not name a single document (`reconciliation`, `hoststate`). `Skipped` reports carry `reason="skipped"`. |
 | `apply.failed` | warning | same | Agent reported a failed apply under the same legacy / non-document conditions as `apply.applied`. `reason` carries the agent's error string. |
@@ -125,7 +127,7 @@ that have not built their own mapping yet, a sensible default is:
 |---|---|---|
 | `*.rejected` | 4 (medium) | warning (4) |
 | `apply.failed`, `policy.failed`, `software.failed` | 4 (medium) | warning (4) |
-| `revoke`, `burn`, `admin.bootstrap`, `admission.cert.revoked` | 3 (low-medium) | notice (5) |
+| `revoke`, `burn`, `admin.bootstrap`, `admin.renew`, `admin.request`, `admission.cert.revoked` | 3 (low-medium) | notice (5) |
 | everything else | 2 (low) | informational (6) |
 | any line with `sig_ok=false` | 8 (high) | alert (1) — override the action-based row |
 
@@ -145,11 +147,11 @@ CLI without a forwarder-side rewrite. Severity is derived from the
 ### CEF (ArcSight / Splunk)
 
 ```
-CEF:0|Anthropic|DDS|<dds-cli version>|<action>|<action>|<severity>| rt=<ts*1000> dvc=<node_urn> cs1Label=chainHash cs1=<chain_hash> cs2Label=prevHash cs2=<prev_hash> cs3Label=reason cs3=<reason> cs4Label=sigOk cs4=<sig_ok>
+CEF:0|Anthropic|DDS|<DDS release version>|<action>|<action>|<severity>| rt=<ts*1000> dvc=<node_urn> cs1Label=chainHash cs1=<chain_hash> cs2Label=prevHash cs2=<prev_hash> cs3Label=reason cs3=<reason> cs4Label=sigOk cs4=<sig_ok>
 ```
 
-The Device Version field is the `dds-cli` build (workspace-versioned
-in lockstep with `dds-node`). Bytes inside CEF extension values are
+The Device Version field is the DDS release version, the one that
+`dds --version` prints. Up to 1.8.4 it was always `0.1.0`. Bytes inside CEF extension values are
 escaped per the CEF specification (`\\`, `\=`, `\|`, `\n`); header
 fields (the action stem in `Signature` / `Name`, the version in
 `Device Version`) escape `\\`, `\|`, and `\n` only — `=` is reserved
@@ -175,7 +177,8 @@ their own PEN can substitute it with a single-line `sed` without
 breaking field parsing.
 
 PARAM-VALUE bytes are escaped per RFC 5424 §6.3.3: `\`, `]`, and `"`
-take a leading backslash. Other characters pass through.
+take a leading backslash. Line breaks are written as `\n` and `\r`, in syslog
+as in CEF, so one event is always one line. Other characters pass through.
 
 ## 7. Forwarder integration
 
@@ -187,9 +190,10 @@ See:
 - [fluent-bit.conf](fluent-bit.conf) — fluent-bit reference config
   (same shape).
 
-Both configs assume `dds-cli audit tail --follow-interval 5` so the
-forwarder restarts the tail process if it exits. Vector / fluent-bit
-own restart, backpressure, batching, and retry — DDS does not.
+The Vector config keeps `dds audit tail --follow-interval 5` running; the
+fluent-bit config runs `dds audit tail` every 5 seconds. Both use
+`--state-file`, so nothing is lost or sent twice. Vector / fluent-bit own
+backpressure, batching, and retry — DDS does not.
 
 ## 8. Verification posture
 

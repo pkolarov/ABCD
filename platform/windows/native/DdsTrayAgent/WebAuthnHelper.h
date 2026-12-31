@@ -9,6 +9,7 @@
 #include <vector>
 #include <string>
 #include <cstdint>
+#include "../DdsCommon/UserMessages.h"
 
 #pragma comment(lib, "webauthn.lib")
 
@@ -19,7 +20,8 @@ struct MakeCredentialResult
     std::vector<uint8_t>    credentialId;
     std::vector<uint8_t>    attestationObject;
     std::vector<uint8_t>    clientDataHash;     // SHA-256(clientDataJSON)
-    std::string             errorMessage;
+    dds::WebAuthnOutcome    outcome;            // what went wrong, or Ok
+    std::string             errorMessage;       // sentence for the person (UTF-8)
 };
 
 // Result of WebAuthNAuthenticatorGetAssertion
@@ -31,7 +33,15 @@ struct GetAssertionResult
     std::vector<uint8_t>    clientDataHash;     // SHA-256(clientDataJSON)
     std::vector<uint8_t>    credentialId;
     std::vector<uint8_t>    hmacSecretOutput;   // 32 bytes (when hmac-secret requested)
-    std::string             errorMessage;
+    dds::WebAuthnOutcome    outcome;            // what went wrong, or Ok
+    std::string             errorMessage;       // sentence for the person (UTF-8)
+};
+
+// One key to offer, with the salt its stored password was sealed under.
+struct HmacCredential
+{
+    std::vector<uint8_t>    credentialId;
+    std::vector<uint8_t>    salt;               // 32 bytes
 };
 
 class CWebAuthnHelper
@@ -60,8 +70,10 @@ public:
 
     // Get an assertion with hmac-secret output for password decryption.
     //
-    // credentialId:    The credential to use (from MakeCredential).
-    // salt:            32-byte salt for the hmac-secret extension.
+    // credentials:     The keys to offer; Windows uses the one that is plugged
+    //                  in. result.credentialId says which one it was.
+    // Fails when the key returns no hmac-secret output: without it nothing can
+    // be sealed.
     // challengeB64url: Server-issued base64url challenge nonce. When non-empty
     //                  this is used as the clientDataJSON challenge instead of
     //                  a locally generated random value. Pass "" for the legacy
@@ -69,8 +81,7 @@ public:
     static GetAssertionResult GetAssertionHmacSecret(
         HWND hwnd,
         const std::string& rpId,
-        const std::vector<uint8_t>& credentialId,
-        const std::vector<uint8_t>& salt,
+        const std::vector<HmacCredential>& credentials,
         const std::string& challengeB64url = ""
     );
 
@@ -86,6 +97,6 @@ public:
     );
 
 private:
-    // Format a HRESULT / WebAuthn error into a readable string.
+    // The sentence for a failed call. The number itself only goes to the log.
     static std::string FormatWebAuthnError(HRESULT hr);
 };

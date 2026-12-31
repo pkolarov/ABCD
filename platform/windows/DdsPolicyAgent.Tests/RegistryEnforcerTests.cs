@@ -62,6 +62,48 @@ public class RegistryEnforcerTests
         Assert.Equal(["a", "b", "c"], val);
     }
 
+    [Theory]
+    [InlineData("[0,1,127,128,255]")] // the form the node sends
+    [InlineData("\"AAF/gP8=\"")]
+    public async Task Set_binary_creates_value(string bytes)
+    {
+        var dir = Parse($$$"""
+        [{"hive":"LocalMachine","key":"SOFTWARE\\Policies\\B","name":"Bytes","value":{"Binary":{{{bytes}}}},"action":"Set"}]
+        """);
+        var r = await _enforcer.ApplyAsync(dir, EnforcementMode.Enforce);
+        Assert.Null(r.Error);
+        Assert.Equal(new byte[] { 0, 1, 127, 128, 255 }, _ops.Peek("LocalMachine", @"SOFTWARE\Policies\B", "Bytes"));
+    }
+
+    [Theory]
+    [InlineData("[0,256]")]
+    [InlineData("[\"a\"]")]
+    [InlineData("\"not base64!\"")]
+    [InlineData("null")]
+    [InlineData("{}")]
+    public async Task Wrong_binary_names_the_value_and_the_form(string bytes)
+    {
+        var dir = Parse($$$"""
+        [{"hive":"LocalMachine","key":"SOFTWARE\\Policies\\B","name":"Bytes","value":{"Binary":{{{bytes}}}},"action":"Set"}]
+        """);
+        var r = await _enforcer.ApplyAsync(dir, EnforcementMode.Enforce);
+        Assert.Equal(EnforcementStatus.Failed, r.Status);
+        Assert.Equal(
+            @"Registry value SOFTWARE\Policies\B\Bytes: Binary must be a list of byte values (0-255).", r.Error);
+        Assert.Equal(0, _ops.Count);
+    }
+
+    [Fact]
+    public void Numbers_with_the_highest_bit_are_given_to_Windows_as_signed()
+    {
+        Assert.Equal(-1, RegistryEnforcer.ToRegistryObject(uint.MaxValue));
+        Assert.Equal(3, RegistryEnforcer.ToRegistryObject(3u));
+        Assert.Equal(-1L, RegistryEnforcer.ToRegistryObject(ulong.MaxValue));
+        Assert.Equal("text", RegistryEnforcer.ToRegistryObject("text"));
+        // Read back, it is the same number again: no rewrite every poll.
+        Assert.True(RegistryEnforcer.RegistryValuesEqual(-1, uint.MaxValue));
+    }
+
     [Fact]
     public async Task Set_is_idempotent_when_value_unchanged()
     {

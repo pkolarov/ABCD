@@ -40,6 +40,15 @@ public sealed class RegistryEnforcerIntegrationTests : IDisposable
     }
 
     [SkippableFact]
+    public void Hkcu_SetValue_Highest_Dword_RoundTrips()
+    {
+        SkipIfNotWindows();
+        var subKey = HkcuKey("DwordMax");
+        _ops.SetValue("CurrentUser", subKey, "TestVal", uint.MaxValue, RegValueKind.Dword);
+        Assert.Equal(-1, _ops.GetValue("CurrentUser", subKey, "TestVal"));
+    }
+
+    [SkippableFact]
     public void Hkcu_SetValue_String_RoundTrips()
     {
         SkipIfNotWindows();
@@ -55,12 +64,8 @@ public sealed class RegistryEnforcerIntegrationTests : IDisposable
         SkipIfNotWindows();
         var subKey = HkcuKey("ExpandString");
         _ops.SetValue("CurrentUser", subKey, "TestVal", @"%SystemRoot%\System32", RegValueKind.ExpandString);
-        // Registry.GetValue with RegistryValueOptions.DoNotExpandEnvironmentNames
-        // is not exposed through our interface, so the returned value may be
-        // expanded. Just verify it's non-null and contains System32.
-        var read = _ops.GetValue("CurrentUser", subKey, "TestVal") as string;
-        Assert.NotNull(read);
-        Assert.Contains("System32", read);
+        // Read back as stored, so an unchanged policy value compares as equal.
+        Assert.Equal(@"%SystemRoot%\System32", _ops.GetValue("CurrentUser", subKey, "TestVal"));
     }
 
     [SkippableFact]
@@ -118,6 +123,23 @@ public sealed class RegistryEnforcerIntegrationTests : IDisposable
 
         _ops.DeleteKey("CurrentUser", subKey);
         Assert.False(_ops.KeyExists("CurrentUser", subKey));
+    }
+
+    [SkippableFact]
+    public void Hkcu_DeleteKey_Keeps_A_Key_With_Subkeys_And_DeleteValue_Takes_The_Default_Value()
+    {
+        SkipIfNotWindows();
+        var subKey = HkcuKey("DelParent");
+        _ops.SetValue("CurrentUser", subKey, null, "dds", RegValueKind.String);
+        _ops.SetValue("CurrentUser", subKey + @"\Child", "X", "v", RegValueKind.String);
+
+        _ops.DeleteKey("CurrentUser", subKey);
+        Assert.Equal("dds", _ops.GetValue("CurrentUser", subKey, string.Empty));
+
+        _ops.DeleteValue("CurrentUser", subKey, string.Empty);
+        Assert.Null(_ops.GetValue("CurrentUser", subKey, null));
+        Assert.Empty(_ops.GetValueNames("CurrentUser", subKey));
+        Assert.Equal(["Child"], _ops.GetSubKeyNames("CurrentUser", subKey));
     }
 
     [SkippableFact]

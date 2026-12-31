@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 using System.Text.Json;
+using DDS.PolicyAgent.State;
 using Microsoft.Extensions.Logging;
 
 namespace DDS.PolicyAgent.Enforcers;
@@ -27,7 +28,8 @@ public sealed class PasswordPolicyEnforcer : IEnforcer
     }
 
     public Task<EnforcementOutcome> ApplyAsync(
-        JsonElement directive, EnforcementMode mode, CancellationToken ct = default)
+        JsonElement directive, EnforcementMode mode, IManagedInventory inventory,
+        CancellationToken ct = default)
     {
         if (directive.ValueKind != JsonValueKind.Object)
             return Task.FromResult(new EnforcementOutcome(EnforcementStatus.Skipped));
@@ -58,6 +60,10 @@ public sealed class PasswordPolicyEnforcer : IEnforcer
         ApplyKnob(directive, "lockout_duration_minutes", current.LockoutDurationMinutes,
             v => _ops.SetLockoutDurationMinutes(v), mode, changes, ref firstError, ref overallStatus);
 
+        if (mode == EnforcementMode.Enforce
+            && changes.Any(c => !c.StartsWith("FAILED:", StringComparison.Ordinal)))
+            inventory.AddManagedItem(ManagedCategory.PasswordPolicy, ManagedCategory.PasswordPolicyItem);
+
         if (changes.Count == 0)
         {
             _log.LogDebug("PasswordPolicy: all knobs at desired state — no changes");
@@ -75,22 +81,22 @@ public sealed class PasswordPolicyEnforcer : IEnforcer
         if (!directive.TryGetProperty(name, out var prop) || prop.ValueKind == JsonValueKind.Null)
             return;
 
-        var desired = prop.GetUInt32();
-        if (currentValue.HasValue && currentValue.Value == desired)
-        {
-            _log.LogDebug("PasswordPolicy: {Name} already {Value}", name, desired);
-            return;
-        }
-
-        if (mode == EnforcementMode.Audit)
-        {
-            changes.Add($"[AUDIT] {name}: {currentValue} -> {desired}");
-            _log.LogInformation("[AUDIT] PasswordPolicy: would set {Name} = {Value}", name, desired);
-            return;
-        }
-
         try
         {
+            var desired = prop.GetUInt32();
+            if (currentValue.HasValue && currentValue.Value == desired)
+            {
+                _log.LogDebug("PasswordPolicy: {Name} already {Value}", name, desired);
+                return;
+            }
+
+            if (mode == EnforcementMode.Audit)
+            {
+                changes.Add($"[AUDIT] {name}: {currentValue} -> {desired}");
+                _log.LogInformation("[AUDIT] PasswordPolicy: would set {Name} = {Value}", name, desired);
+                return;
+            }
+
             setter(desired);
             changes.Add($"{name}: {currentValue} -> {desired}");
             _log.LogInformation("PasswordPolicy: set {Name} = {Value}", name, desired);
@@ -112,22 +118,22 @@ public sealed class PasswordPolicyEnforcer : IEnforcer
         if (!directive.TryGetProperty(name, out var prop) || prop.ValueKind == JsonValueKind.Null)
             return;
 
-        var desired = prop.GetBoolean();
-        if (currentValue.HasValue && currentValue.Value == desired)
-        {
-            _log.LogDebug("PasswordPolicy: {Name} already {Value}", name, desired);
-            return;
-        }
-
-        if (mode == EnforcementMode.Audit)
-        {
-            changes.Add($"[AUDIT] {name}: {currentValue} -> {desired}");
-            _log.LogInformation("[AUDIT] PasswordPolicy: would set {Name} = {Value}", name, desired);
-            return;
-        }
-
         try
         {
+            var desired = prop.GetBoolean();
+            if (currentValue.HasValue && currentValue.Value == desired)
+            {
+                _log.LogDebug("PasswordPolicy: {Name} already {Value}", name, desired);
+                return;
+            }
+
+            if (mode == EnforcementMode.Audit)
+            {
+                changes.Add($"[AUDIT] {name}: {currentValue} -> {desired}");
+                _log.LogInformation("[AUDIT] PasswordPolicy: would set {Name} = {Value}", name, desired);
+                return;
+            }
+
             setter(desired);
             changes.Add($"{name}: {currentValue} -> {desired}");
             _log.LogInformation("PasswordPolicy: set {Name} = {Value}", name, desired);

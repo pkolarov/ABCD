@@ -51,6 +51,7 @@ Important local artifacts created during the run:
 - `bootstrap-peer.txt`
 - `domain/domain.toml`
 - `domain/admission-<machine>.cbor`
+- `publisher-seed.hex` (machine A) and the publisher URN
 - `dds.toml`
 - `packages/com.dds.e2e.marker.pkg`
 - `manifest.json`
@@ -77,6 +78,23 @@ dotnet build platform/macos/DdsPolicyAgent/DdsPolicyAgent.MacOS.csproj -c Debug
 
 If either build fails, stop here. Do not attempt the e2e run with mixed or partial binaries.
 
+Before you take two Macs, run the node part of this runbook on one Mac. It uses loopback only and needs no `sudo`:
+
+```bash
+platform/macos/e2e/two-nodes-test.sh
+```
+
+It must end with `PASS`.
+
+A second admin on a second Mac (made there, promoted, demoted) and a domain that goes on with its backup have their own test. It also needs no `sudo`, and no security key:
+
+```bash
+cargo build --release -p dds-node -p dds-cli
+platform/macos/e2e/two-admins-test.sh
+```
+
+It must end with `OK (macos)`.
+
 ## Files And Scripts Used By This Run
 
 Scripts under `platform/macos/e2e/`:
@@ -91,6 +109,8 @@ Scripts under `platform/macos/e2e/`:
 - `collect-summary.sh`
 - `compare-summaries.sh`
 - `cleanup-machine.sh`
+- `two-nodes-test.sh` (the node part of this runbook on one Mac)
+- `two-admins-test.sh` (a second admin on a second Mac, on one Mac)
 
 Rust helper binary:
 
@@ -155,6 +175,16 @@ ls -l /tmp/dds-macos-e2e/domain/domain.toml
 ls -l /tmp/dds-macos-e2e/domain/domain_key.bin
 ```
 
+Also create the identity that will publish the test policy:
+
+```bash
+target/debug/dds-macos-e2e gen-publisher-seed \
+  --out /tmp/dds-macos-e2e/publisher-seed.hex \
+  | awk '/^urn:/ { print $2 }' | tee /tmp/dds-macos-e2e/publisher-urn.txt
+```
+
+Both nodes must trust this URN (steps 6 and 7). A node that does not trust the publisher drops the test policy.
+
 ## Step 4: Admit Both Node Identities
 
 First admit machine A from machine A:
@@ -186,7 +216,7 @@ At this point machine A should have:
 
 ## Step 5: Copy Domain Files To Machine B
 
-From machine A, copy the domain file and machine B's admission file:
+From machine A, copy the domain file, machine B's admission file and the publisher URN:
 
 ```bash
 scp /tmp/dds-macos-e2e/domain/domain.toml \
@@ -194,6 +224,9 @@ scp /tmp/dds-macos-e2e/domain/domain.toml \
 
 scp /tmp/dds-macos-e2e/domain/admission-mac-b.cbor \
     mac-b:/tmp/dds-macos-e2e/admission-mac-b.cbor
+
+scp /tmp/dds-macos-e2e/publisher-urn.txt \
+    mac-b:/tmp/dds-macos-e2e/publisher-urn.txt
 ```
 
 Machine A can continue using:
@@ -214,6 +247,7 @@ Run on machine A:
 platform/macos/e2e/write-node-config.sh \
   --domain-file /tmp/dds-macos-e2e/domain/domain.toml \
   --admission-file /tmp/dds-macos-e2e/domain/admission-mac-a.cbor \
+  --trusted-root "$(cat /tmp/dds-macos-e2e/publisher-urn.txt)" \
   --listen-port 4001 \
   --api-port 5551 \
   --bootstrap-peer "$(ssh mac-b 'cat /tmp/dds-macos-e2e/bootstrap-peer.txt')"
@@ -233,6 +267,7 @@ Run on machine B:
 platform/macos/e2e/write-node-config.sh \
   --domain-file /tmp/dds-macos-e2e/domain.toml \
   --admission-file /tmp/dds-macos-e2e/admission-mac-b.cbor \
+  --trusted-root "$(cat /tmp/dds-macos-e2e/publisher-urn.txt)" \
   --listen-port 4001 \
   --api-port 5551 \
   --bootstrap-peer "$(ssh mac-a 'cat /tmp/dds-macos-e2e/bootstrap-peer.txt')"
@@ -322,6 +357,8 @@ ls -l /tmp/dds-macos-e2e/agent.env
 cat /tmp/dds-macos-e2e/device-urn.txt
 ```
 
+`agent.env` also holds the public key of the local node (`DdsPolicyAgent__PinnedNodePubkeyB64`). The agent does not start without it. If you create the node again, enroll again.
+
 Then start the macOS agent on machine A:
 
 ```bash
@@ -364,6 +401,8 @@ platform/macos/e2e/publish-fixture.sh \
   --bootstrap-peer "$(cat /tmp/dds-macos-e2e/bootstrap-peer.txt)"
 ```
 
+The script uses `/tmp/dds-macos-e2e/publisher-seed.hex` from step 3 and waits until the node on machine A has accepted the policy. If it prints `No node accepted the test policy. Check that trusted_roots contains the publisher URN.`, compare `trusted_roots` in `/tmp/dds-macos-e2e/dds.toml` with `publisher-urn.txt`, write the config again (step 6) and restart the node.
+
 This writes:
 
 - `/tmp/dds-macos-e2e/manifest.json`
@@ -381,8 +420,8 @@ Wait for at least one or two policy polling intervals after publishing. If you c
 
 If you want to inspect intermediate state before collecting summaries, look at:
 
-- `/tmp/dds-macos-e2e/applied-state.json`
-- `/tmp/dds-macos-e2e/launchd-state.json`
+- `/tmp/dds-macos-e2e/state/applied-state.json`
+- `/tmp/dds-macos-e2e/state/launchd-state.json`
 
 ## Step 15: Collect Machine A Summary
 
@@ -479,7 +518,7 @@ This attempts to:
 If the run does not converge, check these in order:
 
 - both nodes started and respond on `http://127.0.0.1:5551/v1/status`
-- each machine has the correct `dds.toml`
+- each machine has the correct `dds.toml`, and `trusted_roots` in it is the URN in `publisher-urn.txt`
 - each machine was admitted into the same DDS domain
 - machine A published the fixture after both agents were started
 - both machines have the same `.pkg` file and SHA-256 sidecar
@@ -489,10 +528,10 @@ Useful commands:
 
 ```bash
 curl -s http://127.0.0.1:5551/v1/status | jq
-cat /tmp/dds-macos-e2e/applied-state.json
-cat /tmp/dds-macos-e2e/launchd-state.json
+cat /tmp/dds-macos-e2e/state/applied-state.json
+cat /tmp/dds-macos-e2e/state/launchd-state.json
 pkgutil --pkg-info com.dds.e2e.marker
-plutil -p /tmp/dds-macos-e2e/preferences/com.dds.e2e.plist
+plutil -p /tmp/dds-macos-e2e/ManagedPreferences/com.dds.e2e.plist
 ```
 
 ## Safety Notes

@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using DDS.PolicyAgent.MacOS.Config;
 using DDS.PolicyAgent.MacOS.Runtime;
+using DDS.PolicyAgent.MacOS.State;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -28,7 +29,18 @@ public sealed class SoftwareInstaller : IEnforcer
     private readonly AgentConfig _config;
     private readonly IHttpClientFactory _httpClientFactory;
 
+    // Packages that are installed but whose post_install_script failed. The
+    // next attempt runs the script; "already installed" would hide that.
+    private readonly HashSet<string> _postInstallPending = new(StringComparer.Ordinal);
+
     public string Name => "Software";
+
+    /// <summary>
+    /// How long a download may send nothing. The time limit of HttpClient
+    /// ends with the headers; without this one, a server that goes quiet
+    /// would stop the whole agent for good.
+    /// </summary>
+    internal TimeSpan DownloadIdleTimeout { get; init; } = TimeSpan.FromMinutes(2);
 
     public SoftwareInstaller(
         ILogger<SoftwareInstaller> log,
@@ -45,6 +57,7 @@ public sealed class SoftwareInstaller : IEnforcer
     public async Task<EnforcementOutcome> ApplyAsync(
         JsonElement directive,
         EnforcementMode mode,
+        IManagedInventory inventory,
         CancellationToken ct = default)
     {
         var pkgId = directive.TryGetProperty("package_id", out var id)
@@ -69,7 +82,8 @@ public sealed class SoftwareInstaller : IEnforcer
 
         try
         {
-            var change = await ApplyOneAsync(directive, pkgId ?? "unknown", version ?? "?", action ?? "Install", ct)
+            var change = await ApplyOneAsync(
+                directive, pkgId ?? "unknown", version ?? "?", action ?? "Install", inventory, ct)
                 .ConfigureAwait(false);
             return new EnforcementOutcome(EnforcementStatus.Ok, null, [change]);
         }
@@ -88,11 +102,16 @@ public sealed class SoftwareInstaller : IEnforcer
         string packageId,
         string version,
         string action,
+        IManagedInventory inventory,
         CancellationToken ct)
     {
         // Uninstall is handled separately: no source/sha256/download needed.
         if (string.Equals(action, "Uninstall", StringComparison.OrdinalIgnoreCase))
-            return ApplyUninstall(directive, packageId, version);
+        {
+            var removed = ApplyUninstall(directive, packageId, version);
+            inventory.RemoveManagedItem(ManagedCategory.Software, packageId);
+            return removed;
+        }
 
         if (!directive.TryGetProperty("source", out var sourceValue) ||
             string.IsNullOrWhiteSpace(sourceValue.GetString()))
@@ -118,46 +137,67 @@ public sealed class SoftwareInstaller : IEnforcer
         var currentVersion = TryGetInstalledVersion(packageId);
         if (string.Equals(currentVersion, version, StringComparison.Ordinal))
         {
+            if (_postInstallPending.Contains(packageId))
+            {
+                RunPostInstallScript(directive, packageId);
+                return $"{action} {packageId} v{version}";
+            }
             return $"[NO-OP] {action} {packageId} v{version} (already installed)";
         }
 
         PrivilegeGuard.DemandRoot("macOS package installation");
 
-        var source = sourceValue.GetString()!;
         var expectedSha = NormalizeSha(shaValue.GetString()!);
-        var packagePath = await ResolvePackagePathAsync(source, packageId, version, ct).ConfigureAwait(false);
-        var actualSha = await ComputeSha256Async(packagePath, ct).ConfigureAwait(false);
-        if (!string.Equals(expectedSha, actualSha, StringComparison.Ordinal))
+        var packagePath = await StagePackageAsync(sourceValue.GetString()!, packageId, ct).ConfigureAwait(false);
+        try
         {
-            throw new InvalidOperationException(
-                $"package hash mismatch for '{packageId}': expected {expectedSha}, got {actualSha}");
+            var actualSha = await ComputeSha256Async(packagePath, ct).ConfigureAwait(false);
+            if (!string.Equals(expectedSha, actualSha, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"package hash mismatch for '{packageId}': expected {expectedSha}, got {actualSha}");
+            }
+
+            var publisherIdentity = PublisherIdentitySpec.TryParse(directive);
+            if (_config.RequirePackageSignature || publisherIdentity is not null)
+            {
+                EnforcePackageSignature(packagePath, packageId, publisherIdentity);
+            }
+
+            if (_config.AllowInlinePackageScripts)
+            {
+                RunInlineScriptIfPresent(directive, "pre_install_script", $"pre-install:{packageId}");
+            }
+
+            _runner.RunChecked(
+                "/usr/sbin/installer",
+                ["-pkg", packagePath, "-target", _config.PackageInstallTarget]);
+        }
+        finally
+        {
+            TryDelete(packagePath);
         }
 
-        var publisherIdentity = PublisherIdentitySpec.TryParse(directive);
-        if (_config.RequirePackageSignature || publisherIdentity is not null)
-        {
-            EnforcePackageSignature(packagePath, packageId, publisherIdentity);
-        }
+        // A package that was there before DDS is not DDS's to clean up.
+        if (currentVersion is null)
+            inventory.AddManagedItem(ManagedCategory.Software, packageId);
 
-        if (_config.AllowInlinePackageScripts)
-        {
-            RunInlineScriptIfPresent(directive, "pre_install_script", $"pre-install:{packageId}");
-        }
-
-        _runner.RunChecked(
-            "/usr/sbin/installer",
-            ["-pkg", packagePath, "-target", _config.PackageInstallTarget]);
-
-        if (_config.AllowInlinePackageScripts)
-        {
-            RunInlineScriptIfPresent(directive, "post_install_script", $"post-install:{packageId}");
-        }
+        RunPostInstallScript(directive, packageId);
 
         var installedVersion = TryGetInstalledVersion(packageId);
         if (installedVersion is null)
             throw new InvalidOperationException($"package '{packageId}' installed without a readable receipt");
 
         return $"{action} {packageId} v{version}";
+    }
+
+    private void RunPostInstallScript(JsonElement directive, string packageId)
+    {
+        if (!_config.AllowInlinePackageScripts)
+            return;
+        _postInstallPending.Add(packageId);
+        RunInlineScriptIfPresent(directive, "post_install_script", $"post-install:{packageId}");
+        _postInstallPending.Remove(packageId);
     }
 
     /// <summary>
@@ -252,41 +292,52 @@ public sealed class SoftwareInstaller : IEnforcer
         return string.IsNullOrWhiteSpace(s) ? "(no output)" : s.Trim();
     }
 
-    private async Task<string> ResolvePackagePathAsync(
-        string source,
-        string packageId,
-        string version,
-        CancellationToken ct)
+    /// <summary>
+    /// Copies the package into the agent's own folder. The bytes that are
+    /// checked must be the bytes that are installed, also when somebody else
+    /// may write to the source. The caller deletes the copy.
+    /// </summary>
+    private async Task<string> StagePackageAsync(string source, string packageId, CancellationToken ct)
     {
-        if (Uri.TryCreate(source, UriKind.Absolute, out var uri))
-        {
-            if (uri.IsFile)
-                return uri.LocalPath;
-
-            if (uri.Scheme is "https")
-                return await DownloadPackageAsync(uri, packageId, version, ct).ConfigureAwait(false);
-
+        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri))
+            uri = new Uri(Path.GetFullPath(source));
+        if (!uri.IsFile && uri.Scheme is not "https")
             throw new InvalidOperationException($"unsupported package source URI scheme '{uri.Scheme}'");
-        }
 
-        return Path.GetFullPath(source);
-    }
-
-    private async Task<string> DownloadPackageAsync(
-        Uri uri,
-        string packageId,
-        string version,
-        CancellationToken ct)
-    {
-        Directory.CreateDirectory(_config.ResolvePackageCacheDir());
         var extension = Path.GetExtension(uri.AbsolutePath);
         if (string.IsNullOrWhiteSpace(extension))
             extension = ".pkg";
-
-        var targetPath = Path.Combine(
+        Directory.CreateDirectory(_config.ResolvePackageCacheDir());
+        var stagedPath = Path.Combine(
             _config.ResolvePackageCacheDir(),
-            $"{SanitizeFileName(packageId)}-{SanitizeFileName(version)}{extension}");
+            $"{SanitizeFileName(packageId)}-{Guid.NewGuid():N}{extension}");
+        try
+        {
+            await using var output = File.Create(stagedPath);
+            if (uri.IsFile)
+            {
+                await using var input = File.OpenRead(uri.LocalPath);
+                await input.CopyToAsync(output, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await DownloadPackageAsync(uri, output, packageId, ct).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            TryDelete(stagedPath);
+            throw;
+        }
+        return stagedPath;
+    }
 
+    private async Task DownloadPackageAsync(
+        Uri uri,
+        Stream output,
+        string packageId,
+        CancellationToken ct)
+    {
         // **A-6 (security review)**: stream-copy the response with a
         // hard byte cap. Pre-A-6 the agent called `CopyToAsync` with no
         // bound, so a hostile or MITM'd publisher URL could fill the
@@ -298,10 +349,7 @@ public sealed class SoftwareInstaller : IEnforcer
         //      total crosses the cap (closes the case where the server
         //      omits or lies about the header).
         // SHA-256 stays at the call site because the file:// path also
-        // needs to be hashed (no download stream there). The hash
-        // comparison is cheap relative to the install, and keeping
-        // both paths through the same `ComputeSha256Async` keeps the
-        // contract simple.
+        // needs to be hashed (no download stream there).
         using var client = _httpClientFactory.CreateClient(nameof(SoftwareInstaller));
         try
         {
@@ -322,17 +370,22 @@ public sealed class SoftwareInstaller : IEnforcer
             await using var input = await response.Content
                 .ReadAsStreamAsync(ct)
                 .ConfigureAwait(false);
-            await using var output = File.Create(targetPath);
             await CopyWithCapAsync(input, output, maxBytes, packageId, ct)
                 .ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex) when (ex is HttpRequestException or HttpIOException)
         {
-            TryDelete(targetPath);
-            throw;
+            // Only the host: the full address may hold an access token.
+            throw new InvalidOperationException(
+                $"Could not download {packageId} from {uri.Host}: {ex.Message} "
+                + "The agent tries again on the next poll.", ex);
         }
-
-        return targetPath;
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new InvalidOperationException(
+                $"Could not download {packageId}: {uri.Host} did not answer in time. "
+                + "The agent tries again on the next poll.");
+        }
     }
 
     /// <summary>
@@ -341,7 +394,7 @@ public sealed class SoftwareInstaller : IEnforcer
     /// with <see cref="InvalidOperationException"/> the moment the
     /// running total crosses <paramref name="maxBytes"/>.
     /// </summary>
-    private static async Task CopyWithCapAsync(
+    private async Task CopyWithCapAsync(
         Stream input,
         Stream output,
         long maxBytes,
@@ -350,11 +403,12 @@ public sealed class SoftwareInstaller : IEnforcer
     {
         var buffer = new byte[64 * 1024];
         long total = 0;
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
         while (true)
         {
-            ct.ThrowIfCancellationRequested();
+            idle.CancelAfter(DownloadIdleTimeout);
             var read = await input
-                .ReadAsync(buffer.AsMemory(0, buffer.Length), ct)
+                .ReadAsync(buffer.AsMemory(0, buffer.Length), idle.Token)
                 .ConfigureAwait(false);
             if (read == 0) break;
 
@@ -421,15 +475,12 @@ public sealed class SoftwareInstaller : IEnforcer
             : sha.ToLowerInvariant();
 
     /// <summary>
-    /// Extract the managed-item key (package_id) for an Install directive.
-    /// Returns null for non-Install actions.
+    /// The package this directive takes care of. Uninstall counts too:
+    /// it removes the package itself, so reconciliation must not report
+    /// the same package as left over.
     /// </summary>
-    public static string? ExtractManagedKey(JsonElement directive)
-    {
-        var action = directive.TryGetProperty("action", out var a) ? a.GetString() : "Install";
-        if (!string.Equals(action, "Install", StringComparison.OrdinalIgnoreCase)) return null;
-        return directive.TryGetProperty("package_id", out var id) ? id.GetString() : null;
-    }
+    public static string? ExtractDesiredKey(JsonElement directive)
+        => directive.TryGetProperty("package_id", out var id) ? id.GetString() : null;
 
     /// <summary>
     /// Log stale software packages that are no longer in the policy.

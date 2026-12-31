@@ -8,27 +8,24 @@ REM   run_all_tests.bat
 REM
 
 setlocal
+set "RESULT=0"
 
-set "TEST_EXE=%~dp0build\dds_native_tests.exe"
-
-if not exist "%TEST_EXE%" (
-    echo ERROR: Test executable not found at %TEST_EXE%
-    echo        Run build_tests.bat first.
-    exit /b 1
+for %%t in (dds_native_tests test_portable test_logon_tile) do (
+    echo.
+    echo === Running %%t ===
+    echo.
+    if not exist "%~dp0build\%%t.exe" (
+        echo ERROR: Tests\build\%%t.exe not found. Run build_tests.bat first.
+        set "RESULT=1"
+    ) else (
+        "%~dp0build\%%t.exe" || set "RESULT=1"
+    )
 )
-
-echo.
-echo === Running DDS Native Tests ===
-echo.
-
-"%TEST_EXE%"
-set "RESULT=%ERRORLEVEL%"
 
 if %RESULT% equ 0 (
     echo All tests passed.
 ) else (
-    echo Some tests FAILED [exit code %RESULT%].
+    echo Some tests FAILED.
 )
 
-endlocal
-exit /b %RESULT%
+endlocal & exit /b %RESULT%

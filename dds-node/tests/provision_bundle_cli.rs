@@ -18,6 +18,8 @@
 //!  - provision: requires a positional bundle path
 //!  - provision: fails with a meaningful error on a nonexistent bundle
 
+mod cli_support;
+
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -553,4 +555,482 @@ fn provision_fails_with_nonexistent_bundle() {
         !stderr.is_empty(),
         "error message must be non-empty; got empty stderr"
     );
+}
+
+// ================================================================
+// What an operator reads and types
+// ================================================================
+
+use cli_support::{Lab, Ran, run, run_env, s, value};
+
+/// `provision --no-start` into `<lab>/n1/node`.
+fn provision(lab: &Lab, bundle: &Path, more: &[&str], env: &[(&str, &str)]) -> Ran {
+    let data = lab.path("n1").join("node");
+    let mut args = vec!["provision", s(bundle), "--no-start", "--data-dir", s(&data)];
+    args.extend(more);
+    run_env(&args, env)
+}
+
+#[test]
+fn provision_passphrase_bundle_without_passphrase_explains_it() {
+    let lab = Lab::new();
+    let bundle = lab.bundle(&lab.domain("dom", "acme.test", "secret"), "secret");
+    let ran = provision(&lab, &bundle, &[], &[]);
+    let error = ran.error(1);
+    assert!(
+        error.starts_with(&format!(
+            "{} is protected by a passphrase. \
+             Run the command in a terminal, or set DDS_DOMAIN_PASSPHRASE.",
+            bundle.display()
+        )),
+        "{error}"
+    );
+    // Nothing stands in the way of the next attempt.
+    provision(&lab, &bundle, &[], &[("DDS_DOMAIN_PASSPHRASE", "secret")]).ok();
+}
+
+#[test]
+fn provision_encrypted_bundle_wrong_passphrase() {
+    let lab = Lab::new();
+    let bundle = lab.bundle(&lab.domain("dom", "acme.test", "secret"), "secret");
+    let ran = provision(&lab, &bundle, &[], &[("DDS_DOMAIN_PASSPHRASE", "wrong")]);
+    let error = ran.error(1);
+    assert!(error.to_lowercase().contains("wrong passphrase"), "{error}");
+    assert!(!ran.stdout.contains("Node Provisioned"));
+}
+
+#[test]
+fn provision_never_mentions_touch_for_non_fido2_bundle() {
+    let lab = Lab::new();
+    let domain = lab.domain("dom", "acme.test", "secret");
+    let env = [("DDS_DOMAIN_PASSPHRASE", "secret")];
+    let ran = provision(&lab, &lab.bundle(&domain, "secret"), &[], &env).ok();
+    let shown = format!("{}{}", ran.stdout, ran.stderr).to_lowercase();
+    assert!(
+        !shown.contains("touch") && !shown.contains("fido"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn provision_accepts_options_before_bundle_path() {
+    let lab = Lab::new();
+    let bundle = lab.bundle(&lab.domain("dom", "acme.test", ""), "");
+    let data = lab.path("n1").join("node");
+    run(&[
+        "provision",
+        "--no-start",
+        "--data-dir",
+        s(&data),
+        s(&bundle),
+    ])
+    .ok();
+    assert!(data.join("admission.cbor").exists());
+}
+
+#[test]
+fn provision_checks_a_given_fingerprint() {
+    let lab = Lab::new();
+    let domain = lab.domain("dom", "acme.test", "");
+    let bundle = lab.path("b.dds");
+    let made = run(&[
+        "create-provision-bundle",
+        "--dir",
+        s(&domain),
+        "--org",
+        "acme",
+        "--out",
+        s(&bundle),
+    ])
+    .ok();
+    let fingerprint = value(&made.stdout, "Bundle integrity fingerprint:");
+
+    let wrong = "0".repeat(64);
+    let error = provision(&lab, &bundle, &["--fingerprint", &wrong], &[]).error(1);
+    assert_eq!(
+        error,
+        format!(
+            "This is not the bundle you expect: its fingerprint is {fingerprint}, not {wrong}. \
+             Nothing was changed."
+        )
+    );
+    assert!(!lab.path("n1").exists());
+    provision(&lab, &bundle, &["--fingerprint", &fingerprint], &[]).ok();
+}
+
+/// Forget everything about a node except its configuration.
+fn forget_node(lab: &Lab) -> std::path::PathBuf {
+    std::fs::remove_dir_all(lab.path("n1").join("node")).unwrap();
+    lab.path("n1").join("dds.toml")
+}
+
+#[test]
+fn provision_keeps_existing_config_for_same_domain() {
+    let lab = Lab::new();
+    let domain = lab.domain("dom", "acme.test", "");
+    let bundle = lab.bundle(&domain, "");
+    provision(&lab, &bundle, &[], &[]).ok();
+    let config = forget_node(&lab);
+    let admin = "urn:vouchsafe:admin.abc";
+    let edited = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("heartbeat_secs = 5", "heartbeat_secs = 7 # slow link");
+    std::fs::write(&config, &edited).unwrap();
+
+    let ran = provision(&lab, &bundle, &[], &[]).ok();
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), edited);
+    assert!(ran.stdout.contains("Keeping the existing configuration"));
+
+    // The admin that a newer bundle knows is added, the edit stays.
+    forget_node(&lab);
+    let newer = lab.path("newer.dds");
+    run(&[
+        "create-provision-bundle",
+        "--dir",
+        s(&domain),
+        "--org",
+        "acme",
+        "--bootstrap-admin-urn",
+        admin,
+        "--out",
+        s(&newer),
+    ])
+    .ok();
+    let ran = provision(&lab, &newer, &[], &[]).ok();
+    let now = std::fs::read_to_string(&config).unwrap();
+    assert!(now.contains("heartbeat_secs = 7 # slow link"), "{now}");
+    let parsed = dds_node::config::NodeConfig::from_str(&now).unwrap();
+    assert_eq!(parsed.trusted_roots, [admin]);
+    assert_eq!(parsed.bootstrap_admin_urn.as_deref(), Some(admin));
+    assert!(!ran.stderr.contains("does not trust any admin"));
+}
+
+#[test]
+fn provision_backs_up_config_of_other_domain() {
+    let lab = Lab::new();
+    provision(
+        &lab,
+        &lab.bundle(&lab.domain("one", "one.test", ""), ""),
+        &[],
+        &[],
+    )
+    .ok();
+    let config = forget_node(&lab);
+    let old = std::fs::read_to_string(&config).unwrap();
+    provision(
+        &lab,
+        &lab.bundle(&lab.domain("two", "two.test", ""), ""),
+        &[],
+        &[],
+    )
+    .ok();
+    assert!(
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("two.test")
+    );
+    let backup = std::fs::read_dir(lab.path("n1"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| s(p).contains("dds.toml.bak-"))
+        .expect("a backup of the old config");
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), old);
+}
+
+#[test]
+fn create_bundle_warns_when_domain_key_is_unencrypted() {
+    let lab = Lab::new();
+    let warning = "WARNING: this bundle contains your domain's signing key without any protection.";
+    for (name, passphrase) in [("open", ""), ("closed", "secret")] {
+        let dir = lab.domain(name, "acme.test", passphrase);
+        let out = lab.path("b.dds");
+        let ran = run_env(
+            &[
+                "create-provision-bundle",
+                "--dir",
+                s(&dir),
+                "--org",
+                "acme",
+                "--out",
+                s(&out),
+            ],
+            &[("DDS_DOMAIN_PASSPHRASE", passphrase)],
+        )
+        .ok();
+        assert_eq!(
+            ran.stderr.contains(warning),
+            passphrase.is_empty(),
+            "{}",
+            ran.stderr
+        );
+    }
+}
+
+/// The bundle holds the domain's signing key. Somebody who already has the
+/// old, readable file open must not see the new content through it.
+#[cfg(unix)]
+#[test]
+fn create_bundle_never_writes_into_a_file_others_can_read() {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let lab = Lab::new();
+    let dir = lab.domain("dom", "acme.test", "");
+    let out = dir.with_extension("dds");
+    std::fs::write(&out, "old").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut other = std::fs::File::open(&out).unwrap();
+    lab.bundle(&dir, "");
+    let mut seen = Vec::new();
+    other.read_to_end(&mut seen).unwrap();
+    assert!(seen == b"old", "the old file got {} new bytes", seen.len());
+    let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    dds_node::provision::load_bundle(&out).unwrap();
+}
+
+#[test]
+fn provision_no_start_prints_start_command() {
+    let lab = Lab::new();
+    let bundle = lab.bundle(&lab.domain("dom", "acme.test", ""), "");
+    let out = provision(&lab, &bundle, &[], &[]).ok().stdout;
+    if cfg!(windows) {
+        assert!(out.contains("Enroll-DdsDevice.ps1"), "{out}");
+        return;
+    }
+    let dir = lab.path("n1");
+    let start = format!("dds-node run {}", dir.join("dds.toml").display());
+    let resume = format!(
+        "sudo dds-node provision --resume --data-dir {}",
+        dir.join("node").display()
+    );
+    assert!(out.contains("The node is not running yet."), "{out}");
+    assert!(out.contains(&start) && out.contains(&resume), "{out}");
+}
+
+#[test]
+fn provision_warns_when_bundle_has_no_admin() {
+    let lab = Lab::new();
+    let bundle = lab.bundle(&lab.domain("dom", "acme.test", ""), "");
+    let ran = provision(&lab, &bundle, &[], &[]).ok();
+    assert!(
+        ran.stderr.contains(&format!(
+            "WARNING: this bundle was made before your first admin existed, so this machine \
+             does not trust any admin. Make a new bundle on the first machine, or set \
+             trusted_roots in {}.",
+            lab.path("n1").join("dds.toml").display()
+        )),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn provision_refuses_dir_with_domain_key() {
+    let lab = Lab::new();
+    let domain = lab.domain("dom", "acme.test", "");
+    let bundle = lab.bundle(&domain, "");
+    let before = std::fs::read(domain.join("domain_key.bin")).unwrap();
+    let error = run(&[
+        "provision",
+        s(&bundle),
+        "--no-start",
+        "--data-dir",
+        s(&domain),
+    ])
+    .error(1);
+    assert_eq!(
+        error,
+        format!(
+            "{} already contains a domain signing key (domain_key.bin). \
+             This looks like the machine where a domain was created. \
+             Move that file to a safe place, or choose another --data-dir.",
+            domain.display()
+        )
+    );
+    assert_eq!(
+        std::fs::read(domain.join("domain_key.bin")).unwrap(),
+        before
+    );
+    assert!(!domain.join("admission.cbor").exists());
+}
+
+#[test]
+fn provision_renew_replaces_only_admission_cert() {
+    use dds_node::domain_store::{load_admission_cert, load_domain_key, save_admission_cert};
+    let lab = Lab::new();
+    let domain = lab.domain("dom", "acme.test", "");
+    let bundle = lab.bundle(&domain, "");
+    provision(&lab, &bundle, &[], &[]).ok();
+    let data = lab.path("n1").join("node");
+    let cert_path = data.join("admission.cbor");
+    // An expired certificate that names the key of this machine.
+    let old = load_admission_cert(&cert_path).unwrap();
+    let expired = load_domain_key(&domain.join("domain_key.bin"))
+        .unwrap()
+        .issue_admission_v2(
+            old.body.peer_id.clone(),
+            1_000,
+            Some(2_000),
+            old.pq_kem_pubkey.clone(),
+            Some(dds_core::key_provider::AdmissionPublicKey::Ed25519(vec![
+                7;
+                32
+            ])),
+        );
+    save_admission_cert(&cert_path, &expired).unwrap();
+
+    let content = || {
+        let mut files: Vec<_> = [lab.path("n1"), data.clone()]
+            .iter()
+            .flat_map(|d| std::fs::read_dir(d).unwrap())
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file() && *p != cert_path)
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = content();
+    let ran = run(&["provision", "--renew", s(&bundle), "--data-dir", s(&data)]).ok();
+    assert_eq!(content(), before, "only admission.cbor may change");
+
+    let cert = load_admission_cert(&cert_path).unwrap();
+    assert_eq!(cert.pq_kem_pubkey, old.pq_kem_pubkey);
+    let new = cert.body;
+    assert_eq!(new.peer_id, old.body.peer_id);
+    assert_eq!(new.admission_pubkey, expired.body.admission_pubkey);
+    assert_eq!(new.expires_at.unwrap() - new.issued_at, 365 * 86_400);
+    assert!(new.issued_at > 1_700_000_000);
+    assert!(ran.stdout.contains("Admission certificate renewed"));
+    assert!(
+        ran.stdout.contains("Restart the node now"),
+        "{}",
+        ran.stdout
+    );
+}
+
+/// The first machine is admitted for ten years; a renewal must not turn
+/// that into one year without a word.
+#[test]
+fn provision_renew_never_shortens_a_certificate_unasked() {
+    use dds_node::domain_store::{load_admission_cert, load_domain_key, save_admission_cert};
+    let lab = Lab::new();
+    let domain = lab.domain("dom", "acme.test", "");
+    let bundle = lab.bundle(&domain, "");
+    provision(&lab, &bundle, &[], &[]).ok();
+    let data = lab.path("n1").join("node");
+    let cert_path = data.join("admission.cbor");
+    let old = load_admission_cert(&cert_path).unwrap().body;
+    let key = load_domain_key(&domain.join("domain_key.bin")).unwrap();
+    let admit = |key: &dds_domain::DomainKey, end: Option<u64>| {
+        let cert = key.issue_admission(old.peer_id.clone(), old.issued_at, end);
+        save_admission_cert(&cert_path, &cert).unwrap();
+    };
+    let renew = |more: &[&str]| {
+        let args = ["provision", "--renew", s(&bundle), "--data-dir", s(&data)];
+        let ran = run(&[&args[..], more].concat()).ok();
+        let new = load_admission_cert(&cert_path).unwrap().body;
+        (ran.stdout, new.expires_at.map(|end| end - new.issued_at))
+    };
+    const DAY: u64 = 86_400;
+    let ten_years = old.issued_at + 3650 * DAY;
+
+    admit(&key, Some(ten_years));
+    let (said, _) = renew(&[]);
+    let kept = load_admission_cert(&cert_path).unwrap().body.expires_at;
+    assert_eq!(kept, Some(ten_years));
+    assert!(said.contains("(the same as before,"), "{said}");
+    // Shorter only when somebody says so.
+    let (said, days) = renew(&["--ttl-days", "30"]);
+    assert_eq!(days, Some(30 * DAY));
+    assert!(!said.contains("the same as before"), "{said}");
+    assert_eq!(renew(&[]).1, Some(365 * DAY));
+
+    admit(&key, None);
+    let (said, days) = renew(&[]);
+    assert_eq!(days, None);
+    assert!(said.contains("Valid until: it never expires"), "{said}");
+
+    // Only the domain's own word counts.
+    let other = dds_domain::DomainKey::from_secret_bytes("acme.test", [9; 32]);
+    admit(&other, None);
+    assert_eq!(renew(&[]).1, Some(365 * DAY));
+
+    let error = run(&["provision", s(&bundle), "--ttl-days", "30"]).error(2);
+    assert_eq!(error, "--ttl-days works only together with --renew.");
+}
+
+/// The way out of an interrupted setup, with a real node.
+#[cfg(unix)]
+#[test]
+fn provision_resume_registers_a_running_node() {
+    let lab = Lab::new();
+    let node = lab.node("n1", &lab.bundle(&lab.domain("dom", "acme.test", ""), ""));
+    let data = node.data();
+    let resume = ["provision", "--resume", "--data-dir", s(&data)];
+
+    let error = run(&resume).error(1);
+    assert!(
+        error.starts_with("This machine joined acme.test, but setup is NOT finished:"),
+        "{error}"
+    );
+    assert!(error.contains("Start it with: dds-node run "), "{error}");
+
+    // The API takes registrations over TCP only when allowed to.
+    let config = std::fs::read_to_string(node.config()).unwrap();
+    let socket = node.dir.join("s");
+    node.edit_config(|c| {
+        c.lines()
+            .map(|l| match l.starts_with("api_addr = ") {
+                true => format!("api_addr = \"unix:{}\"", socket.display()),
+                false => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    assert!(config.contains("[network.api_auth]"), "{config}");
+    let _running = cli_support::Running::start(&node, &[]);
+    for _ in 0..200 {
+        if socket.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let ran = run(&resume).ok();
+    assert!(ran.stdout.contains("Node Provisioned"), "{}", ran.stdout);
+    let urn = value(&ran.stdout, "Device URN:");
+    assert!(urn.starts_with("urn:"), "{urn}");
+}
+
+#[test]
+fn provision_options_that_exclude_each_other() {
+    for other in ["--renew", "--no-start"] {
+        let error = run(&["provision", "--resume", other]).error(2);
+        assert!(
+            error.contains("--resume") && error.contains(other),
+            "{error}"
+        );
+    }
+    let error = run(&["provision", "--no-start"]).error(2);
+    assert!(error.contains("needs the bundle file"), "{error}");
+}
+
+/// The hint is pasted on the new machine, where the file is often on a USB
+/// stick with a space in its name.
+#[cfg(unix)]
+#[test]
+fn the_bundle_hint_can_be_pasted() {
+    let lab = Lab::new();
+    let domain = lab.domain("acme", "acme.com", "");
+    let out = lab.path("USB 1.dds");
+    let args = [
+        "create-provision-bundle",
+        "--dir",
+        s(&domain),
+        "--org",
+        "acme",
+    ];
+    let ran = run(&[&args[..], &["--out", s(&out)]].concat()).ok();
+    let hint = format!("  sudo dds-node provision '{}'", out.display());
+    assert!(ran.stdout.lines().any(|l| l == hint), "{}", ran.stdout);
 }

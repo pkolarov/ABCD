@@ -49,6 +49,27 @@ pub const PASSPHRASE_ENV: &str = "DDS_NODE_PASSPHRASE";
 /// unencrypted blob even when an encrypted marker exists.
 pub const ALLOW_PLAINTEXT_DOWNGRADE_ENV: &str = "DDS_NODE_ALLOW_PLAINTEXT_DOWNGRADE";
 
+/// What a failed unlock says. An AEAD failure cannot tell a wrong
+/// passphrase from a damaged file, so the text names both.
+pub(crate) const WRONG_PASSPHRASE: &str = "wrong passphrase, or the file is damaged";
+
+/// The node passphrase from the environment. An empty value counts as "not
+/// set": the bootstrap scripts export it empty on purpose.
+pub(crate) fn passphrase_from_env() -> Option<String> {
+    std::env::var(PASSPHRASE_ENV).ok().filter(|p| !p.is_empty())
+}
+
+/// The sentence for a node key file that could not be opened. `e` is the
+/// error of this module, [`crate::p2p_identity`] or
+/// [`crate::epoch_key_store`]; none of them knows the file name.
+pub fn key_file_error(path: &Path, e: &dyn std::fmt::Display) -> String {
+    let reason = e.to_string();
+    if reason == WRONG_PASSPHRASE {
+        return format!("Wrong passphrase, or {} is damaged.", path.display());
+    }
+    format!("Cannot open {}: {reason}.", path.display())
+}
+
 /// **security-gaps.md remaining work #4** — operator opt-in to refuse
 /// storing any node-side key in plaintext. When this env var is set
 /// to a truthy value (`1`, `true`, `yes`, case-insensitive), the
@@ -150,10 +171,10 @@ pub enum IdentityStoreError {
 impl std::fmt::Display for IdentityStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            IdentityStoreError::Io(e) => write!(f, "io: {e}"),
-            IdentityStoreError::Cbor(e) => write!(f, "cbor: {e}"),
-            IdentityStoreError::Format(e) => write!(f, "format: {e}"),
-            IdentityStoreError::Crypto(e) => write!(f, "crypto: {e}"),
+            IdentityStoreError::Io(e) | IdentityStoreError::Crypto(e) => write!(f, "{e}"),
+            // The inner text is a decoder dump; it helps nobody at a prompt.
+            IdentityStoreError::Cbor(_) => write!(f, "the file is damaged or incomplete"),
+            IdentityStoreError::Format(e) => write!(f, "the file is damaged ({e})"),
         }
     }
 }
@@ -366,7 +387,8 @@ pub fn load(path: &Path) -> Result<Identity, IdentityStoreError> {
     // L-2 (security review): refuse to follow symlinks on Unix so a
     // local attacker who controls a sibling path can't redirect the
     // read to an attacker-chosen blob. Windows: rely on parent ACL.
-    let bytes = read_no_follow(path).map_err(|e| IdentityStoreError::Io(e.to_string()))?;
+    let bytes =
+        read_no_follow(path).map_err(|e| IdentityStoreError::Io(crate::config::io_reason(&e)))?;
     let value: CborValue =
         ciborium::from_reader(&bytes[..]).map_err(|e| IdentityStoreError::Cbor(e.to_string()))?;
     let map = value
@@ -417,9 +439,9 @@ pub fn load(path: &Path) -> Result<Identity, IdentityStoreError> {
         }
         Some(v) if v == VERSION_ENCRYPTED as i64 || v == VERSION_ENCRYPTED_V3 as i64 => {
             // H-9: passphrase wiped on drop.
-            let pass = Zeroizing::new(std::env::var(PASSPHRASE_ENV).map_err(|_| {
+            let pass = Zeroizing::new(passphrase_from_env().ok_or_else(|| {
                 IdentityStoreError::Crypto(format!(
-                    "identity is encrypted but {PASSPHRASE_ENV} is not set"
+                    "it is encrypted, but {PASSPHRASE_ENV} is not set"
                 ))
             })?);
             let salt = salt.ok_or_else(|| IdentityStoreError::Format("missing salt".into()))?;
@@ -447,7 +469,7 @@ pub fn load(path: &Path) -> Result<Identity, IdentityStoreError> {
             let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
             let mut pt = cipher
                 .decrypt(Nonce::from_slice(&nonce), key_field.as_ref())
-                .map_err(|e| IdentityStoreError::Crypto(format!("decrypt: {e}")))?;
+                .map_err(|_| IdentityStoreError::Crypto(WRONG_PASSPHRASE.into()))?;
             key.zeroize();
             if pt.len() != 32 {
                 pt.zeroize();
@@ -482,15 +504,15 @@ pub fn load(path: &Path) -> Result<Identity, IdentityStoreError> {
             Ok(()) => {
                 tracing::info!(
                     path = %path.display(),
-                    "M-10: identity rewrapped v=2 -> v=3 Argon2id (m=64MiB, t=3, p=4)"
+                    "node identity file moved to the stronger passphrase protection"
                 );
             }
             Err(e) => {
                 tracing::warn!(
                     path = %path.display(),
                     error = %e,
-                    "M-10: v=2 decrypt succeeded but lazy rewrap failed; \
-                     identity will be used but remains on v=2 on disk"
+                    "could not move the node identity file to the stronger passphrase \
+                     protection; the old file stays in use"
                 );
             }
         }
@@ -509,7 +531,8 @@ pub fn load_with_passphrase(
     path: &Path,
     pass: Option<&str>,
 ) -> Result<Identity, IdentityStoreError> {
-    let bytes = read_no_follow(path).map_err(|e| IdentityStoreError::Io(e.to_string()))?;
+    let bytes =
+        read_no_follow(path).map_err(|e| IdentityStoreError::Io(crate::config::io_reason(&e)))?;
     let value: CborValue =
         ciborium::from_reader(&bytes[..]).map_err(|e| IdentityStoreError::Cbor(e.to_string()))?;
     let map = value
@@ -554,10 +577,11 @@ pub fn load_with_passphrase(
         Some(v) if v == VERSION_ENCRYPTED as i64 || v == VERSION_ENCRYPTED_V3 as i64 => {
             let pass = Zeroizing::new(
                 pass.ok_or_else(|| {
-                    IdentityStoreError::Crypto(format!(
-                        "identity is encrypted but no passphrase was supplied \
-                     (set {PASSPHRASE_ENV} or use DDS_NODE_PASSPHRASE_OLD)"
-                    ))
+                    IdentityStoreError::Crypto(
+                        "it is encrypted, but no passphrase was given. \
+                         Set DDS_NODE_PASSPHRASE_OLD to the current passphrase"
+                            .into(),
+                    )
                 })?
                 .to_owned(),
             );
@@ -582,7 +606,7 @@ pub fn load_with_passphrase(
             let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
             let mut pt = cipher
                 .decrypt(Nonce::from_slice(&nonce), key_field.as_ref())
-                .map_err(|e| IdentityStoreError::Crypto(format!("decrypt: {e}")))?;
+                .map_err(|_| IdentityStoreError::Crypto(WRONG_PASSPHRASE.into()))?;
             key.zeroize();
             if pt.len() != 32 {
                 pt.zeroize();

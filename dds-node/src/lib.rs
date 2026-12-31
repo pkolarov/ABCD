@@ -21,10 +21,16 @@ pub mod http;
 pub mod identity_flood;
 pub mod identity_store;
 pub mod key_provider;
+pub mod log_text;
 pub mod node;
 pub mod p2p_identity;
 pub mod peer_cert_store;
 pub mod provision;
+pub mod run_checks;
 pub mod self_update;
 pub mod service;
 pub mod telemetry;
+#[cfg(any(windows, test))]
+pub mod uninstall;
+#[cfg(windows)]
+pub mod win_dpapi;

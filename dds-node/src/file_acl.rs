@@ -130,6 +130,59 @@ fn apply_windows_owner_only_dacl(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Create a directory that only this account can open (Windows: only
+/// LocalSystem and Administrators), from its first moment on. Fails when
+/// something with that name exists.
+#[cfg(any(windows, test))]
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+        let wide = |s: &std::ffi::OsStr| -> Vec<u16> {
+            s.encode_wide().chain(std::iter::once(0)).collect()
+        };
+        let sddl = wide("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".as_ref());
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let made = unsafe { CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &attributes) };
+        let result = match made {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        };
+        unsafe { LocalFree(descriptor as *mut _) };
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

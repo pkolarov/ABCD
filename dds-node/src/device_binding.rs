@@ -64,6 +64,9 @@ pub enum BindingOutcome {
     Established,
     /// A binding existed and it matches the caller.
     Matched,
+    /// [`DeviceBindingStore::rebind`] put the caller in the place of
+    /// `previous`.
+    Replaced { previous: CallerPrincipal },
     /// A binding existed under a different principal. The stored
     /// principal is returned so the caller can log / audit.
     Mismatch { stored: CallerPrincipal },
@@ -245,14 +248,39 @@ impl DeviceBindingStore {
     /// Persists atomically (tempfile + rename) whenever the store
     /// changes.
     pub fn bind(&self, device_urn: &str, principal: CallerPrincipal) -> io::Result<BindingOutcome> {
+        self.set(device_urn, principal, false)
+    }
+
+    /// [`Self::bind`], but an administrator-provisioned binding to another
+    /// principal is replaced instead of reported. For an agent that now
+    /// runs under a different account.
+    pub fn rebind(
+        &self,
+        device_urn: &str,
+        principal: CallerPrincipal,
+    ) -> io::Result<BindingOutcome> {
+        self.set(device_urn, principal, true)
+    }
+
+    fn set(
+        &self,
+        device_urn: &str,
+        principal: CallerPrincipal,
+        replace: bool,
+    ) -> io::Result<BindingOutcome> {
         let mut g = self.inner.lock().expect("device-binding lock poisoned");
-        match g.bindings.get(device_urn) {
+        let outcome = match g.bindings.get(device_urn) {
             Some(existing) if existing.admin_provisioned && existing.principal == principal => {
-                Ok(BindingOutcome::Matched)
+                return Ok(BindingOutcome::Matched);
             }
-            Some(existing) if existing.admin_provisioned => Ok(BindingOutcome::Mismatch {
-                stored: existing.principal.clone(),
-            }),
+            Some(existing) if existing.admin_provisioned && !replace => {
+                return Ok(BindingOutcome::Mismatch {
+                    stored: existing.principal.clone(),
+                });
+            }
+            Some(existing) if existing.admin_provisioned => BindingOutcome::Replaced {
+                previous: existing.principal.clone(),
+            },
             Some(existing) => {
                 // **S4**: legacy (pre-S4) entry — not admin_provisioned.
                 // An administrator replaces it unconditionally; a legacy
@@ -267,32 +295,24 @@ impl DeviceBindingStore {
                      binding established before administrator-only provisioning; the prior \
                      principal was never authorized to act on this device"
                 );
-                g.bindings.insert(
-                    device_urn.to_owned(),
-                    StoredBinding {
-                        principal,
-                        admin_provisioned: true,
-                    },
-                );
-                let snapshot = g.clone();
-                drop(g);
-                Self::persist(&self.path, &snapshot)?;
-                Ok(BindingOutcome::Established)
+                BindingOutcome::Established
             }
-            None => {
-                g.bindings.insert(
-                    device_urn.to_owned(),
-                    StoredBinding {
-                        principal,
-                        admin_provisioned: true,
-                    },
-                );
-                let snapshot = g.clone();
-                drop(g);
-                Self::persist(&self.path, &snapshot)?;
-                Ok(BindingOutcome::Established)
-            }
-        }
+            None => BindingOutcome::Established,
+        };
+        // The file first: a binding that only exists in memory would work
+        // until the next restart after its request was answered with an
+        // error.
+        let mut updated = g.clone();
+        updated.bindings.insert(
+            device_urn.to_owned(),
+            StoredBinding {
+                principal,
+                admin_provisioned: true,
+            },
+        );
+        Self::persist(&self.path, &updated)?;
+        *g = updated;
+        Ok(outcome)
     }
 
     /// L-3 idiom (security review): atomic write — `tempfile::NamedTempFile`
@@ -372,6 +392,49 @@ mod tests {
             }
             other => panic!("expected Mismatch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rebind_replaces_and_survives_reopen() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("b.json");
+        let store = DeviceBindingStore::load_or_empty(path.clone()).unwrap();
+        // Works like `bind` where there is nothing to replace.
+        assert_eq!(
+            store.rebind("urn:device:x", uid_principal(1000)).unwrap(),
+            BindingOutcome::Established
+        );
+        assert_eq!(
+            store.rebind("urn:device:x", uid_principal(1000)).unwrap(),
+            BindingOutcome::Matched
+        );
+        assert_eq!(
+            store.rebind("urn:device:x", uid_principal(2000)).unwrap(),
+            BindingOutcome::Replaced {
+                previous: uid_principal(1000)
+            }
+        );
+        let reopened = DeviceBindingStore::load_or_empty(path).unwrap();
+        assert_eq!(reopened.get("urn:device:x"), Some(uid_principal(2000)));
+    }
+
+    /// Before, a binding that could not be written worked until the next
+    /// restart, although the administrator was told that it failed.
+    #[test]
+    fn a_binding_that_cannot_be_saved_does_not_take_effect() {
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let store = DeviceBindingStore::load_or_empty(data.join("b.json")).unwrap();
+        store.bind("urn:device:x", uid_principal(1000)).unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
+        // A file where the directory was: it cannot be created again.
+        std::fs::write(&data, "").unwrap();
+
+        assert!(store.bind("urn:device:y", uid_principal(1000)).is_err());
+        assert_eq!(store.get("urn:device:y"), None);
+        assert!(store.rebind("urn:device:x", uid_principal(2000)).is_err());
+        assert_eq!(store.get("urn:device:x"), Some(uid_principal(1000)));
     }
 
     #[test]

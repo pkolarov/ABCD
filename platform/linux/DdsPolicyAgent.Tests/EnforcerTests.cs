@@ -43,8 +43,8 @@ public sealed class UserEnforcerTests
 
         var applied = await enforcer.ApplyAsync(directives, new HashSet<string>(), default);
 
-        Assert.Single(applied);
-        Assert.Equal("[AUDIT] user:create:alice", applied[0]);
+        Assert.Equal(["[AUDIT] user:create:alice", "[AUDIT] user:join-group:alice:sudo"],
+            applied.ConvertAll(r => r.Line));
         // Audit mode: runner must NOT have been called with useradd
         Assert.Empty(runner.Invocations);
     }
@@ -84,8 +84,8 @@ public sealed class UserEnforcerTests
         var applied = await enforcer.ApplyAsync(
             directives, new HashSet<string>(["alice"]), default);
 
-        Assert.Empty(applied);
-        Assert.Empty(runner.Invocations);
+        ResultAssert.Skipped(applied, "Did not delete the account root: DDS did not create it.");
+        Assert.DoesNotContain(runner.Invocations, i => i.FileName == "userdel");
     }
 
     [Fact]
@@ -101,7 +101,7 @@ public sealed class UserEnforcerTests
 
         var applied = await enforcer.ApplyAsync(directives, new HashSet<string>(), default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "user id 500 belongs to a system account");
         Assert.Empty(runner.Invocations);
     }
 
@@ -131,7 +131,7 @@ public sealed class UserEnforcerTests
             [ParseElement("""{"username":"alice","action":"Create","shell":"/bin/bash -g root"}""")],
             new HashSet<string>(), default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "the shell must be a full path such as /bin/bash");
         Assert.Empty(runner.Invocations);
     }
 
@@ -215,12 +215,12 @@ public sealed class UserEnforcerTests
             new HashSet<string>(), default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] user:disable:alice", applied[0]);
+        Assert.Equal("[AUDIT] user:disable:alice", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
     [Fact]
-    public async Task Disable_EnforceMode_CallsPasswdLock()
+    public async Task Disable_EnforceMode_LocksPasswordAndExpiresAccount()
     {
         var runner   = new NullCommandRunner();
         var enforcer = new UserEnforcer(runner, auditOnly: false, NullLogger.Instance);
@@ -230,15 +230,13 @@ public sealed class UserEnforcerTests
             new HashSet<string>(), default);
 
         Assert.Single(applied);
-        Assert.Equal("user:disable:alice", applied[0]);
-        Assert.Single(runner.Invocations);
-        Assert.Equal("passwd", runner.Invocations[0].FileName);
-        Assert.Contains("-l", runner.Invocations[0].Arguments);
-        Assert.Contains("alice", runner.Invocations[0].Arguments);
+        Assert.Equal("user:disable:alice", applied[0].Line);
+        // -e 1 as well: locking only the password leaves SSH keys working.
+        Assert.Equal("-L -e 1 alice", Assert.Single(runner.Invocations, i => i.FileName == "usermod").Arguments);
     }
 
     [Fact]
-    public async Task Enable_EnforceMode_CallsPasswdUnlock()
+    public async Task Enable_EnforceMode_ClearsExpiryAndUnlocksPassword()
     {
         var runner   = new NullCommandRunner();
         var enforcer = new UserEnforcer(runner, auditOnly: false, NullLogger.Instance);
@@ -248,11 +246,9 @@ public sealed class UserEnforcerTests
             new HashSet<string>(), default);
 
         Assert.Single(applied);
-        Assert.Equal("user:enable:alice", applied[0]);
-        Assert.Single(runner.Invocations);
-        Assert.Equal("passwd", runner.Invocations[0].FileName);
-        Assert.Contains("-u", runner.Invocations[0].Arguments);
-        Assert.Contains("alice", runner.Invocations[0].Arguments);
+        Assert.Equal("user:enable:alice", applied[0].Line);
+        Assert.Contains(runner.Invocations, i => i.FileName == "usermod" && i.Argv.SequenceEqual(["-e", "", "alice"]));
+        Assert.Contains(runner.Invocations, i => i.FileName == "usermod" && i.Arguments == "-U alice");
     }
 
     [Fact]
@@ -266,7 +262,7 @@ public sealed class UserEnforcerTests
             new HashSet<string>(), default);
 
         Assert.Single(applied);
-        Assert.Equal("user:modify:alice", applied[0]);
+        Assert.Equal("user:modify:alice", applied[0].Line);
         Assert.Contains(runner.Invocations, i =>
             i.FileName == "usermod" && i.Arguments.Contains("-s") && i.Arguments.Contains("alice"));
     }
@@ -301,7 +297,7 @@ public sealed class SudoersEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] sudoers:set:dds-ops", applied[0]);
+        Assert.Equal("[AUDIT] sudoers:set:dds-ops", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -317,7 +313,7 @@ public sealed class SudoersEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] sudoers:delete:dds-ops", applied[0]);
+        Assert.Equal("[AUDIT] sudoers:delete:dds-ops", applied[0].Line);
     }
 
     [Fact]
@@ -331,7 +327,7 @@ public sealed class SudoersEnforcerTests
                 """{"filename":"../etc/passwd","content":"x","content_sha256":""}""").RootElement],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "the file name may only contain letters, digits, - and _");
     }
 
     [Fact]
@@ -346,7 +342,7 @@ public sealed class SudoersEnforcerTests
                 .RootElement],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "does not match its checksum");
     }
 
     [Fact]
@@ -359,7 +355,7 @@ public sealed class SudoersEnforcerTests
             [JsonDocument.Parse("""{"filename":"dds-ops"}""").RootElement],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "has no file name or no content");
     }
 
     [Fact]
@@ -379,7 +375,7 @@ public sealed class SudoersEnforcerTests
                 default);
 
             Assert.Single(applied);
-            Assert.Equal("sudoers:set:dds-ops", applied[0]);
+            Assert.Equal("sudoers:set:dds-ops", applied[0].Line);
             Assert.True(File.Exists(Path.Combine(tmpDir, "dds-ops")));
             Assert.Contains(runner.Invocations, i => i.FileName == "visudo");
         }
@@ -406,10 +402,8 @@ public sealed class SudoersEnforcerTests
                     """{"filename":"dds-ops","content":"%ops ALL=(ALL) NOPASSWD: ALL"}""").RootElement],
                 default);
 
-            // Tag is still recorded (attempt was made) but the file must not exist since visudo rejected it.
-            Assert.Single(applied);
-            Assert.Equal("sudoers:set:dds-ops", applied[0]);
-            Assert.False(File.Exists(Path.Combine(tmpDir, "dds-ops")));
+            ResultAssert.Failed(applied, "the rule has a mistake and was not activated");
+            Assert.Empty(Directory.GetFileSystemEntries(tmpDir));
             Assert.Contains(runner.Invocations, i => i.FileName == "visudo");
         }
         finally
@@ -457,12 +451,12 @@ public sealed class FileEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] file:set:/etc/dds/motd", applied[0]);
+        Assert.Equal("[AUDIT] file:set:/etc/dds/motd", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
     [Fact]
-    public async Task DeleteFile_RefusedWhenNotManaged()
+    public async Task DeleteFile_RefusedOutsideAllowlist()
     {
         var runner   = new NullCommandRunner();
         var enforcer = new FileEnforcer(runner, auditOnly: false, NullLogger.Instance);
@@ -472,7 +466,7 @@ public sealed class FileEnforcerTests
             new HashSet<string>(["/etc/dds/motd"]),
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "DDS may only manage files under ");
     }
 
     [Fact]
@@ -489,7 +483,7 @@ public sealed class FileEnforcerTests
             new HashSet<string>(),
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "does not match its checksum");
         Assert.Empty(runner.Invocations);
     }
 
@@ -502,6 +496,7 @@ public sealed class FileEnforcerTests
     [InlineData("root /etc/passwd",   false)]  // space injection
     [InlineData("",                false)]
     [InlineData("root:root:extra", false)]      // too many colons
+    [InlineData("-Rv",             false)]      // chown takes it for an option
     public void OwnerValidation(string owner, bool expected)
         => Assert.Equal(expected, FileEnforcer.IsSafeOwner(owner));
 
@@ -574,7 +569,7 @@ public sealed class FileEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] file:ensuredir:/etc/dds/conf.d", applied[0]);
+        Assert.Equal("[AUDIT] file:ensuredir:/etc/dds/conf.d", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -596,13 +591,13 @@ public sealed class FileEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal($"file:ensuredir:{path}", applied[0]);
+        Assert.Equal($"file:ensuredir:{path}", applied[0].Line);
         Assert.Contains(runner.Invocations, i => i.FileName == "chown");
         Assert.Contains(runner.Invocations, i => i.FileName == "chmod");
     }
 
     [Fact]
-    public async Task EnsureDir_EnforceMode_UnsafeOwner_SkipsChown()
+    public async Task EnsureDir_EnforceMode_UnsafeOwner_Fails()
     {
         var tmpBase = Path.GetTempPath().TrimEnd('/') + "/";
         var path    = Path.Combine(Path.GetTempPath(), "dds-test-ensuredir");
@@ -616,14 +611,12 @@ public sealed class FileEnforcerTests
             new HashSet<string>(),
             default);
 
-        Assert.Single(applied);
-        Assert.DoesNotContain(runner.Invocations, i => i.FileName == "chown");
-        // chmod still runs because mode is safe
-        Assert.Contains(runner.Invocations, i => i.FileName == "chmod");
+        ResultAssert.Failed(applied, "the owner nobody /etc/shadow is not valid");
+        Assert.Empty(runner.Invocations);
     }
 
     [Fact]
-    public async Task EnsureDir_EnforceMode_UnsafeMode_SkipsChmod()
+    public async Task EnsureDir_EnforceMode_UnsafeMode_Fails()
     {
         var tmpBase = Path.GetTempPath().TrimEnd('/') + "/";
         var path    = Path.Combine(Path.GetTempPath(), "dds-test-ensuredir");
@@ -637,10 +630,8 @@ public sealed class FileEnforcerTests
             new HashSet<string>(),
             default);
 
-        Assert.Single(applied);
-        // chown still runs because owner is safe
-        Assert.Contains(runner.Invocations, i => i.FileName == "chown");
-        Assert.DoesNotContain(runner.Invocations, i => i.FileName == "chmod");
+        ResultAssert.Failed(applied, "the mode 777 /etc/shadow is not valid");
+        Assert.Empty(runner.Invocations);
     }
 
     [Fact]
@@ -657,7 +648,7 @@ public sealed class FileEnforcerTests
             new HashSet<string>(),
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "DDS may only manage files under ");
         Assert.Empty(runner.Invocations);
     }
 
@@ -683,7 +674,7 @@ public sealed class FileEnforcerTests
                 default);
 
             Assert.Single(applied);
-            Assert.Equal($"file:set:{path}", applied[0]);
+            Assert.Equal($"file:set:{path}", applied[0].Line);
             Assert.True(File.Exists(path));
             Assert.Contains(runner.Invocations, i => i.FileName == "chown");
             Assert.Contains(runner.Invocations, i => i.FileName == "chmod");
@@ -706,7 +697,7 @@ public sealed class FileEnforcerTests
             new HashSet<string>(),
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "the policy has no content for it");
         Assert.Empty(runner.Invocations);
     }
 
@@ -721,7 +712,7 @@ public sealed class FileEnforcerTests
             new HashSet<string>(),
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "not valid base64");
         Assert.Empty(runner.Invocations);
     }
 
@@ -743,7 +734,7 @@ public sealed class FileEnforcerTests
                 default);
 
             Assert.Single(applied);
-            Assert.Equal($"[AUDIT] file:delete:{path}", applied[0]);
+            Assert.Equal($"[AUDIT] file:delete:{path}", applied[0].Line);
             Assert.True(File.Exists(path));  // audit mode: file not deleted
         }
         finally
@@ -763,7 +754,7 @@ public sealed class FileEnforcerTests
             new HashSet<string>(),
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "does not know that action");
         Assert.Empty(runner.Invocations);
     }
 }
@@ -780,6 +771,9 @@ public sealed class SystemdEnforcerTests
     [InlineData("dds.target",       true)]
     [InlineData("badunit",          false)]
     [InlineData("../sshd.service",  false)]
+    [InlineData("--root=x.service", false)]  // systemctl takes it for an option
+    [InlineData("ssh d.service",    false)]
+    [InlineData("sshd\n.service",   false)]
     [InlineData("",                 false)]
     public void UnitNameValidation(string name, bool expected)
         => Assert.Equal(expected, SystemdEnforcer.IsSafeUnitName(name));
@@ -803,7 +797,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] systemd:enable:sshd.service", applied[0]);
+        Assert.Equal("[AUDIT] systemd:enable:sshd.service", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -833,7 +827,7 @@ public sealed class SystemdEnforcerTests
             [JsonDocument.Parse("""{"unit":"badunit","action":"Start"}""").RootElement],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "the unit name must end in .service");
         Assert.Empty(runner.Invocations);
     }
 
@@ -848,7 +842,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] systemd:mask:telnet.service", applied[0]);
+        Assert.Equal("[AUDIT] systemd:mask:telnet.service", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -879,7 +873,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("systemd:unmask:telnet.service", applied[0]);
+        Assert.Equal("systemd:unmask:telnet.service", applied[0].Line);
         Assert.Single(runner.Invocations);
         Assert.Equal("systemctl", runner.Invocations[0].FileName);
         Assert.Contains("unmask", runner.Invocations[0].Arguments);
@@ -896,7 +890,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] systemd:disable:telnet.service", applied[0]);
+        Assert.Equal("[AUDIT] systemd:disable:telnet.service", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -911,7 +905,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("systemd:disable:telnet.service", applied[0]);
+        Assert.Equal("systemd:disable:telnet.service", applied[0].Line);
         Assert.Single(runner.Invocations);
         Assert.Equal("systemctl", runner.Invocations[0].FileName);
         Assert.Contains("disable", runner.Invocations[0].Arguments);
@@ -929,7 +923,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("systemd:start:ntp.service", applied[0]);
+        Assert.Equal("systemd:start:ntp.service", applied[0].Line);
         Assert.Single(runner.Invocations);
         Assert.Equal("systemctl", runner.Invocations[0].FileName);
         Assert.Contains("start", runner.Invocations[0].Arguments);
@@ -947,7 +941,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("systemd:stop:ntp.service", applied[0]);
+        Assert.Equal("systemd:stop:ntp.service", applied[0].Line);
         Assert.Single(runner.Invocations);
         Assert.Equal("systemctl", runner.Invocations[0].FileName);
         Assert.Contains("stop", runner.Invocations[0].Arguments);
@@ -965,7 +959,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("systemd:restart:sshd.service", applied[0]);
+        Assert.Equal("systemd:restart:sshd.service", applied[0].Line);
         Assert.Single(runner.Invocations);
         Assert.Equal("systemctl", runner.Invocations[0].FileName);
         Assert.Contains("restart", runner.Invocations[0].Arguments);
@@ -986,7 +980,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] systemd:configuredropin:sshd.service/dds-limits", applied[0]);
+        Assert.Equal("[AUDIT] systemd:configuredropin:sshd.service/dds-limits", applied[0].Line);
         // Audit mode: no systemctl daemon-reload should be called
         Assert.Empty(runner.Invocations);
     }
@@ -1002,7 +996,7 @@ public sealed class SystemdEnforcerTests
                 .RootElement],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "dropin_name is missing");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1020,7 +1014,7 @@ public sealed class SystemdEnforcerTests
                 """).RootElement],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "dropin_name is missing or contains characters");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1042,7 +1036,7 @@ public sealed class SystemdEnforcerTests
                 default);
 
             Assert.Single(applied);
-            Assert.Equal("systemd:configuredropin:sshd.service/dds-limits", applied[0]);
+            Assert.Equal("systemd:configuredropin:sshd.service/dds-limits", applied[0].Line);
 
             // Enforce mode: daemon-reload must be called after writing the drop-in.
             Assert.Single(runner.Invocations);
@@ -1074,7 +1068,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] systemd:removedropin:sshd.service/dds-limits", applied[0]);
+        Assert.Equal("[AUDIT] systemd:removedropin:sshd.service/dds-limits", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -1089,7 +1083,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] systemd:unmask:telnet.service", applied[0]);
+        Assert.Equal("[AUDIT] systemd:unmask:telnet.service", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -1104,7 +1098,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] systemd:start:ntp.service", applied[0]);
+        Assert.Equal("[AUDIT] systemd:start:ntp.service", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -1119,7 +1113,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] systemd:stop:ntp.service", applied[0]);
+        Assert.Equal("[AUDIT] systemd:stop:ntp.service", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -1134,7 +1128,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] systemd:restart:sshd.service", applied[0]);
+        Assert.Equal("[AUDIT] systemd:restart:sshd.service", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -1150,7 +1144,7 @@ public sealed class SystemdEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("systemd:removedropin:sshd.service/dds-limits", applied[0]);
+        Assert.Equal("systemd:removedropin:sshd.service/dds-limits", applied[0].Line);
         // Enforce mode: needReload=true triggers daemon-reload even when file does not exist.
         Assert.Single(runner.Invocations);
         Assert.Equal("systemctl", runner.Invocations[0].FileName);
@@ -1167,7 +1161,7 @@ public sealed class SystemdEnforcerTests
             [JsonDocument.Parse("""{"unit":"sshd.service","action":"RemoveDropin"}""").RootElement],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "dropin_name is missing");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1183,7 +1177,7 @@ public sealed class SystemdEnforcerTests
                 .RootElement],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "dropin_name is missing or contains characters");
         Assert.Empty(runner.Invocations);
     }
 }
@@ -1200,6 +1194,8 @@ public sealed class PackageEnforcerTests
     [InlineData("libssl1.0", true)]
     [InlineData("bad pkg",   false)]
     [InlineData("",          false)]
+    [InlineData("--download-only", false)]  // an option
+    [InlineData("openssh-server-", false)]  // "apt-get install x-" removes x
     public void PackageNameValidation(string name, bool expected)
         => Assert.Equal(expected, PackageEnforcer.IsValidPackageName(name));
 
@@ -1215,7 +1211,7 @@ public sealed class PackageEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] pkg:install:ntp", applied[0]);
+        Assert.Equal("[AUDIT] pkg:install:ntp", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -1230,7 +1226,7 @@ public sealed class PackageEnforcerTests
             new HashSet<string>(["ntp"]),
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Skipped(applied, "Did not remove the package bash: DDS did not install it.");
     }
 
     [Fact]
@@ -1244,7 +1240,7 @@ public sealed class PackageEnforcerTests
             new HashSet<string>(),
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "not a valid package name");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1275,7 +1271,7 @@ public sealed class PackageEnforcerTests
             default);
 
         // The directive tag is not emitted and no runner call is made.
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "the version is not valid");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1291,7 +1287,7 @@ public sealed class PackageEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] pkg:install:ntp", applied[0]);
+        Assert.Equal("[AUDIT] pkg:install:ntp", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -1311,7 +1307,7 @@ public sealed class PackageEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("pkg:install:vim", applied[0]);
+        Assert.Equal("pkg:install:vim", applied[0].Line);
         Assert.Contains(runner.Invocations, i => i.FileName == "zypper" && i.Arguments == "install -y vim");
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "apt-get");
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "dnf");
@@ -1350,7 +1346,7 @@ public sealed class PackageEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("pkg:remove:vim", applied[0]);
+        Assert.Equal("pkg:remove:vim", applied[0].Line);
         Assert.Contains(runner.Invocations, i => i.FileName == "zypper" && i.Arguments == "remove -y vim");
     }
 
@@ -1367,7 +1363,7 @@ public sealed class PackageEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("pkg:install:ntp", applied[0]);
+        Assert.Equal("pkg:install:ntp", applied[0].Line);
         Assert.Contains(runner.Invocations, i => i.FileName == "apt-get" && i.Arguments == "install -y ntp");
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "dnf");
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "zypper");
@@ -1385,7 +1381,7 @@ public sealed class PackageEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("pkg:remove:ntp", applied[0]);
+        Assert.Equal("pkg:remove:ntp", applied[0].Line);
         Assert.Contains(runner.Invocations, i => i.FileName == "apt-get" && i.Arguments == "remove -y ntp");
     }
 
@@ -1401,7 +1397,7 @@ public sealed class PackageEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("pkg:install:ntp", applied[0]);
+        Assert.Equal("pkg:install:ntp", applied[0].Line);
         Assert.Contains(runner.Invocations, i => i.FileName == "apt-get" && i.Arguments == "install -y ntp=1:4.2.8p15-1");
     }
 
@@ -1419,7 +1415,7 @@ public sealed class PackageEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("pkg:install:httpd", applied[0]);
+        Assert.Equal("pkg:install:httpd", applied[0].Line);
         Assert.Contains(runner.Invocations, i => i.FileName == "dnf" && i.Arguments == "install -y httpd");
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "apt-get");
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "zypper");
@@ -1439,13 +1435,13 @@ public sealed class PackageEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("pkg:remove:httpd", applied[0]);
+        Assert.Equal("pkg:remove:httpd", applied[0].Line);
         Assert.Contains(runner.Invocations, i => i.FileName == "dnf" && i.Arguments == "remove -y httpd");
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "apt-get");
     }
 
     [Fact]
-    public async Task InstallPackage_DnfBackend_WithVersion_UsesEqualsSeparator()
+    public async Task InstallPackage_DnfBackend_WithVersion_UsesDashSeparator()
     {
         var runner = new NullCommandRunner();
         runner.InvocationExitCodeOverrides[("which", "apt-get")] = 1;
@@ -1458,53 +1454,10 @@ public sealed class PackageEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("pkg:install:httpd", applied[0]);
-        Assert.Contains(runner.Invocations, i => i.FileName == "dnf" && i.Arguments == "install -y httpd=2.4.54-1");
+        Assert.Equal("pkg:install:httpd", applied[0].Line);
+        Assert.Contains(runner.Invocations, i => i.FileName == "dnf" && i.Arguments == "install -y httpd-2.4.54-1");
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "apt-get");
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "zypper");
-    }
-
-    [Fact]
-    public async Task InstallPackage_RpmBackend_CallsRpm()
-    {
-        var runner = new NullCommandRunner();
-        runner.InvocationExitCodeOverrides[("which", "apt-get")] = 1;
-        runner.InvocationExitCodeOverrides[("which", "dnf")]     = 1;
-        runner.InvocationExitCodeOverrides[("which", "zypper")]  = 1;
-        runner.InvocationExitCodeOverrides[("which", "rpm")]     = 0;
-        var enforcer = new PackageEnforcer(runner, auditOnly: false, NullLogger.Instance);
-
-        var applied = await enforcer.ApplyAsync(
-            [JsonDocument.Parse("""{"name":"bash","action":"Install"}""").RootElement],
-            new HashSet<string>(),
-            default);
-
-        Assert.Single(applied);
-        Assert.Equal("pkg:install:bash", applied[0]);
-        Assert.Contains(runner.Invocations, i => i.FileName == "rpm" && i.Arguments == "-i bash");
-        Assert.DoesNotContain(runner.Invocations, i => i.FileName == "apt-get");
-        Assert.DoesNotContain(runner.Invocations, i => i.FileName == "dnf");
-        Assert.DoesNotContain(runner.Invocations, i => i.FileName == "zypper");
-    }
-
-    [Fact]
-    public async Task InstallPackage_RpmBackend_WithVersion_UsesEqualsSeparator()
-    {
-        var runner = new NullCommandRunner();
-        runner.InvocationExitCodeOverrides[("which", "apt-get")] = 1;
-        runner.InvocationExitCodeOverrides[("which", "dnf")]     = 1;
-        runner.InvocationExitCodeOverrides[("which", "zypper")]  = 1;
-        runner.InvocationExitCodeOverrides[("which", "rpm")]     = 0;
-        var enforcer = new PackageEnforcer(runner, auditOnly: false, NullLogger.Instance);
-
-        var applied = await enforcer.ApplyAsync(
-            [JsonDocument.Parse("""{"name":"bash","action":"Install","version":"5.1.8-6.el9"}""").RootElement],
-            new HashSet<string>(),
-            default);
-
-        Assert.Single(applied);
-        Assert.Equal("pkg:install:bash", applied[0]);
-        Assert.Contains(runner.Invocations, i => i.FileName == "rpm" && i.Arguments == "-i bash=5.1.8-6.el9");
     }
 
     [Fact]
@@ -1523,7 +1476,7 @@ public sealed class PackageEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("pkg:remove:bash", applied[0]);
+        Assert.Equal("pkg:remove:bash", applied[0].Line);
         Assert.Contains(runner.Invocations, i => i.FileName == "rpm" && i.Arguments == "-e bash");
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "apt-get");
         Assert.DoesNotContain(runner.Invocations, i => i.FileName == "dnf");
@@ -1589,7 +1542,7 @@ public sealed class SysctlEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] sysctl:set:net.ipv4.ip_forward", applied[0]);
+        Assert.Equal("[AUDIT] sysctl:set:net.ipv4.ip_forward", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -1607,8 +1560,8 @@ public sealed class SysctlEnforcerTests
             default);
 
         Assert.Equal(2, applied.Count);
-        Assert.Contains("[AUDIT] sysctl:set:vm.swappiness", applied);
-        Assert.Contains("[AUDIT] sysctl:set:net.ipv4.ip_forward", applied);
+        Assert.Contains("[AUDIT] sysctl:set:vm.swappiness", applied.ConvertAll(r => r.Line));
+        Assert.Contains("[AUDIT] sysctl:set:net.ipv4.ip_forward", applied.ConvertAll(r => r.Line));
         Assert.Empty(runner.Invocations);
     }
 
@@ -1623,7 +1576,7 @@ public sealed class SysctlEnforcerTests
             default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] sysctl:delete:net.ipv4.ip_forward", applied[0]);
+        Assert.Equal("[AUDIT] sysctl:delete:net.ipv4.ip_forward", applied[0].Line);
     }
 
     [Fact]
@@ -1636,7 +1589,7 @@ public sealed class SysctlEnforcerTests
             [ParseElement("""{"key":"net.ipv4.ip-forward","value":"1","action":"Set"}""")],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "the name is missing or not valid");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1650,7 +1603,7 @@ public sealed class SysctlEnforcerTests
             [ParseElement("""{"key":"net.ipv4.ip_forward","value":"1;rm -rf /","action":"Set"}""")],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "the value contains characters that are not allowed");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1664,7 +1617,7 @@ public sealed class SysctlEnforcerTests
             [ParseElement("""{"key":"net.ipv4.ip_forward","action":"Set"}""")],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "the policy gives no value");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1678,7 +1631,7 @@ public sealed class SysctlEnforcerTests
             [ParseElement("""{"key":"net.ipv4.ip_forward","value":"1","action":"Bogus"}""")],
             default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "does not know that action");
     }
 
     [Fact]
@@ -1696,7 +1649,7 @@ public sealed class SysctlEnforcerTests
                 default);
 
             Assert.Single(applied);
-            Assert.Equal("sysctl:set:net.ipv4.ip_forward", applied[0]);
+            Assert.Equal("sysctl:set:net.ipv4.ip_forward", applied[0].Line);
 
             Assert.True(File.Exists(tmp));
             var content = await File.ReadAllTextAsync(tmp);
@@ -1731,7 +1684,7 @@ public sealed class SysctlEnforcerTests
 
             // Directive tag is still emitted (idempotent success), but no file write or runner call.
             Assert.Single(applied);
-            Assert.Equal("sysctl:set:net.ipv4.ip_forward", applied[0]);
+            Assert.Equal("sysctl:set:net.ipv4.ip_forward", applied[0].Line);
             Assert.Empty(runner.Invocations);
         }
         finally
@@ -1758,7 +1711,7 @@ public sealed class SysctlEnforcerTests
                 default);
 
             Assert.Single(applied);
-            Assert.Equal("sysctl:delete:vm.swappiness", applied[0]);
+            Assert.Equal("sysctl:delete:vm.swappiness", applied[0].Line);
 
             var content = await File.ReadAllTextAsync(tmp);
             Assert.DoesNotContain("vm.swappiness", content);
@@ -1820,16 +1773,14 @@ public sealed class SshdEnforcerTests
     }
 
     [Fact]
-    public async Task AllFieldsInvalid_NoDropinPresent_ReturnsEmpty()
+    public async Task AllFieldsInvalid_ReportsWhyAndRunsNothing()
     {
-        // All fields have invalid values → lines.Count == 0 → same cleanup path as empty object.
-        // When no dropin exists (common in CI), behaves as a no-op.
         var runner   = new NullCommandRunner();
         var enforcer = new SshdEnforcer(runner, auditOnly: false, NullLogger.Instance);
 
         var policy = ParseObject("""{"permit_root_login":"maybe","allow_users":["bad user"]}""");
         var applied = await enforcer.ApplyAsync(policy, default);
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "permit_root_login cannot be maybe");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1843,7 +1794,7 @@ public sealed class SshdEnforcerTests
         var applied = await enforcer.ApplyAsync(policy, default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] sshd:set:PasswordAuthentication=False", applied[0]);
+        Assert.Equal("[AUDIT] sshd:set:PasswordAuthentication=False", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -1857,7 +1808,7 @@ public sealed class SshdEnforcerTests
         var applied = await enforcer.ApplyAsync(policy, default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] sshd:set:PasswordAuthentication=True", applied[0]);
+        Assert.Equal("[AUDIT] sshd:set:PasswordAuthentication=True", applied[0].Line);
     }
 
     [Fact]
@@ -1870,7 +1821,7 @@ public sealed class SshdEnforcerTests
         var applied = await enforcer.ApplyAsync(policy, default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] sshd:set:PubkeyAuthentication=True", applied[0]);
+        Assert.Equal("[AUDIT] sshd:set:PubkeyAuthentication=True", applied[0].Line);
     }
 
     [Fact]
@@ -1883,7 +1834,7 @@ public sealed class SshdEnforcerTests
         var applied = await enforcer.ApplyAsync(policy, default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] sshd:set:PermitRootLogin=prohibit-password", applied[0]);
+        Assert.Equal("[AUDIT] sshd:set:PermitRootLogin=prohibit-password", applied[0].Line);
     }
 
     [Fact]
@@ -1895,7 +1846,7 @@ public sealed class SshdEnforcerTests
         var policy = ParseObject("""{"permit_root_login":"maybe"}""");
         var applied = await enforcer.ApplyAsync(policy, default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "permit_root_login cannot be maybe");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1909,7 +1860,7 @@ public sealed class SshdEnforcerTests
         var applied = await enforcer.ApplyAsync(policy, default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] sshd:set:AllowUsers=alice,bob", applied[0]);
+        Assert.Equal("[AUDIT] sshd:set:AllowUsers=alice,bob", applied[0].Line);
     }
 
     [Fact]
@@ -1922,7 +1873,7 @@ public sealed class SshdEnforcerTests
         var policy = ParseObject("""{"allow_users":["bad user"]}""");
         var applied = await enforcer.ApplyAsync(policy, default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "allow_users contains bad user, which is not a valid name");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1936,7 +1887,7 @@ public sealed class SshdEnforcerTests
         var applied = await enforcer.ApplyAsync(policy, default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] sshd:set:AllowGroups=sshusers,ops-team", applied[0]);
+        Assert.Equal("[AUDIT] sshd:set:AllowGroups=sshusers,ops-team", applied[0].Line);
     }
 
     [Fact]
@@ -1949,7 +1900,7 @@ public sealed class SshdEnforcerTests
         var policy = ParseObject("""{"allow_groups":["bad group!"]}""");
         var applied = await enforcer.ApplyAsync(policy, default);
 
-        Assert.Empty(applied);
+        ResultAssert.Failed(applied, "allow_groups contains bad group!, which is not a valid name");
         Assert.Empty(runner.Invocations);
     }
 
@@ -1970,10 +1921,10 @@ public sealed class SshdEnforcerTests
         var applied = await enforcer.ApplyAsync(policy, default);
 
         Assert.Equal(4, applied.Count);
-        Assert.Contains("[AUDIT] sshd:set:PasswordAuthentication=False",     applied);
-        Assert.Contains("[AUDIT] sshd:set:PubkeyAuthentication=True",        applied);
-        Assert.Contains("[AUDIT] sshd:set:PermitRootLogin=prohibit-password", applied);
-        Assert.Contains("[AUDIT] sshd:set:AllowGroups=sshusers",             applied);
+        Assert.Contains("[AUDIT] sshd:set:PasswordAuthentication=False",     applied.ConvertAll(r => r.Line));
+        Assert.Contains("[AUDIT] sshd:set:PubkeyAuthentication=True",        applied.ConvertAll(r => r.Line));
+        Assert.Contains("[AUDIT] sshd:set:PermitRootLogin=prohibit-password", applied.ConvertAll(r => r.Line));
+        Assert.Contains("[AUDIT] sshd:set:AllowGroups=sshusers",             applied.ConvertAll(r => r.Line));
         Assert.Empty(runner.Invocations);
     }
 
@@ -1987,10 +1938,11 @@ public sealed class SshdEnforcerTests
     [InlineData("""{"allow_groups":["sshusers"]}""",                         true)]
     [InlineData("""{}""",                                                    false)]
     [InlineData("""{"permit_root_login":"invalid"}""",                       false)]
-    [InlineData("""{"allow_users":["bad user"]}""",                          false)]
+    // A list with a mistake keeps the one that is active, so the file is still wanted.
+    [InlineData("""{"allow_users":["bad user"]}""",                          true)]
     [InlineData("""{"allow_users":[]}""",                                    false)]
-    [InlineData("""{"permit_root_login":"maybe","allow_users":["bad!"]}""",  false)]
-    [InlineData("""{"allow_groups":["bad group!"]}""",                       false)]
+    [InlineData("""{"permit_root_login":"maybe","allow_users":["bad!"]}""",  true)]
+    [InlineData("""{"allow_groups":["bad group!"]}""",                       true)]
     [InlineData("""{"allow_groups":[]}""",                                   false)]
     public void HasValidDirectives_Returns_Expected(string json, bool expected)
         => Assert.Equal(expected,
@@ -2012,19 +1964,18 @@ public sealed class SshdEnforcerTests
                 default);
 
             Assert.Equal(2, applied.Count);
-            Assert.Contains("sshd:set:PasswordAuthentication=False", applied);
-            Assert.Contains("sshd:set:PermitRootLogin=no",           applied);
+            Assert.Contains("sshd:set:PasswordAuthentication=False", applied.ConvertAll(r => r.Line));
+            Assert.Contains("sshd:set:PermitRootLogin=no",           applied.ConvertAll(r => r.Line));
 
             Assert.True(File.Exists(tmp));
             var content = await File.ReadAllTextAsync(tmp);
             Assert.Contains("PasswordAuthentication no", content);
             Assert.Contains("PermitRootLogin no",        content);
 
-            // systemctl reload sshd must be called; NullCommandRunner returns success so
-            // the ssh-unit fallback is not triggered.
-            Assert.Single(runner.Invocations);
-            Assert.Equal("systemctl",    runner.Invocations[0].FileName);
-            Assert.Equal("reload sshd",  runner.Invocations[0].Arguments);
+            // The new configuration is checked first, then loaded; NullCommandRunner
+            // returns success so the ssh-unit fallback is not triggered.
+            Assert.Equal(["/usr/sbin/sshd -t", "systemctl reload sshd", "/usr/sbin/sshd -T"],
+                runner.Invocations.Select(i => $"{i.FileName} {i.Arguments}"));
         }
         finally
         {
@@ -2047,9 +1998,10 @@ public sealed class SshdEnforcerTests
             var applied = await enforcer.ApplyAsync(null, default);
 
             Assert.Single(applied);
-            Assert.Equal("sshd:remove", applied[0]);
+            Assert.Equal("sshd:remove", applied[0].Line);
             Assert.False(File.Exists(tmp));
-            Assert.Empty(runner.Invocations);
+            // The running sshd must forget the settings too.
+            Assert.Contains(runner.Invocations, i => i.FileName == "systemctl" && i.Arguments == "reload sshd");
         }
         finally
         {
@@ -2058,7 +2010,7 @@ public sealed class SshdEnforcerTests
     }
 
     [Fact]
-    public async Task AllFieldsInvalid_EnforceMode_RemovesExistingDropin()
+    public async Task AllFieldsInvalid_EnforceMode_KeepsExistingDropin()
     {
         var tmp = Path.Combine(Path.GetTempPath(), "dds-sshd-" + Guid.NewGuid() + ".conf");
         try
@@ -2069,14 +2021,12 @@ public sealed class SshdEnforcerTests
             var enforcer = new SshdEnforcer(runner, auditOnly: false, NullLogger.Instance,
                 dropinPath: tmp);
 
-            // All fields invalid → zero lines → remove existing dropin.
             var applied = await enforcer.ApplyAsync(
                 ParseObject("""{"permit_root_login":"maybe","allow_users":["bad user"]}"""),
                 default);
 
-            Assert.Single(applied);
-            Assert.Equal("sshd:remove", applied[0]);
-            Assert.False(File.Exists(tmp));
+            ResultAssert.Failed(applied, "permit_root_login cannot be maybe");
+            Assert.True(File.Exists(tmp));
             Assert.Empty(runner.Invocations);
         }
         finally
@@ -2100,7 +2050,7 @@ public sealed class SshdEnforcerTests
             var applied = await enforcer.ApplyAsync(null, default);
 
             Assert.Single(applied);
-            Assert.Equal("[AUDIT] sshd:remove", applied[0]);
+            Assert.Equal("[AUDIT] sshd:remove", applied[0].Line);
             // Audit mode: file must NOT have been deleted.
             Assert.True(File.Exists(tmp));
             Assert.Empty(runner.Invocations);
@@ -2112,7 +2062,7 @@ public sealed class SshdEnforcerTests
     }
 
     [Fact]
-    public async Task AllFieldsInvalid_AuditOnly_DropinPresent_ReturnsAuditPrefixedTagWithoutRemovingFile()
+    public async Task AllFieldsInvalid_AuditOnly_KeepsExistingDropin()
     {
         var tmp = Path.Combine(Path.GetTempPath(), "dds-sshd-" + Guid.NewGuid() + ".conf");
         try
@@ -2123,13 +2073,11 @@ public sealed class SshdEnforcerTests
             var enforcer = new SshdEnforcer(runner, auditOnly: true, NullLogger.Instance,
                 dropinPath: tmp);
 
-            // All fields invalid → zero lines → audit mode: log intent, do not delete.
             var applied = await enforcer.ApplyAsync(
                 ParseObject("""{"permit_root_login":"maybe","allow_users":["bad user"]}"""),
                 default);
 
-            Assert.Single(applied);
-            Assert.Equal("[AUDIT] sshd:remove", applied[0]);
+            ResultAssert.Failed(applied, "permit_root_login cannot be maybe");
             Assert.True(File.Exists(tmp));
             Assert.Empty(runner.Invocations);
         }
@@ -2155,10 +2103,10 @@ public sealed class ReconcileUserEnforcerTests
         var applied = await enforcer.ReconcileStaleUsersAsync(["alice", "bob"], default);
 
         Assert.Equal(2, applied.Count);
-        Assert.Contains("user:disable:alice", applied);
-        Assert.Contains("user:disable:bob", applied);
-        Assert.Contains(runner.Invocations, i => i.FileName == "passwd" && i.Arguments.Contains("alice"));
-        Assert.Contains(runner.Invocations, i => i.FileName == "passwd" && i.Arguments.Contains("bob"));
+        Assert.Contains("user:disable:alice", applied.ConvertAll(r => r.Line));
+        Assert.Contains("user:disable:bob", applied.ConvertAll(r => r.Line));
+        Assert.Contains(runner.Invocations, i => i.FileName == "usermod" && i.Arguments == "-L -e 1 alice");
+        Assert.Contains(runner.Invocations, i => i.FileName == "usermod" && i.Arguments == "-L -e 1 bob");
     }
 
     [Fact]
@@ -2170,7 +2118,7 @@ public sealed class ReconcileUserEnforcerTests
         var applied = await enforcer.ReconcileStaleUsersAsync(["alice"], default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] user:disable:alice", applied[0]);
+        Assert.Equal("[AUDIT] user:disable:alice", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -2182,7 +2130,7 @@ public sealed class ReconcileUserEnforcerTests
 
         var applied = await enforcer.ReconcileStaleUsersAsync(["bad name!"], default);
 
-        Assert.Empty(applied);
+        ResultAssert.Skipped(applied, "it is not valid");
         Assert.Empty(runner.Invocations);
     }
 
@@ -2226,7 +2174,7 @@ public sealed class ReconcileGroupEnforcerTests
             new HashSet<string> { "alice:sudo" }, default);
 
         Assert.Single(applied);
-        Assert.Equal("user:leave-group:alice:sudo", applied[0]);
+        Assert.Equal("user:leave-group:alice:sudo", applied[0].Line);
         Assert.Contains(runner.Invocations, i => i.FileName == "gpasswd" && i.Arguments.Contains("alice") && i.Arguments.Contains("sudo"));
     }
 
@@ -2240,7 +2188,7 @@ public sealed class ReconcileGroupEnforcerTests
             new HashSet<string> { "alice:sudo" }, default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] user:leave-group:alice:sudo", applied[0]);
+        Assert.Equal("[AUDIT] user:leave-group:alice:sudo", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -2253,7 +2201,7 @@ public sealed class ReconcileGroupEnforcerTests
         var applied = await enforcer.ReconcileStaleGroupsAsync(
             new HashSet<string> { "bad name!:sudo" }, default);
 
-        Assert.Empty(applied);
+        ResultAssert.Skipped(applied, "it is not valid");
         Assert.Empty(runner.Invocations);
     }
 
@@ -2266,7 +2214,7 @@ public sealed class ReconcileGroupEnforcerTests
         var applied = await enforcer.ReconcileStaleGroupsAsync(
             new HashSet<string> { "alice:-badgroup" }, default);
 
-        Assert.Empty(applied);
+        ResultAssert.Skipped(applied, "it is not valid");
         Assert.Empty(runner.Invocations);
     }
 
@@ -2279,12 +2227,12 @@ public sealed class ReconcileGroupEnforcerTests
         var applied = await enforcer.ReconcileStaleGroupsAsync(
             new HashSet<string> { "nodecollonseparator" }, default);
 
-        Assert.Empty(applied);
+        ResultAssert.Skipped(applied, "it is not valid");
         Assert.Empty(runner.Invocations);
     }
 
     [Fact]
-    public async Task ReconcileStaleGroups_GpasswdFailure_NotRecordedAsChange()
+    public async Task ReconcileStaleGroups_GpasswdFailure_NotAMember_CountsAsDone()
     {
         var runner = new NullCommandRunner();
         runner.ExitCodeOverrides["gpasswd"] = 3;
@@ -2293,9 +2241,9 @@ public sealed class ReconcileGroupEnforcerTests
         var applied = await enforcer.ReconcileStaleGroupsAsync(
             new HashSet<string> { "alice:sudo" }, default);
 
-        // gpasswd returned non-zero (user already not a member) — not counted as a change.
-        Assert.Empty(applied);
-        Assert.Single(runner.Invocations);
+        // gpasswd returned non-zero and `id -nG` does not list the group: nothing left to do.
+        Assert.Equal(["user:leave-group:alice:sudo (alice was no longer in the group sudo.)"],
+            applied.ConvertAll(r => r.Line));
     }
 
     [Fact]
@@ -2323,7 +2271,7 @@ public sealed class ReconcileFileEnforcerTests
         var applied = enforcer.ReconcileStaleFiles(["/etc/dds/old.conf"]);
 
         Assert.Single(applied);
-        Assert.Equal("file:delete:/etc/dds/old.conf", applied[0]);
+        Assert.Equal("file:delete:/etc/dds/old.conf", applied[0].Line);
     }
 
     [Fact]
@@ -2334,7 +2282,7 @@ public sealed class ReconcileFileEnforcerTests
 
         var applied = enforcer.ReconcileStaleFiles(["relative/path"]);
 
-        Assert.Empty(applied);
+        ResultAssert.Skipped(applied, "DDS may not manage files there");
     }
 
     [Fact]
@@ -2357,7 +2305,7 @@ public sealed class ReconcileFileEnforcerTests
         var applied = enforcer.ReconcileStaleFiles(["/etc/dds/old.conf"]);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] file:delete:/etc/dds/old.conf", applied[0]);
+        Assert.Equal("[AUDIT] file:delete:/etc/dds/old.conf", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 }
@@ -2373,7 +2321,7 @@ public sealed class ReconcilePackageEnforcerTests
         var applied = await enforcer.ReconcileStalePackagesAsync(["ntp"], default);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] pkg:remove:ntp", applied[0]);
+        Assert.Equal("[AUDIT] pkg:remove:ntp", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -2385,7 +2333,7 @@ public sealed class ReconcilePackageEnforcerTests
 
         var applied = await enforcer.ReconcileStalePackagesAsync(["bad pkg"], default);
 
-        Assert.Empty(applied);
+        ResultAssert.Skipped(applied, "it is not valid");
         Assert.Empty(runner.Invocations);
     }
 
@@ -2455,7 +2403,7 @@ public sealed class ReconcileSysctlEnforcerTests
                 new HashSet<string> { "net.ipv4.ip_forward" }, CancellationToken.None);
 
             Assert.Single(applied);
-            Assert.Equal("[AUDIT] sysctl:delete:vm.swappiness", applied[0]);
+            Assert.Equal("[AUDIT] sysctl:delete:vm.swappiness", applied[0].Line);
             // Audit mode: runner must not be called (WriteDropin skips the real write).
             Assert.Empty(runner.Invocations);
             // Audit mode: file must not be modified.
@@ -2486,7 +2434,7 @@ public sealed class ReconcileSysctlEnforcerTests
                 new HashSet<string> { "net.ipv4.ip_forward" }, CancellationToken.None);
 
             Assert.Single(applied);
-            Assert.Equal("sysctl:delete:vm.swappiness", applied[0]);
+            Assert.Equal("sysctl:delete:vm.swappiness", applied[0].Line);
 
             var content = await File.ReadAllTextAsync(tmp);
             Assert.DoesNotContain("vm.swappiness", content);
@@ -2545,8 +2493,8 @@ public sealed class ReconcileSudoersEnforcerTests
             new HashSet<string> { "dds-ops", "dds-readonly" }, CancellationToken.None);
 
         Assert.Equal(2, applied.Count);
-        Assert.Contains("sudoers:delete:dds-ops", applied);
-        Assert.Contains("sudoers:delete:dds-readonly", applied);
+        Assert.Contains("sudoers:delete:dds-ops", applied.ConvertAll(r => r.Line));
+        Assert.Contains("sudoers:delete:dds-readonly", applied.ConvertAll(r => r.Line));
         Assert.Empty(runner.Invocations);
     }
 
@@ -2560,7 +2508,7 @@ public sealed class ReconcileSudoersEnforcerTests
             new HashSet<string> { "dds-ops" }, CancellationToken.None);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] sudoers:delete:dds-ops", applied[0]);
+        Assert.Equal("[AUDIT] sudoers:delete:dds-ops", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -2573,7 +2521,7 @@ public sealed class ReconcileSudoersEnforcerTests
         var applied = await enforcer.ReconcileStaleSudoersAsync(
             new HashSet<string> { "bad/name" }, CancellationToken.None);
 
-        Assert.Empty(applied);
+        ResultAssert.Skipped(applied, "it is not valid");
         Assert.Empty(runner.Invocations);
     }
 
@@ -2610,9 +2558,11 @@ public sealed class ReconcileSystemdDropinEnforcerTests
             CancellationToken.None);
 
         Assert.Equal(2, applied.Count);
-        Assert.Contains("systemd:removedropin:sshd.service/hardening", applied);
-        Assert.Contains("systemd:removedropin:dds-agent.service/limits", applied);
-        Assert.Empty(runner.Invocations);
+        Assert.Contains("systemd:removedropin:sshd.service/hardening", applied.ConvertAll(r => r.Line));
+        Assert.Contains("systemd:removedropin:dds-agent.service/limits", applied.ConvertAll(r => r.Line));
+        // Even when the files are already gone, systemd must forget them.
+        Assert.All(runner.Invocations, i => Assert.Equal("systemctl daemon-reload", $"{i.FileName} {i.Arguments}"));
+        Assert.NotEmpty(runner.Invocations);
     }
 
     [Fact]
@@ -2625,7 +2575,7 @@ public sealed class ReconcileSystemdDropinEnforcerTests
             new HashSet<string> { "sshd.service/hardening" }, CancellationToken.None);
 
         Assert.Single(applied);
-        Assert.Equal("[AUDIT] systemd:removedropin:sshd.service/hardening", applied[0]);
+        Assert.Equal("[AUDIT] systemd:removedropin:sshd.service/hardening", applied[0].Line);
         Assert.Empty(runner.Invocations);
     }
 
@@ -2638,7 +2588,7 @@ public sealed class ReconcileSystemdDropinEnforcerTests
         var applied = await enforcer.ReconcileStaleDropinsAsync(
             new HashSet<string> { "../../etc/passwd/evil" }, CancellationToken.None);
 
-        Assert.Empty(applied);
+        ResultAssert.Skipped(applied, "it is not valid");
         Assert.Empty(runner.Invocations);
     }
 

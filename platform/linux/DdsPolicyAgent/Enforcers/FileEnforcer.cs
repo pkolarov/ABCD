@@ -13,6 +13,9 @@ namespace DDS.PolicyAgent.Linux.Enforcers;
 ///   - Delete is only applied to paths in the DDS-managed set.
 ///   - SHA-256 of decoded content is verified before writing.
 ///   - Files are written atomically via a temp file + rename in the same directory.
+///   - A file that already was exactly as the policy wants it is reported as `file:exists`,
+///     never as `file:set`, so it is not recorded as written by DDS and stays when the
+///     policy is withdrawn.
 public sealed class FileEnforcer
 {
     /// Filesystem roots the agent is permitted to write under (§14.6.4).
@@ -42,197 +45,266 @@ public sealed class FileEnforcer
         _allowedPrefixes = allowedPrefixes ?? AllowedPrefixes;
     }
 
-    public async Task<List<string>> ApplyAsync(
+    public Task<List<DirectiveResult>> ApplyAsync(
         IReadOnlyList<JsonElement> directives,
         IReadOnlySet<string> managedPaths,
         CancellationToken ct)
+        => DirectiveLoop.RunAsync(
+            directives, Identify, (d, results) => ApplyOneAsync(d, managedPaths, results, ct), ct);
+
+    private static (string Tag, string Problem) Identify(JsonElement d)
     {
-        var applied = new List<string>();
-
-        foreach (var d in directives)
+        var path   = PlainText.OneLine(DirectiveJson.Str(d, "path"));
+        var action = PlainText.OneLine(DirectiveJson.Str(d, "action"));
+        var verb = action switch
         {
-            var path   = d.TryGetProperty("path",   out var p) ? p.GetString() : null;
-            var action = d.TryGetProperty("action", out var a) ? a.GetString() : null;
-
-            if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(action))
-            {
-                _log.LogWarning("FileEnforcer: directive missing path or action; skipping");
-                continue;
-            }
-
-            if (!IsSafePath(path, _allowedPrefixes))
-            {
-                _log.LogWarning("FileEnforcer: unsafe path {P}; skipping", path);
-                continue;
-            }
-
-            var tag = $"file:{action.ToLowerInvariant()}:{path}";
-
-            switch (action)
-            {
-                case "Set":
-                    if (!await ApplySetAsync(path, d, ct).ConfigureAwait(false))
-                        continue;
-                    break;
-
-                case "Delete":
-                    if (!managedPaths.Contains(path))
-                    {
-                        _log.LogWarning("FileEnforcer: {P} not DDS-managed; refusing Delete", path);
-                        continue;
-                    }
-                    ApplyDelete(path);
-                    break;
-
-                case "EnsureDir":
-                    await ApplyEnsureDirAsync(path, d, ct).ConfigureAwait(false);
-                    break;
-
-                default:
-                    _log.LogWarning("FileEnforcer: unknown action {A} for {P}; skipping", action, path);
-                    continue;
-            }
-
-            applied.Add(_auditOnly ? $"[AUDIT] {tag}" : tag);
-        }
-
-        return applied;
+            "Set"       => "write",
+            "EnsureDir" => "create the folder",
+            _           => action.ToLowerInvariant(),
+        };
+        // The exact path: the tag goes into the inventory, and clean-up deletes what is there.
+        return ($"file:{action.ToLowerInvariant()}:{DirectiveJson.Str(d, "path")}", $"Could not {verb} {path}");
     }
 
-    private async Task<bool> ApplySetAsync(string path, JsonElement d, CancellationToken ct)
+    private async Task ApplyOneAsync(
+        JsonElement d, IReadOnlySet<string> managedPaths,
+        List<DirectiveResult> results, CancellationToken ct)
     {
-        var contentB64 = d.TryGetProperty("content_b64", out var cb) ? cb.GetString() : null;
-        if (string.IsNullOrEmpty(contentB64))
+        var path   = DirectiveJson.Str(d, "path");
+        var action = DirectiveJson.Str(d, "action");
+        var (tag, problem) = Identify(d);
+
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(action))
         {
-            _log.LogWarning("FileEnforcer: Set action for {P} missing content_b64; skipping", path);
-            return false;
+            results.Add(DirectiveResult.Failed(tag,
+                "A file entry in this policy has no path or no action. Correct the policy."));
+            return;
         }
+
+        if (!IsSafePath(path, _allowedPrefixes))
+        {
+            results.Add(DirectiveResult.Failed(tag,
+                $"{problem}: DDS may only manage files under {string.Join(", ", _allowedPrefixes)}, and the path may not contain \"..\" or end with /. Correct the policy."));
+            return;
+        }
+
+        string? error;
+        switch (action)
+        {
+            case "Set":
+                (error, var wasThere) = await ApplySetAsync(
+                    path, d, managedPaths.Contains(path), ct).ConfigureAwait(false);
+                if (wasThere)
+                {
+                    results.Add(Done($"file:exists:{path}",
+                        $"{path} was already on this machine with this content. DDS will not delete it."));
+                    return;
+                }
+                break;
+
+            case "Delete":
+                if (!managedPaths.Contains(path))
+                {
+                    if (!Path.Exists(path))
+                    {
+                        results.Add(Done($"file:absent:{path}", $"{path} does not exist, so there was nothing to delete."));
+                        return;
+                    }
+                    results.Add(DirectiveResult.Skipped(tag,
+                        $"Did not delete {path}: DDS did not create it. If it should go, delete it by hand on this machine."));
+                    return;
+                }
+                results.Add(Done(tag, DeleteManaged(path)));
+                return;
+
+            case "EnsureDir":
+                error = await ApplyEnsureDirAsync(path, d, ct).ConfigureAwait(false);
+                break;
+
+            default:
+                error = "this agent does not know that action. Update the agent or correct the policy";
+                break;
+        }
+
+        results.Add(error is null ? Done(tag) : DirectiveResult.Failed(tag, $"{problem}: {error}."));
+    }
+
+    private DirectiveResult Done(string tag, string? note = null)
+        => _auditOnly ? DirectiveResult.Audited(tag) : DirectiveResult.Applied(tag, note);
+
+    /// Error is null on success, otherwise the reason the file was not written. WasThere: DDS
+    /// did not write this file and there was nothing to change.
+    private async Task<(string? Error, bool WasThere)> ApplySetAsync(
+        string path, JsonElement d, bool managed, CancellationToken ct)
+    {
+        var contentB64 = DirectiveJson.Str(d, "content_b64");
+        if (string.IsNullOrEmpty(contentB64))
+            return ("the policy has no content for it (content_b64). Correct the policy", false);
 
         byte[] bytes;
         try { bytes = Convert.FromBase64String(contentB64); }
         catch (FormatException)
         {
-            _log.LogWarning("FileEnforcer: content_b64 malformed for {P}; skipping", path);
-            return false;
+            return ("its content is not valid base64 (content_b64). Correct the policy", false);
         }
 
-        if (d.TryGetProperty("content_sha256", out var shaEl) &&
-            shaEl.ValueKind == JsonValueKind.String)
+        var expectedSha = DirectiveJson.Str(d, "content_sha256");
+        if (expectedSha is not null)
         {
-            var expectedSha = shaEl.GetString()!;
-            var actualSha   = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+            var actualSha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
             if (!string.Equals(actualSha, expectedSha.ToLowerInvariant(), StringComparison.Ordinal))
-            {
-                _log.LogWarning("FileEnforcer: SHA-256 mismatch for {P}; skipping", path);
-                return false;
-            }
+                return ("the content does not match its checksum (content_sha256). Publish the policy again", false);
         }
+
+        var invalid = CheckOwnerAndMode(d);
+        if (invalid is not null)
+            return (invalid, false);
 
         if (_auditOnly)
         {
             _log.LogInformation("[AUDIT] would write {P} ({N} bytes)", path, bytes.Length);
-            return true;
+            return (null, false);
         }
 
         var dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
 
+        // A policy that keeps failing is applied every minute; the log needs one line for it.
+        var isSame = File.Exists(path) && bytes.AsSpan().SequenceEqual(File.ReadAllBytes(path));
+        if (isSame && !managed && await HasOwnerAndModeAsync(path, d, ct).ConfigureAwait(false))
+            return (null, true);
+
         var tmp = path + ".dds-tmp";
-        await File.WriteAllBytesAsync(tmp, bytes, ct).ConfigureAwait(false);
-        await ApplyOwnerAndModeAsync(tmp, d, ct).ConfigureAwait(false);
-        File.Move(tmp, path, overwrite: true);
-        _log.LogInformation("FileEnforcer: wrote {P}", path);
-        return true;
+        var options = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+        // Content that not everybody may read must not be readable before chmod runs.
+        if (DirectiveJson.Str(d, "mode") is not null && !OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        try
+        {
+            await using (var stream = new FileStream(tmp, options))
+                await stream.WriteAsync(bytes, ct).ConfigureAwait(false);
+            // A file with the wrong owner or permissions must not go live.
+            var error = await ApplyOwnerAndModeAsync(tmp, d, ct).ConfigureAwait(false);
+            if (error is not null)
+                return (error, false);
+            File.Move(tmp, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tmp))
+                File.Delete(tmp);
+        }
+        _log.Log(isSame ? LogLevel.Debug : LogLevel.Information, "FileEnforcer: wrote {P}", path);
+        return (null, false);
     }
 
-    private void ApplyDelete(string path)
+    /// Whether a file already has the owner and the permissions the policy asks for. When it
+    /// asks for none, DDS makes files that belong to root and that nobody else can change. A
+    /// file that somebody else can change does not count: the content would not last.
+    private async Task<bool> HasOwnerAndModeAsync(string path, JsonElement d, CancellationToken ct)
+    {
+        var state = await FileState.ReadAsync(_runner, path, ct).ConfigureAwait(false);
+        return state is not null
+            && (DirectiveJson.Str(d, "owner") is { } owner ? state.IsOwnedBy(owner) : state.Uid == "0")
+            && (DirectiveJson.Str(d, "mode") is { } mode
+                ? state.Mode == Convert.ToInt32(mode, 8)
+                : !state.OthersCanWrite);
+    }
+
+    /// Deletes a file DDS wrote. Folders are left in place: other files may have been
+    /// put there since. Returns a note when there is something to tell.
+    private string? DeleteManaged(string path)
     {
         if (_auditOnly)
         {
             _log.LogInformation("[AUDIT] would delete {P}", path);
-            return;
+            return null;
         }
+
+        if (Directory.Exists(path))
+            return $"The folder {path} was left in place.";
 
         if (File.Exists(path))
         {
             File.Delete(path);
             _log.LogInformation("FileEnforcer: deleted {P}", path);
         }
+        return null;
     }
 
-    private async Task ApplyEnsureDirAsync(string path, JsonElement d, CancellationToken ct)
+    private async Task<string?> ApplyEnsureDirAsync(string path, JsonElement d, CancellationToken ct)
     {
+        var invalid = CheckOwnerAndMode(d);
+        if (invalid is not null)
+            return invalid;
+
         if (_auditOnly)
         {
             _log.LogInformation("[AUDIT] would ensure dir {P}", path);
-            return;
+            return null;
         }
 
+        var isThere = Directory.Exists(path);
         Directory.CreateDirectory(path);
-        await ApplyOwnerAndModeAsync(path, d, ct).ConfigureAwait(false);
-        _log.LogInformation("FileEnforcer: ensured dir {P}", path);
+        var error = await ApplyOwnerAndModeAsync(path, d, ct).ConfigureAwait(false);
+        if (error is null)
+            _log.Log(isThere ? LogLevel.Debug : LogLevel.Information, "FileEnforcer: ensured dir {P}", path);
+        return error;
     }
 
-    private async Task ApplyOwnerAndModeAsync(string path, JsonElement d, CancellationToken ct)
+    private static string? CheckOwnerAndMode(JsonElement d)
     {
-        if (d.TryGetProperty("owner", out var owner) && owner.ValueKind == JsonValueKind.String)
+        if (DirectiveJson.Str(d, "owner") is { } owner && !IsSafeOwner(owner))
+            return $"the owner {PlainText.OneLine(owner)} is not valid (use user or user:group). Correct the policy";
+        if (DirectiveJson.Str(d, "mode") is { } mode && !IsSafeMode(mode))
+            return $"the mode {PlainText.OneLine(mode)} is not valid (use 3 or 4 digits such as 0644). Correct the policy";
+        return null;
+    }
+
+    private async Task<string?> ApplyOwnerAndModeAsync(string path, JsonElement d, CancellationToken ct)
+    {
+        if (DirectiveJson.Str(d, "owner") is { } owner)
         {
-            var ownerVal = owner.GetString()!;
-            if (!IsSafeOwner(ownerVal))
-            {
-                _log.LogWarning("FileEnforcer: unsafe owner value {O} for {P}; skipping chown", ownerVal, path);
-            }
-            else
-            {
-                var result = await _runner
-                    .RunAsync("chown", [ownerVal, path], ct)
-                    .ConfigureAwait(false);
-                if (!result.Success)
-                    _log.LogWarning("chown failed for {P}: {Err}", path, result.Stderr);
-            }
+            var result = await _runner.RunAsync("chown", [owner, path], ct).ConfigureAwait(false);
+            if (!result.Success)
+                return PlainText.Describe("chown", result);
         }
 
-        if (d.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String)
+        if (DirectiveJson.Str(d, "mode") is { } mode)
         {
-            var modeVal = mode.GetString()!;
-            if (!IsSafeMode(modeVal))
-            {
-                _log.LogWarning("FileEnforcer: unsafe mode value {M} for {P}; skipping chmod", modeVal, path);
-            }
-            else
-            {
-                var result = await _runner
-                    .RunAsync("chmod", [modeVal, path], ct)
-                    .ConfigureAwait(false);
-                if (!result.Success)
-                    _log.LogWarning("chmod failed for {P}: {Err}", path, result.Stderr);
-            }
+            var result = await _runner.RunAsync("chmod", [mode, path], ct).ConfigureAwait(false);
+            if (!result.Success)
+                return PlainText.Describe("chmod", result);
         }
+
+        return null;
     }
 
     /// Deletes each stale DDS-managed file. Only safe, allowlisted paths are processed.
-    public List<string> ReconcileStaleFiles(IEnumerable<string> stalePaths)
+    public List<DirectiveResult> ReconcileStaleFiles(IEnumerable<string> stalePaths)
     {
-        var applied = new List<string>();
+        var results = new List<DirectiveResult>();
         foreach (var path in stalePaths)
         {
+            var tag = $"file:delete:{path}";
             if (!IsSafePath(path, _allowedPrefixes))
             {
-                _log.LogWarning("FileEnforcer: reconcile skip unsafe path {P}", path);
+                results.Add(DirectiveResult.Skipped(tag,
+                    $"Ignored the stored path {PlainText.OneLine(path)}: DDS may not manage files there."));
                 continue;
             }
-            if (_auditOnly)
+            try
             {
-                _log.LogInformation("[AUDIT] would delete stale DDS-managed file {P}", path);
-                applied.Add($"[AUDIT] file:delete:{path}");
-                continue;
+                results.Add(Done(tag, DeleteManaged(path)));
             }
-            _log.LogInformation("Reconciliation: deleting stale DDS-managed file {P}", path);
-            ApplyDelete(path);
-            applied.Add($"file:delete:{path}");
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                results.Add(DirectiveResult.Failed(tag,
+                    $"Could not delete {path}: {PlainText.Sentence(ex.Message)}"));
+            }
         }
-        return applied;
+        return results;
     }
 
     /// Validates a path against the production allowlist. Used by tests and by the static
@@ -242,7 +314,7 @@ public sealed class FileEnforcer
 
     internal static bool IsSafePath(string path, string[] allowedPrefixes)
     {
-        if (!Path.IsPathRooted(path)) return false;
+        if (!Path.IsPathRooted(path) || path.Any(char.IsControl)) return false;
         var normalized = Path.GetFullPath(path);
         if (normalized != path.TrimEnd('/')) return false;
         return allowedPrefixes.Any(prefix =>
@@ -250,10 +322,11 @@ public sealed class FileEnforcer
     }
 
     // Valid owner: "user" or "user:group" where each part is a POSIX name ([a-zA-Z0-9_.-]+, ≤32 chars).
-    // No spaces — prevents injecting extra arguments to chown (e.g. "nobody /etc/shadow").
+    // No spaces — prevents injecting extra arguments to chown (e.g. "nobody /etc/shadow") —
+    // and no "-" in front, which chown takes for an option.
     internal static bool IsSafeOwner(string owner)
     {
-        if (string.IsNullOrEmpty(owner) || owner.Length > 65) return false;
+        if (string.IsNullOrEmpty(owner) || owner.Length > 65 || owner[0] == '-') return false;
         var parts = owner.Split(':', 2);
         foreach (var part in parts)
         {

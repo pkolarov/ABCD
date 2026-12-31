@@ -5,6 +5,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
+    <!-- As in the agent, so that every test runs the way the agent does. -->
+    <InvariantGlobalization>true</InvariantGlobalization>
     <RootNamespace>DDS.PolicyAgent.Linux.Tests</RootNamespace>
   </PropertyGroup>
 

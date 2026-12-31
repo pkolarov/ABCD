@@ -1,7 +1,9 @@
 #!/bin/zsh
 # DDS Platform — postinstall script
 # Creates required directories and sets permissions.
-# Does NOT start services — bootstrap script does that after config.
+# On a first install it does NOT start services — the bootstrap script
+# does that after config. On an upgrade it starts the ones that preinstall
+# stopped: nobody else would, and the Mac would silently stay without DDS.
 set -e
 
 DDS_ROOT="/Library/Application Support/DDS"
@@ -31,6 +33,86 @@ fi
 # Copy production appsettings if not present
 if [[ ! -f "${DDS_ROOT}/appsettings.json" ]]; then
   cp /usr/local/lib/dds/appsettings.json "${DDS_ROOT}/appsettings.json" 2>/dev/null || true
+fi
+
+# `launchctl disable` by the operator is a decision that outlives an
+# upgrade. The plists ship as Disabled, but that does not show up here.
+switched_off() {
+  launchctl print-disabled system 2>/dev/null | grep -qE "\"$1\" => (disabled|true)"
+}
+
+# Right after a bootout launchd can still be busy with the old instance.
+start_service() {
+  local try
+  launchctl enable "system/$1" 2>/dev/null || true
+  for try in 1 2 3 4 5; do
+    launchctl bootstrap system "/Library/LaunchDaemons/$1.plist" 2>/dev/null && return 0
+    launchctl print "system/$1" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+
+SETTINGS="${DDS_ROOT}/appsettings.json"
+SOCKET="unix:${DDS_ROOT}/dds.sock"
+has_setting() { grep -qE "\"$1\"[[:space:]]*:[[:space:]]*\"$2" "${SETTINGS}" 2>/dev/null; }
+
+# A Mac that joined with an early version has no key of its node in the
+# settings of the agent, and still the node's old address. Such an agent
+# applies nothing, and no later step repairs it.
+repair_agent_settings() {
+  local pass
+  if has_setting NodeBaseUrl 'http://(127\.0\.0\.1|localhost):5551/?"' \
+      && grep -qE "^[[:space:]]*api_addr[[:space:]]*=[[:space:]]*\"${SOCKET}\"" "${DDS_ROOT}/dds.toml" 2>/dev/null; then
+    sed -i '' -E "s#(\"NodeBaseUrl\"[[:space:]]*:[[:space:]]*\")[^\"]*\"#\1${SOCKET}\"#" "${SETTINGS}" || return 1
+  fi
+  has_setting PinnedNodePubkeyB64 '[^"]' && return 0
+  # Without this file the command would make a new identity.
+  [[ -f "${DDS_ROOT}/node-data/node_key.bin" ]] || return 1
+  pass="$(/usr/local/sbin/dds-keychain-unseal 2>/dev/null)" || pass=""
+  [[ -z "${pass}" ]] || export DDS_NODE_PASSPHRASE="${pass}"
+  /usr/local/bin/dds-node stamp-agent-pubkey --data-dir "${DDS_ROOT}/node-data" --config-dir "${DDS_ROOT}" --keep-existing >/dev/null
+}
+
+# Before this version an agent without settings failed every 10 seconds
+# and filled its log without end. Keep the last part.
+shorten_agent_log() {
+  local log=/var/log/dds-policyagent.err size
+  size="$(stat -f %z "${log}" 2>/dev/null)" || return 0
+  (( size > 100000000 )) || return 0
+  tail -c 1000000 "${log}" > "${log}.short" && cat "${log}.short" > "${log}"
+  rm -f "${log}.short"
+}
+shorten_agent_log
+
+# The admission certificate is what a Mac has once it belongs to a domain.
+if [[ -f "${DDS_ROOT}/node-data/admission.cbor" ]]; then
+  services=(com.dds.node com.dds.watchdog)
+  agent_ready=0
+  if ( repair_agent_settings ) && has_setting DeviceUrn 'urn:'; then
+    agent_ready=1
+    services+=(com.dds.policyagent)
+  fi
+  failed=()
+  for service in "${services[@]}"; do
+    switched_off "${service}" || start_service "${service}" || failed+=("${service}")
+  done
+  version="$(/usr/local/bin/dds-node version 2>/dev/null | awk '/^dds-node / { print $2; exit }')" || version=""
+  echo ""
+  if (( ${#failed} == 0 )); then
+    echo "DDS was upgraded to ${version:-the new version} and restarted. Check it with: sudo dds-status"
+  else
+    # The files are installed, so this must not fail the whole package.
+    echo "DDS was upgraded to ${version:-the new version}, but did not start again: ${(j:, :)failed}."
+    echo "Restart this Mac, then check with: sudo dds-status"
+  fi
+  if (( ! agent_ready )) && ! switched_off com.dds.policyagent; then
+    echo "No policies are applied on this Mac: the setup of its policy agent is not finished."
+    if [[ -f "${DDS_ROOT}/node-data/setup.env" ]]; then echo "Finish it with: sudo dds-bootstrap-domain"
+    else echo "Finish it with: sudo dds-node provision --resume"; fi
+  fi
+  echo ""
+  exit 0
 fi
 
 cat <<'EOF'

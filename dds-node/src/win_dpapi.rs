@@ -14,6 +14,7 @@
 
 #![cfg(windows)]
 
+use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
@@ -53,6 +54,24 @@ pub fn seal(plaintext: &[u8]) -> Result<Vec<u8>, String> {
         unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
     unsafe { LocalFree(output.pbData as *mut _) };
     Ok(blob)
+}
+
+/// The passphrase sealed in the file at `path`, or `None` without that file.
+pub fn unseal_file(path: &Path) -> Result<Option<Zeroizing<String>>, String> {
+    let blob = match std::fs::read(path) {
+        Ok(blob) => blob,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to read sealed passphrase from {}: {e}",
+                path.display()
+            ));
+        }
+    };
+    let plaintext =
+        unseal(&blob).map_err(|e| format!("DPAPI unseal of {} failed: {e}", path.display()))?;
+    let text = std::str::from_utf8(&plaintext).map_err(|_| "DPAPI blob is not valid UTF-8")?;
+    Ok(Some(Zeroizing::new(text.trim().to_string())))
 }
 
 /// Unseal a DPAPI blob produced by [`seal`].

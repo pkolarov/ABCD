@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     DDS Entra-Only Unsupported Host E2E Test (AD-16)
@@ -102,18 +102,18 @@ try {
 
     Write-Step 1 "IPC_ERROR::UNSUPPORTED_HOST (20) must be defined in the bridge IPC header"
 
-    $ipcHeader = Join-Path $repoRoot "platform\windows\native\DdsBridgeIPC\ipc_protocol.h"
+    $ipcHeader = Join-Path $repoRoot "platform\windows\native\DdsCommon\IpcErrorCodes.h"
     if (-not (Test-Path $ipcHeader)) {
-        Write-Skip "ipc_protocol.h not found — build DdsNative.sln first"
+        Write-Fail "IpcErrorCodes.h not found at $ipcHeader"
     } else {
         $content = Get-Content $ipcHeader -Raw
-        # The spec mandates numeric value 20 for UNSUPPORTED_HOST (ipc_protocol.h, namespace IPC_ERROR).
+        # The spec mandates numeric value 20 for UNSUPPORTED_HOST (IpcErrorCodes.h, namespace IPC_ERROR).
         if ($content -match "UNSUPPORTED_HOST\s*=\s*20") {
-            Write-Pass "UNSUPPORTED_HOST = 20 found in ipc_protocol.h"
+            Write-Pass "UNSUPPORTED_HOST = 20 found in IpcErrorCodes.h"
         } elseif ($content -match "UNSUPPORTED_HOST") {
             Write-Fail "UNSUPPORTED_HOST found but numeric value is not 20 (spec §11.2 pin)"
         } else {
-            Write-Fail "UNSUPPORTED_HOST not defined in ipc_protocol.h"
+            Write-Fail "UNSUPPORTED_HOST not defined in IpcErrorCodes.h"
         }
     }
 
@@ -215,11 +215,11 @@ try {
             Write-Pass "CP binary contains canonical Entra-only unsupported message"
         } else {
             # Check source instead (the binary may strip the string in some builds).
-            $cpSrc = Join-Path $repoRoot "platform\windows\native\DdsCredentialProvider\CDdsCredential.cpp"
+            $cpSrc = Join-Path $repoRoot "platform\windows\native\DdsCommon\UserMessages.h"
             if (Test-Path $cpSrc) {
                 $src = Get-Content $cpSrc -Raw
                 if ($src -match $canonicalPattern) {
-                    Write-Pass "CP source (CDdsCredential.cpp) contains canonical Entra-only unsupported message"
+                    Write-Pass "CP source (UserMessages.h) contains canonical Entra-only unsupported message"
                 } else {
                     Write-Fail "Canonical Entra-only unsupported string not found in CP source or binary"
                 }

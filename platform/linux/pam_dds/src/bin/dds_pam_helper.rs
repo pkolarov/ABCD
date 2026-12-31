@@ -50,7 +50,46 @@ use std::env;
 use std::io::Read;
 use std::process;
 
-use pam_dds::HelperOutcome;
+use std::time::{Duration, Instant};
+
+use pam_dds::{HelperOutcome, Problem, TOUCH_LINE, TOUCH_LINE_ENV};
+
+// ─── limits and failures ──────────────────────────────────────────────────────
+
+/// The node is on the same machine; without a limit a stuck one would hold up
+/// every login.
+const NODE_LIMIT: Duration = Duration::from_secs(10);
+/// Listing keys and asking one whether it knows a person.
+const TOOL_LIMIT: Duration = Duration::from_secs(10);
+/// Waiting for a touch; keys give up after about 30 seconds themselves.
+const TOUCH_LIMIT: Duration = Duration::from_secs(60);
+
+/// What to tell the person, and the detail for the log.
+#[derive(Debug)]
+struct Failure {
+    problem: Problem,
+    detail: String,
+}
+
+impl Failure {
+    fn new(problem: Problem, detail: impl Into<String>) -> Self {
+        Self {
+            problem,
+            detail: detail.into(),
+        }
+    }
+
+    fn context(mut self, what: &str) -> Self {
+        self.detail = format!("{what}: {}", self.detail);
+        self
+    }
+}
+
+impl From<String> for Failure {
+    fn from(detail: String) -> Self {
+        Self::new(Problem::Other, detail)
+    }
+}
 
 // ─── HTTP types mirrored from dds-node ────────────────────────────────────────
 
@@ -218,15 +257,36 @@ fn parse_args() -> Args {
 // ─── HTTP over Unix Domain Socket ─────────────────────────────────────────────
 
 #[cfg(unix)]
-async fn uds_get(sock_path: &str, path: &str) -> Result<Bytes, String> {
+async fn connect(sock_path: &str) -> Result<tokio::net::UnixStream, Failure> {
+    tokio::net::UnixStream::connect(sock_path)
+        .await
+        .map_err(|e| {
+            let problem = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => Problem::NoAccess,
+                _ => Problem::NodeDown,
+            };
+            Failure::new(problem, format!("connect to {sock_path}: {e}"))
+        })
+}
+
+#[cfg(unix)]
+async fn in_time<T>(
+    limit: Duration,
+    call: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        let detail = format!("no answer within {} seconds", limit.as_secs());
+        Err(Failure::new(Problem::NodeSilent, detail))
+    })
+}
+
+#[cfg(unix)]
+async fn uds_get(sock_path: &str, path: &str) -> Result<Bytes, Failure> {
     use http_body_util::{BodyExt, Empty};
     use hyper::client::conn::http1;
     use hyper_util::rt::TokioIo;
-    use tokio::net::UnixStream;
 
-    let stream = UnixStream::connect(sock_path)
-        .await
-        .map_err(|e| format!("connect to {sock_path}: {e}"))?;
+    let stream = connect(sock_path).await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = http1::handshake::<_, Empty<Bytes>>(io)
         .await
@@ -248,7 +308,7 @@ async fn uds_get(sock_path: &str, path: &str) -> Result<Bytes, String> {
         .map_err(|e| format!("send GET {path}: {e}"))?;
 
     if !resp.status().is_success() {
-        return Err(format!("HTTP {} for GET {path}", resp.status().as_u16()));
+        return Err(format!("HTTP {} for GET {path}", resp.status().as_u16()).into());
     }
 
     let collected = resp
@@ -264,18 +324,15 @@ async fn uds_post_json<T: Serialize>(
     sock_path: &str,
     path: &str,
     body: &T,
-) -> Result<Bytes, String> {
+) -> Result<Bytes, Failure> {
     use http_body_util::{BodyExt, Full};
     use hyper::client::conn::http1;
     use hyper_util::rt::TokioIo;
-    use tokio::net::UnixStream;
 
     let json = serde_json::to_vec(body).map_err(|e| format!("serialize: {e}"))?;
     let content_len = json.len().to_string();
 
-    let stream = UnixStream::connect(sock_path)
-        .await
-        .map_err(|e| format!("connect to {sock_path}: {e}"))?;
+    let stream = connect(sock_path).await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = http1::handshake::<_, Full<Bytes>>(io)
         .await
@@ -307,7 +364,15 @@ async fn uds_post_json<T: Serialize>(
             .map(|c| c.to_bytes())
             .unwrap_or_default();
         let msg = String::from_utf8_lossy(&body_bytes);
-        return Err(format!("HTTP {status} for POST {path}: {msg}"));
+        let refused = if status == 403 {
+            Problem::NotSetUp
+        } else {
+            Problem::Other
+        };
+        return Err(Failure::new(
+            refused,
+            format!("HTTP {status} for POST {path}: {msg}"),
+        ));
     }
 
     let collected = resp
@@ -339,13 +404,16 @@ fn read_assertion_json(path: &str) -> Result<PrecomputedAssertion, String> {
 /// authorizations) by.
 const AGENT_CONFIG_PATH: &str = "/etc/dds/policy-agent.json";
 
-/// Extract `DeviceUrn` from the policy agent's JSON config.
+/// Extract `DeviceUrn` from the policy agent's JSON config: from its
+/// `DdsPolicyAgent` section, or from the top level in hand-written files.
+/// The packages ship `__DEVICE_URN__`, which enrollment fills in.
 fn device_urn_from_agent_config_json(json: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    v.get("DeviceUrn")
+    v.pointer("/DdsPolicyAgent/DeviceUrn")
+        .or_else(|| v.get("DeviceUrn"))
         .and_then(|d| d.as_str())
         .map(str::trim)
-        .filter(|d| !d.is_empty())
+        .filter(|d| !d.is_empty() && !d.starts_with("__"))
         .map(str::to_owned)
 }
 
@@ -488,6 +556,175 @@ fn unwrap_cbor_bstr(bytes: &[u8]) -> Result<&[u8], String> {
         .ok_or_else(|| "CBOR byte string: declared length exceeds remaining input".to_owned())
 }
 
+/// Run a tool that has to finish within `limit`.
+fn run_tool(
+    tool: &str,
+    args: &[&str],
+    stdin: &str,
+    limit: Duration,
+) -> Result<std::process::Output, Failure> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new(tool)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            let problem = if e.kind() == std::io::ErrorKind::NotFound {
+                Problem::Incomplete
+            } else {
+                Problem::Other
+            };
+            Failure::new(problem, format!("run {tool} (from libfido2-tools): {e}"))
+        })?;
+    if let Some(mut pipe) = child.stdin.take() {
+        let _ = pipe.write_all(stdin.as_bytes());
+    }
+    // The output is a few short lines and fits into the pipe.
+    let deadline = Instant::now() + limit;
+    while child
+        .try_wait()
+        .map_err(|e| format!("{tool}: {e}"))?
+        .is_none()
+    {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let detail = format!("{tool} did not finish in {} seconds", limit.as_secs());
+            return Err(Failure::new(Problem::NotTouched, detail));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| format!("{tool}: {e}").into())
+}
+
+/// What a key answers to "do you know this person?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    Yes,
+    No,
+    /// The key did not say; only a login attempt will tell.
+    Unsure,
+}
+
+fn known_from_tool(success: bool, stderr: &str) -> Known {
+    if success || stderr.contains("USER_PRESENCE_REQUIRED") {
+        // The second is how a U2F key says yes.
+        Known::Yes
+    } else if stderr.contains("NO_CREDENTIALS") {
+        Known::No
+    } else {
+        Known::Unsure
+    }
+}
+
+/// Which keys to try with which credential, best first: every key is asked,
+/// without a touch, so that the right one of several blinks and a wrong one
+/// is recognised at once.
+fn keys_to_try<'a>(
+    devices: &'a [String],
+    candidates: &'a [LoginCandidate],
+    mut ask: impl FnMut(&str, &LoginCandidate) -> Known,
+) -> Vec<(&'a str, &'a LoginCandidate)> {
+    let mut unsure = Vec::new();
+    for device in devices {
+        for candidate in candidates {
+            match ask(device, candidate) {
+                Known::Yes => return vec![(device, candidate)],
+                Known::No => {}
+                Known::Unsure => unsure.push((device.as_str(), candidate)),
+            }
+        }
+    }
+    unsure
+}
+
+fn touch_failure(stderr: &str) -> Failure {
+    let problem = if stderr.contains("NO_CREDENTIALS") {
+        Problem::WrongKey
+    } else if stderr.contains("TIMEOUT") || stderr.contains("OPERATION_DENIED") {
+        Problem::NotTouched
+    } else {
+        Problem::Other
+    };
+    Failure::new(problem, format!("fido2-assert: {}", stderr.trim()))
+}
+
+fn credential_id_bytes(b64: &str) -> Result<Vec<u8>, String> {
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    URL_SAFE_NO_PAD
+        .decode(b64)
+        .or_else(|_| STANDARD.decode(b64))
+        .map_err(|e| format!("decode credential id: {e}"))
+}
+
+/// Ask a key, without a touch, whether it has this credential. The key signs
+/// a fixed text and not the node's challenge, so the answer is of no use for
+/// a login.
+fn ask_key(device: &str, candidate: &LoginCandidate) -> Known {
+    use base64::engine::general_purpose::STANDARD;
+    use sha2::Digest;
+
+    let Ok(credential_id) = credential_id_bytes(&candidate.credential_id) else {
+        return Known::Unsure;
+    };
+    let stdin = format!(
+        "{}\n{}\n{}\n",
+        STANDARD.encode(sha2::Sha256::digest(b"dds: is this key registered?")),
+        candidate.rp_id,
+        STANDARD.encode(credential_id)
+    );
+    match run_tool(
+        "fido2-assert",
+        &["-G", "-t", "up=false", device],
+        &stdin,
+        TOOL_LIMIT,
+    ) {
+        Ok(out) => known_from_tool(out.status.success(), &String::from_utf8_lossy(&out.stderr)),
+        Err(_) => Known::Unsure,
+    }
+}
+
+/// Find the plugged-in key that belongs to one of the candidates and have it
+/// sign the node's challenge.
+fn assert_with_any_key(
+    challenge_b64url: &str,
+    candidates: &[LoginCandidate],
+) -> Result<PrecomputedAssertion, Failure> {
+    let listed = run_tool("fido2-token", &["-L"], "", TOOL_LIMIT)?;
+    let devices = parse_fido2_token_devices(&String::from_utf8_lossy(&listed.stdout));
+    if devices.is_empty() {
+        return Err(Failure::new(
+            Problem::NoKey,
+            "fido2-token -L lists no security key",
+        ));
+    }
+    let mut failure = Failure::new(
+        Problem::WrongKey,
+        format!(
+            "none of the {} security key(s) is registered",
+            devices.len()
+        ),
+    );
+    for (device, candidate) in keys_to_try(&devices, candidates, ask_key) {
+        match try_fido2_assert_tool(
+            device,
+            challenge_b64url,
+            &candidate.rp_id,
+            &candidate.credential_id,
+        ) {
+            Ok(a) => return Ok(a),
+            Err(f) => failure = f,
+        }
+    }
+    Err(failure)
+}
+
 /// Collect a FIDO2 assertion for one enrolled credential with the
 /// `fido2-assert` tool from `libfido2-tools`, following the libfido2
 /// manual (`fido2-assert -G [-bdhpruv] [-t option] [-i input_file]
@@ -505,35 +742,13 @@ fn unwrap_cbor_bstr(bytes: &[u8]) -> Result<&[u8], String> {
 /// the UP flag). This path has been written against the manual and unit
 /// tests; it still needs a run against real hardware.
 fn try_fido2_assert_tool(
+    device: &str,
     challenge_b64url: &str,
     rp_id: &str,
     credential_id_b64url: &str,
-) -> Result<PrecomputedAssertion, String> {
+) -> Result<PrecomputedAssertion, Failure> {
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use sha2::Digest;
-
-    let which = |tool: &str| -> Result<String, String> {
-        let out = std::process::Command::new("which")
-            .arg(tool)
-            .output()
-            .map_err(|e| format!("which {tool}: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("{tool} not found on PATH"));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
-    let assert_tool = which("fido2-assert")?;
-    let token_tool = which("fido2-token")?;
-
-    let listed = std::process::Command::new(&token_tool)
-        .arg("-L")
-        .output()
-        .map_err(|e| format!("run fido2-token -L: {e}"))?;
-    let devices = parse_fido2_token_devices(&String::from_utf8_lossy(&listed.stdout));
-    let device = devices
-        .first()
-        .cloned()
-        .ok_or("no FIDO2 authenticator found (fido2-token -L listed none)")?;
 
     // clientDataJSON around the node's challenge; the node re-derives the
     // hash from this JSON and checks challenge + origin.
@@ -541,10 +756,7 @@ fn try_fido2_assert_tool(
         r#"{{"type":"webauthn.get","challenge":"{challenge_b64url}","origin":"https://{rp_id}"}}"#
     );
     let client_data_hash = sha2::Sha256::digest(client_data_json.as_bytes());
-    let credential_id_bytes = URL_SAFE_NO_PAD
-        .decode(credential_id_b64url)
-        .or_else(|_| STANDARD.decode(credential_id_b64url))
-        .map_err(|e| format!("decode credential id: {e}"))?;
+    let credential_id_bytes = credential_id_bytes(credential_id_b64url)?;
     let stdin_payload = format!(
         "{}\n{}\n{}\n",
         STANDARD.encode(client_data_hash),
@@ -552,26 +764,19 @@ fn try_fido2_assert_tool(
         STANDARD.encode(&credential_id_bytes)
     );
 
-    eprintln!("[dds-pam-helper] Touch your FIDO2 authenticator to log in…");
-    let output = std::process::Command::new(&assert_tool)
-        .args(["-G", "-p", &device])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-        .and_then(|mut child| {
-            use std::io::Write;
-            if let Some(stdin) = child.stdin.as_mut() {
-                let _ = stdin.write_all(stdin_payload.as_bytes());
-            }
-            child.wait_with_output()
-        })
-        .map_err(|e| format!("run fido2-assert: {e}"))?;
+    if env::var_os(TOUCH_LINE_ENV).is_some() {
+        println!("{TOUCH_LINE}");
+    } else {
+        eprintln!("[dds-pam-helper] Touch your security key to log in.");
+    }
+    let output = run_tool(
+        "fido2-assert",
+        &["-G", "-p", device],
+        &stdin_payload,
+        TOUCH_LIMIT,
+    )?;
     if !output.status.success() {
-        return Err(format!(
-            "fido2-assert exited {}",
-            output.status.code().unwrap_or(-1)
-        ));
+        return Err(touch_failure(&String::from_utf8_lossy(&output.stderr)));
     }
     let parsed = parse_fido2_assert_output(&String::from_utf8_lossy(&output.stdout))?;
 
@@ -620,13 +825,18 @@ fn emit_outcome(outcome: &HelperOutcome) -> ! {
     }
 }
 
-fn emit_error(msg: impl Into<String>) -> ! {
+fn emit_failure(failure: Failure) -> ! {
     emit_outcome(&HelperOutcome {
         ok: false,
         session_id: None,
-        error: Some(msg.into()),
+        error: Some(failure.detail),
         authorized_user: None,
+        problem: Some(failure.problem),
     });
+}
+
+fn emit_error(msg: impl Into<String>) -> ! {
+    emit_failure(Failure::from(msg.into()))
 }
 
 #[cfg(unix)]
@@ -639,9 +849,12 @@ async fn main() {
     });
 
     // 1. Fetch a server-issued challenge.
-    let challenge_bytes = uds_get(&args.node_sock, "/v1/session/challenge")
-        .await
-        .unwrap_or_else(|e| emit_error(format!("fetch challenge: {e}")));
+    let challenge_bytes = in_time(
+        NODE_LIMIT,
+        uds_get(&args.node_sock, "/v1/session/challenge"),
+    )
+    .await
+    .unwrap_or_else(|e| emit_failure(e.context("fetch challenge")));
 
     let challenge_resp: ChallengeResponse = serde_json::from_slice(&challenge_bytes)
         .unwrap_or_else(|e| emit_error(format!("parse challenge response: {e}")));
@@ -653,8 +866,12 @@ async fn main() {
             .and_then(|j| device_urn_from_agent_config_json(&j))
     });
     let device_urn = device_urn.unwrap_or_else(|| {
-        emit_error(format!(
-            "device URN unknown: pass --device-urn or set DeviceUrn in {AGENT_CONFIG_PATH}"
+        emit_failure(Failure::new(
+            Problem::Incomplete,
+            format!(
+                "this machine is not enrolled: DeviceUrn is not filled in in {AGENT_CONFIG_PATH}; \
+                 enroll it, or set device_urn= in the PAM configuration"
+            ),
         ))
     });
 
@@ -668,32 +885,19 @@ async fn main() {
             urlencode(&device_urn),
             urlencode(&user)
         );
-        let options_bytes = uds_get(&args.node_sock, &query)
+        let options_bytes = in_time(NODE_LIMIT, uds_get(&args.node_sock, &query))
             .await
-            .unwrap_or_else(|e| emit_error(format!("fetch login options: {e}")));
+            .unwrap_or_else(|e| emit_failure(e.context("fetch login options")));
         let options: LoginOptionsResponse = serde_json::from_slice(&options_bytes)
             .unwrap_or_else(|e| emit_error(format!("parse login options: {e}")));
         if options.candidates.is_empty() {
-            emit_error(format!(
-                "no enrolled DDS user is authorized to log in as '{user}' on this device"
+            emit_failure(Failure::new(
+                Problem::NotSetUp,
+                format!("no enrolled DDS user is authorized to log in as '{user}' on this device"),
             ));
         }
-        let mut last_err = String::from("no candidate credential produced an assertion");
-        let mut found = None;
-        for cand in &options.candidates {
-            match try_fido2_assert_tool(
-                &challenge_resp.challenge_b64url,
-                &cand.rp_id,
-                &cand.credential_id,
-            ) {
-                Ok(a) => {
-                    found = Some(a);
-                    break;
-                }
-                Err(e) => last_err = e,
-            }
-        }
-        found.unwrap_or_else(|| emit_error(format!("FIDO2 assertion: {last_err}")))
+        assert_with_any_key(&challenge_resp.challenge_b64url, &options.candidates)
+            .unwrap_or_else(|e| emit_failure(e))
     };
 
     // 4. Submit the assertion to dds-node. The subject hint is audit-only;
@@ -712,9 +916,12 @@ async fn main() {
         duration_secs: Some(args.duration_secs),
     };
 
-    let session_bytes = uds_post_json(&args.node_sock, "/v1/session/assert", &request)
-        .await
-        .unwrap_or_else(|e| emit_error(format!("session assert: {e}")));
+    let session_bytes = in_time(
+        NODE_LIMIT,
+        uds_post_json(&args.node_sock, "/v1/session/assert", &request),
+    )
+    .await
+    .unwrap_or_else(|e| emit_failure(e.context("session assert")));
 
     let session: SessionResponse = serde_json::from_slice(&session_bytes)
         .unwrap_or_else(|e| emit_error(format!("parse session response: {e}")));
@@ -727,9 +934,12 @@ async fn main() {
         session_token_cbor_b64: session.token_cbor_b64.clone(),
         username: user.clone(),
     };
-    let auth_bytes = uds_post_json(&args.node_sock, "/v1/linux/account/authorize", &authorize)
-        .await
-        .unwrap_or_else(|e| emit_error(format!("account authorization refused: {e}")));
+    let auth_bytes = in_time(
+        NODE_LIMIT,
+        uds_post_json(&args.node_sock, "/v1/linux/account/authorize", &authorize),
+    )
+    .await
+    .unwrap_or_else(|e| emit_failure(e.context("account authorization refused")));
     let auth: AuthorizeResponse = serde_json::from_slice(&auth_bytes)
         .unwrap_or_else(|e| emit_error(format!("parse authorization response: {e}")));
     if auth.username != user {
@@ -745,6 +955,7 @@ async fn main() {
         session_id: Some(session.session_id),
         error: None,
         authorized_user: Some(auth.username),
+        problem: None,
     });
 }
 
@@ -870,6 +1081,7 @@ mod tests {
             session_id: Some("sess-xyz".to_owned()),
             error: None,
             authorized_user: None,
+            problem: None,
         };
         let json = serde_json::to_string(&o).unwrap();
         let back = HelperOutcome::from_stdout(json.as_bytes()).unwrap();
@@ -877,16 +1089,108 @@ mod tests {
         assert_eq!(back.session_id.as_deref(), Some("sess-xyz"));
     }
 
+    /// The file the packages install, as it is and after enrollment.
     #[test]
     fn device_urn_from_agent_config() {
-        let j = r#"{"DeviceUrn":"urn:vouchsafe:device.abc","NodeSock":"/x"}"#;
+        let shipped = include_str!("../../../packaging/config/policy-agent.json");
+        assert!(device_urn_from_agent_config_json(shipped).is_none());
+        let enrolled = shipped.replace("__DEVICE_URN__", "urn:vouchsafe:device.abc");
         assert_eq!(
-            device_urn_from_agent_config_json(j).as_deref(),
+            device_urn_from_agent_config_json(&enrolled).as_deref(),
+            Some("urn:vouchsafe:device.abc")
+        );
+        let flat = r#"{"DeviceUrn":"urn:vouchsafe:device.abc","NodeSock":"/x"}"#;
+        assert_eq!(
+            device_urn_from_agent_config_json(flat).as_deref(),
             Some("urn:vouchsafe:device.abc")
         );
         assert!(device_urn_from_agent_config_json(r#"{"DeviceUrn":""}"#).is_none());
         assert!(device_urn_from_agent_config_json("{}").is_none());
         assert!(device_urn_from_agent_config_json("nope").is_none());
+    }
+
+    fn candidates(ids: &[&str]) -> Vec<LoginCandidate> {
+        ids.iter()
+            .map(|id| LoginCandidate {
+                subject_urn: "urn:x".into(),
+                credential_id: id.to_string(),
+                rp_id: "dds.local".into(),
+                display_name: "Alice".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_plugged_in_key_is_asked() {
+        let devices = ["/dev/a".to_string(), "/dev/b".to_string()];
+        let people = candidates(&["one", "two"]);
+        let mut asked = 0;
+        let found = keys_to_try(&devices, &people, |device, c| {
+            asked += 1;
+            if device == "/dev/b" && c.credential_id == "one" {
+                Known::Yes
+            } else {
+                Known::Unsure
+            }
+        });
+        // Only the key that said yes has to be touched.
+        assert_eq!(asked, 3);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].0, &*found[0].1.credential_id), ("/dev/b", "one"));
+
+        assert!(keys_to_try(&devices, &people, |_, _| Known::No).is_empty());
+        let unsure = keys_to_try(&devices, &people, |d, _| {
+            if d == "/dev/a" {
+                Known::No
+            } else {
+                Known::Unsure
+            }
+        });
+        assert_eq!(unsure.len(), 2);
+        assert!(unsure.iter().all(|(d, _)| *d == "/dev/b"));
+    }
+
+    #[test]
+    fn answers_of_the_key_tool() {
+        let e = |code: &str| format!("fido2-assert: fido_dev_get_assert: {code}");
+        for (success, stderr, known) in [
+            (true, String::new(), Known::Yes),
+            (false, e("FIDO_ERR_USER_PRESENCE_REQUIRED"), Known::Yes),
+            (false, e("FIDO_ERR_NO_CREDENTIALS"), Known::No),
+            (false, e("FIDO_ERR_TX"), Known::Unsure),
+        ] {
+            assert_eq!(known_from_tool(success, &stderr), known, "{stderr}");
+        }
+        for (code, problem) in [
+            ("FIDO_ERR_NO_CREDENTIALS", Problem::WrongKey),
+            ("FIDO_ERR_USER_ACTION_TIMEOUT", Problem::NotTouched),
+            ("FIDO_ERR_ACTION_TIMEOUT", Problem::NotTouched),
+            ("FIDO_ERR_OPERATION_DENIED", Problem::NotTouched),
+            ("FIDO_ERR_RX", Problem::Other),
+        ] {
+            let f = touch_failure(&e(code));
+            assert_eq!(f.problem, problem, "{code}");
+            assert!(f.detail.contains(code));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_that_does_not_answer_does_not_hold_up_the_login() {
+        let call = std::future::pending::<Result<(), Failure>>();
+        let f = in_time(Duration::from_millis(50), call).await.unwrap_err();
+        assert_eq!(f.problem, Problem::NodeSilent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_hangs_or_is_missing_does_not_hold_up_the_login() {
+        let start = Instant::now();
+        let f = run_tool("sleep", &["30"], "", Duration::from_millis(200)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(f.problem, Problem::NotTouched);
+        let f = run_tool("dds-no-such-tool", &[], "", TOOL_LIMIT).unwrap_err();
+        assert_eq!(f.problem, Problem::Incomplete);
     }
 
     #[test]

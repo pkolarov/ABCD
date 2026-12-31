@@ -80,7 +80,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libudev-dev
 
       - name: Build dds CLI
-        run: cargo build -p dds-cli --release --target ${{ matrix.target }}
+        run: cargo build -p dds-cli --features fido2 --release --target ${{ matrix.target }}
 
       - name: Rename binary
         shell: bash
@@ -199,7 +199,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that CI passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/require-green-ci.sh
+
       - name: Download all CLI artifacts
         uses: actions/download-artifact@v4
         with:

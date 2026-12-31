@@ -1,14 +1,12 @@
 // PasswordChangeMonitor.cpp — see header for design overview.
 
 #include "PasswordChangeMonitor.h"
-#include "RefreshVaultFlow.h"
-#include "CredentialVault.h"
 #include "FileLog.h"
+#include "TrayCommon.h"
 
 #include <windows.h>
 #include <wtsapi32.h>
 #include <lm.h>          // NetUserGetInfo, USER_INFO_11
-#include <sddl.h>        // ConvertSidToStringSidW
 #include <shlobj.h>      // SHGetFolderPathW, CSIDL_LOCAL_APPDATA
 #include <dsgetdc.h>     // DsGetDcNameW
 #include <string>
@@ -30,6 +28,8 @@ namespace
 
     bool g_wtsRegistered = false;
     bool g_promptInFlight = false;   // suppress overlapping prompts
+    time_t g_askedFor = 0;           // the change the person was last asked about
+    void (*g_refresh)(HWND) = nullptr;
 
     // -------------------------------------------------------------------
     // Helpers
@@ -41,25 +41,6 @@ namespace
         DWORD len = ARRAYSIZE(name);
         if (!GetUserNameW(name, &len)) return false;
         out = name;
-        return true;
-    }
-
-    bool GetCurrentUserSid(std::wstring& outSid)
-    {
-        HANDLE hToken = NULL;
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken))
-            return false;
-        DWORD len = 0;
-        GetTokenInformation(hToken, TokenUser, NULL, 0, &len);
-        std::vector<BYTE> buf(len);
-        BOOL ok = GetTokenInformation(hToken, TokenUser, buf.data(), len, &len);
-        CloseHandle(hToken);
-        if (!ok) return false;
-        TOKEN_USER* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
-        LPWSTR sidStr = NULL;
-        if (!ConvertSidToStringSidW(tu->User.Sid, &sidStr)) return false;
-        outSid = sidStr;
-        LocalFree(sidStr);
         return true;
     }
 
@@ -155,73 +136,53 @@ namespace
     }
 
     // -------------------------------------------------------------------
-    // Vault gate: only prompt users who have a DDS enrollment.
-    // -------------------------------------------------------------------
-
-    bool UserHasVaultEntry()
-    {
-        std::wstring sid;
-        if (!GetCurrentUserSid(sid)) return false;
-        CCredentialVault vault;
-        if (!vault.Load()) return false;
-        return !vault.FindByUserSid(sid).empty();
-    }
-
-    // -------------------------------------------------------------------
     // The detection step: query, compare, prompt if changed.
     // -------------------------------------------------------------------
 
-    void CheckOnce(HWND hwnd, const char* trigger)
+    void CheckOnce(HWND hwnd, const char* trigger, bool fromPoll)
     {
         if (g_promptInFlight) return;
 
-        time_t current = QueryPasswordSetTime();
+        const time_t current = QueryPasswordSetTime();
         if (current == 0) return;  // query failure already logged
+        const time_t stored = LoadStoredSetTime();
+        if (stored != 0 && current - stored <= kChangeThresholdSeconds)
+            return;  // no meaningful change
 
-        time_t stored = LoadStoredSetTime();
-        if (stored == 0)
+        // Only people with a DDS key have something to refresh. In a normal
+        // session the vault itself is closed; see PublicState.h.
+        const dds::VaultKnowledge vault = CurrentUserVaultKnowledge();
+        const dds::PasswordChange decision =
+            dds::PasswordChangeDecision(stored, current, kChangeThresholdSeconds, vault);
+        if (decision.storeBaseline)
         {
-            // First run for this user: seed baseline, do not prompt.
             StoreSetTime(current);
             FileLog::Writef("PasswordChangeMonitor: baseline set_time=%lld (%s)\n",
                             (long long)current, trigger);
-            return;
         }
-
-        if (current <= stored + kChangeThresholdSeconds)
-            return;  // no meaningful change
+        if (!decision.prompt ||
+            dds::AlreadyAsked(g_askedFor, current, kChangeThresholdSeconds, fromPoll, vault))
+            return;
 
         FileLog::Writef("PasswordChangeMonitor: password change detected "
-                        "(stored=%lld, current=%lld, %s)\n",
-                        (long long)stored, (long long)current, trigger);
-
-        if (!UserHasVaultEntry())
-        {
-            // No DDS enrollment for this user — nothing to refresh.
-            // Update the baseline so we don't keep re-detecting.
-            StoreSetTime(current);
-            return;
-        }
+                        "(stored=%lld, current=%lld, vault=%d, %s)\n",
+                        (long long)stored, (long long)current, static_cast<int>(vault), trigger);
 
         g_promptInFlight = true;
-        int reply = MessageBoxW(hwnd,
-            L"Your Windows password appears to have changed.\n\n"
-            L"Update the DDS stored credential now? You will be asked for the new "
-            L"password and to touch your security key.",
-            L"DDS — Password Change Detected",
+        g_askedFor = current;
+        const int reply = ShowTrayMessage(hwnd, L"DDS - Your Windows password changed",
+            std::wstring(dds::UserText(dds::UserMsg::PasswordChanged)) +
+            L"\n\nYou need your new password and your security key. Update now?",
             MB_YESNO | MB_ICONQUESTION);
 
         if (reply == IDYES)
         {
-            bool ok = RunRefreshVaultFlow(hwnd);
-            if (ok)
-            {
-                StoreSetTime(current);
-            }
-            // On failure: leave stored value alone so we'll re-prompt later
-            // (e.g. on next unlock). RefreshVaultFlow already showed an error.
+            // Ends in PasswordSaved() when it worked. Otherwise the stored value
+            // stays as it is, so the person is asked again at the next unlock.
+            if (g_refresh)
+                g_refresh(hwnd);
         }
-        else
+        else if (vault == dds::VaultKnowledge::Has)
         {
             // User declined: record the new baseline so we don't nag.
             // They can still trigger Refresh manually from the tray menu.
@@ -235,8 +196,9 @@ namespace
 // Public API
 // ===========================================================================
 
-void PasswordChangeMonitor::Start(HWND hwnd)
+void PasswordChangeMonitor::Start(HWND hwnd, void (*refresh)(HWND hwnd))
 {
+    g_refresh = refresh;
     if (!WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION))
     {
         FileLog::Writef("PasswordChangeMonitor: WTSRegisterSessionNotification "
@@ -251,7 +213,14 @@ void PasswordChangeMonitor::Start(HWND hwnd)
 
     // Run an initial check shortly after startup so that a password change
     // that happened while the tray wasn't running is still caught.
-    CheckOnce(hwnd, "startup");
+    CheckOnce(hwnd, "startup", false);
+}
+
+void PasswordChangeMonitor::PasswordSaved()
+{
+    const time_t current = QueryPasswordSetTime();
+    if (current != 0)
+        StoreSetTime(current);
 }
 
 void PasswordChangeMonitor::Stop(HWND hwnd)
@@ -270,7 +239,7 @@ bool PasswordChangeMonitor::HandleSessionChange(HWND hwnd, WPARAM wParam, LPARAM
     // logon (new session), unlock (user back at console after Ctrl+Alt+Del).
     if (wParam == WTS_SESSION_LOGON || wParam == WTS_SESSION_UNLOCK)
     {
-        CheckOnce(hwnd, wParam == WTS_SESSION_LOGON ? "logon" : "unlock");
+        CheckOnce(hwnd, wParam == WTS_SESSION_LOGON ? "logon" : "unlock", false);
     }
     return true;
 }
@@ -278,6 +247,6 @@ bool PasswordChangeMonitor::HandleSessionChange(HWND hwnd, WPARAM wParam, LPARAM
 bool PasswordChangeMonitor::HandleTimer(HWND hwnd, WPARAM wParam)
 {
     if (wParam != kPollTimerId) return false;
-    CheckOnce(hwnd, "poll");
+    CheckOnce(hwnd, "poll", true);
     return true;
 }

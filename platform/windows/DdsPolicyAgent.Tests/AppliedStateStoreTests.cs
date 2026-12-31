@@ -6,6 +6,7 @@ using System.Security.Principal;
 using System.Text.Json;
 using DDS.PolicyAgent.HostState;
 using DDS.PolicyAgent.State;
+using Microsoft.Extensions.Logging;
 
 namespace DDS.PolicyAgent.Tests;
 
@@ -250,6 +251,9 @@ public class AppliedStateStoreTests : IDisposable
     public void ManagedItems_round_trip_preserves_records_across_instances()
     {
         _store.RecordManagedItems(
+            "accounts", new HashSet<string> { "alice", "bob" },
+            JoinState.Workgroup, auditMode: false, reason: null);
+        _store.RecordManagedItems(
             "accounts",
             new HashSet<string> { "alice", "bob" },
             JoinState.AdJoined, auditMode: true,
@@ -260,6 +264,120 @@ public class AppliedStateStoreTests : IDisposable
         Assert.Equal("audit", record.LastOutcome);
         Assert.Equal(AppliedReason.AuditDueToAdCoexistence, record.LastReason);
         Assert.Equal(nameof(JoinState.AdJoined), record.HostStateAtApply);
+    }
+
+    [Fact]
+    public void Audit_mode_adds_nothing_to_the_inventory_and_removes_nothing()
+    {
+        _store.RecordManagedItems(
+            "registry", new HashSet<string> { "applied" }, JoinState.Workgroup, auditMode: false, reason: null);
+
+        _store.RecordManagedItems(
+            "registry", new HashSet<string> { "only-tried-out" }, JoinState.Workgroup, auditMode: true,
+            reason: AppliedReason.AuditDueToDocumentEnforcement);
+
+        Assert.Equal(["applied"], new AppliedStateStore(_tmpDir).GetManagedItems("registry"));
+    }
+
+    // --- status and last error ---
+
+    [Fact]
+    public void Last_error_is_saved_as_one_line_and_cleared_on_success()
+    {
+        _store.RecordApplied("p1", "4", "sha256:a", "failed", isSoftware: false, JoinState.Workgroup,
+            "NetUserDel failed.\r\n  The user is signed in\n");
+        var saved = ReadStateFile().GetProperty("policies").GetProperty("p1");
+        Assert.Equal("failed", saved.GetProperty("status").GetString());
+        Assert.Equal("NetUserDel failed. The user is signed in", saved.GetProperty("last_error").GetString());
+
+        _store.RecordApplied("p1", "4", "sha256:a", "ok", isSoftware: false, JoinState.Workgroup);
+        saved = ReadStateFile().GetProperty("policies").GetProperty("p1");
+        Assert.Equal(JsonValueKind.Null, saved.GetProperty("last_error").ValueKind);
+    }
+
+    [Fact]
+    public void Audit_counts_as_done_until_the_document_changes()
+    {
+        _store.RecordApplied("p1", "1", "sha256:a", "audit", isSoftware: false);
+        Assert.False(_store.HasChanged("p1", "sha256:a"));
+        Assert.True(_store.HasChanged("p1", "sha256:b"));
+    }
+
+    [Fact]
+    public void Withdrawn_documents_are_forgotten()
+    {
+        _store.RecordApplied("kept", "1", "sha256:a", "ok", isSoftware: false);
+        _store.RecordApplied("withdrawn", "1", "sha256:b", "ok", isSoftware: false);
+        _store.RecordApplied("withdrawn", "1", "sha256:b", "ok", isSoftware: true);
+
+        _store.ForgetMissing(new HashSet<string> { "kept" }, isSoftware: false);
+
+        Assert.Equal(["kept"], _store.Load().Policies.Keys);
+        Assert.Equal(["withdrawn"], _store.Load().Software.Keys);
+    }
+
+    [Fact]
+    public void Product_code_is_remembered_across_restarts_and_polls()
+    {
+        _store.AddManagedItem(ManagedCategory.Software, "com.example.editor", "{CODE}");
+        _store.RecordManagedItems(
+            ManagedCategory.Software, new HashSet<string> { "com.example.editor" },
+            JoinState.Workgroup, auditMode: false, reason: null);
+
+        var reloaded = new AppliedStateStore(_tmpDir);
+        Assert.Equal("{CODE}", reloaded.GetProductCode("com.example.editor"));
+        Assert.Null(reloaded.GetProductCode("other"));
+    }
+
+    // --- damaged state file ---
+
+    private string StateFile => Path.Combine(_tmpDir, "applied-state.json");
+
+    private JsonElement ReadStateFile() => AgentHarness.Parse(File.ReadAllText(StateFile));
+
+    [Theory]
+    [InlineData("{ truncated")]
+    [InlineData("")]
+    [InlineData("null")]
+    public void Damaged_file_is_set_aside_and_the_previous_copy_is_used(string damaged)
+    {
+        _store.AddManagedItem(ManagedCategory.Accounts, "alice");
+        _store.RecordApplied("p1", "1", "sha256:a", "ok", isSoftware: false);
+        File.WriteAllText(StateFile, damaged);
+
+        var log = new CapturingLogger<AppliedStateStore>();
+        var store = new AppliedStateStore(_tmpDir, log);
+
+        Assert.True(store.IsManaged(ManagedCategory.Accounts, "alice"));
+        var copy = Assert.Single(Directory.GetFiles(_tmpDir, "applied-state.json.damaged-*"));
+        Assert.Equal(damaged, File.ReadAllText(copy));
+        Assert.Equal(
+            $"The policy agent's state file was damaged and has been set aside as {copy}. "
+            + $"The previous copy {StateFile}.bak is used instead. No action is needed.",
+            Assert.Single(log.At(LogLevel.Error)));
+
+        // The recovered state is on disk again, without a new alarm.
+        var second = new CapturingLogger<AppliedStateStore>();
+        Assert.True(new AppliedStateStore(_tmpDir, second).IsManaged(ManagedCategory.Accounts, "alice"));
+        Assert.Empty(second.Entries);
+    }
+
+    [Fact]
+    public void Damaged_file_without_a_copy_tells_the_admin_what_is_lost()
+    {
+        File.WriteAllText(StateFile, "{ truncated");
+        var log = new CapturingLogger<AppliedStateStore>();
+
+        var store = new AppliedStateStore(_tmpDir, log);
+
+        Assert.Empty(store.Load().Policies);
+        var copy = Assert.Single(Directory.GetFiles(_tmpDir, "applied-state.json.damaged-*"));
+        Assert.Equal(
+            $"The policy agent's state file was damaged and has been set aside as {copy}. "
+            + "All current policies will be applied again. DDS no longer knows which accounts and "
+            + "settings it made on this machine, so it will not remove them when a policy is "
+            + "withdrawn; check them by hand.",
+            Assert.Single(log.At(LogLevel.Error)));
     }
 
     // L-16 follow-on: Save() must apply the explicit, non-inherited DACL

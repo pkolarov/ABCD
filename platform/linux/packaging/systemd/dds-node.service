@@ -23,7 +23,7 @@ LogsDirectoryMode=0750
 EnvironmentFile=-/run/dds/passphrase.env
 ExecStartPre=-/usr/local/sbin/dds-tpm-unseal --env-file /run/dds/passphrase.env /var/lib/dds/node
 
-ExecStart=/usr/local/bin/dds-node run /var/lib/dds/dds.toml
+ExecStart=/usr/bin/dds-node run /var/lib/dds/dds.toml
 
 # Best-effort scrub on stop.
 ExecStopPost=-/bin/sh -c 'shred -u /run/dds/passphrase.env 2>/dev/null || rm -f /run/dds/passphrase.env'

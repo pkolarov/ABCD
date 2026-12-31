@@ -42,9 +42,9 @@ public static class AppliedReason
     public const string AuditDueToDocumentEnforcement = "audit_due_to_document_enforcement";
 
     /// <summary>
-    /// Heartbeat report emitted once per poll cycle on Entra-only hosts.
+    /// Heartbeat report emitted once an hour on Entra-only hosts.
     /// The worker short-circuits before any directive evaluation —
-    /// applied-state contains a single <c>_host_state</c> record per cycle
+    /// applied-state contains a single <c>_host_state</c> record per hour
     /// with this reason so operators can see clear evidence the agent is
     /// alive and refusing.
     /// </summary>

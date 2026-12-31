@@ -691,7 +691,8 @@ This phase is complete only if all of the following are true.
   `Unknown`. Software dispatch (previously hardcoded `EnforcementMode.Enforce`)
   is wrapped through the same helper. Entra-only hosts short-circuit
   `ExecuteAsync` to a heartbeat-only loop reporting one
-  `_host_state` record per cycle with reason `unsupported_entra`. Reason codes
+  `_host_state` record per hour (until 1.8.4: per cycle) with reason
+  `unsupported_entra`. Reason codes
   ride on a new `AppliedReport.Reason` field; the canonical taxonomy is
   centralised in `State/AppliedReason.cs`. The applied-state `managed_items`
   bucket migrated from `HashSet<string>` to `Dictionary<string, ManagedItemRecord>`
@@ -767,7 +768,7 @@ The 5-phase split holds, with these refinements:
 | **AD-07** ✅ | `Client/DdsNodeClient.cs:53-75 AppliedReport`, new `State/AppliedReason.cs`, `Worker.cs:343 ReportAsync`. | **Landed 2026-04-26.** `AppliedReport.Reason` (`string?`) added; `State/AppliedReason.cs` declares all canonical lower-case wire values; `Worker.ReportAsync` threads `reason` through on every report. |
 | **AD-04** ✅ | `Worker.cs:91 PollAndApplyAsync`, `:64 ExecuteAsync`. | **Landed 2026-04-26.** `IJoinStateProbe` injected into `Worker`; `Refresh()` + `Detect()` called at the top of every `ExecuteAsync` cycle; `EffectiveMode(EnforcementMode, JoinState)` helper forces `Audit` on `AdJoined` / `HybridJoined` / `Unknown`; transition since previous cycle forces a one-shot re-evaluation even when content hash is unchanged. |
 | **AD-05** ✅ | `Worker.cs:177` software dispatch, `Worker.cs:284` reconcile dispatch. | **Landed 2026-04-26.** All hardcoded `EnforcementMode.Enforce` arguments replaced with `EffectiveMode(requestedSoftware, hostState)` (software loop) and `effectiveMode` derived from `auditMode` flag (reconciliation); stale-item removal skipped when `auditMode` is true. |
-| **AD-06** ✅ | `Program.cs`, `Worker.cs:64`. | **Landed 2026-04-26.** `ExecuteAsync` checks `hostState == JoinState.EntraOnlyJoined` first; on match, dispatches to `EmitEntraHeartbeatAsync` (one `_host_state` report per cycle with reason `unsupported_entra`) instead of `PollAndApplyAsync`. |
+| **AD-06** ✅ | `Program.cs`, `Worker.cs:64`. | **Landed 2026-04-26.** `ExecuteAsync` checks `hostState == JoinState.EntraOnlyJoined` first; on match, dispatches to `EmitEntraHeartbeatAsync` (one `_host_state` report per hour, until 1.8.4 per cycle, with reason `unsupported_entra`) instead of `PollAndApplyAsync`. |
 | **(AD-04/05 schema)** ✅ | `State/AppliedStateStore.cs:47`. | **Landed 2026-04-26.** `managed_items` migrated from `HashSet<string>` to `Dictionary<string, ManagedItemRecord>` with `host_state_at_apply`, `audit_frozen`, `last_outcome`, `last_reason`. Backward-compatible `ManagedItemsConverter` migrates legacy flat arrays to records with `last_outcome="legacy"`, `host_state_at_apply="Unknown"`, `audit_frozen=false`. |
 
 ### Phase 3 — Authentication Coexistence

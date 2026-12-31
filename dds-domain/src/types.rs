@@ -106,6 +106,13 @@ pub struct WindowsPolicyDocument {
     /// this field deserialize as `None` thanks to `serde(default)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<WindowsSettings>,
+    /// When this content was really published, in Unix seconds. The node
+    /// sets it: a renewal is signed again, with a new issue time, but keeps
+    /// this value, so that it does not count as a newer policy than the ones
+    /// published since. Absent in documents of DDS 1.8.4 and older; the
+    /// issue time of the token counts then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<u64>,
 }
 
 /// Who this policy targets.
@@ -382,6 +389,13 @@ pub struct MacOsPolicyDocument {
     /// Strongly-typed macOS-specific directives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos: Option<MacOsSettings>,
+    /// When this content was really published, in Unix seconds. The node
+    /// sets it: a renewal is signed again, with a new issue time, but keeps
+    /// this value, so that it does not count as a newer policy than the ones
+    /// published since. Absent in documents of DDS 1.8.4 and older; the
+    /// issue time of the token counts then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<u64>,
 }
 
 /// Strongly-typed macOS policy directives.
@@ -458,6 +472,10 @@ pub struct MacAccountDirective {
     pub admin: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
+    /// Local groups the account must be a member of, e.g.
+    /// `com.apple.access_ssh`. Additive: other memberships are left alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
 }
 
 /// What to do with a launchd job.
@@ -532,6 +550,13 @@ pub struct LinuxPolicyDocument {
     /// directives behind this field without changing the document wrapper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux: Option<LinuxSettings>,
+    /// When this content was really published, in Unix seconds. The node
+    /// sets it: a renewal is signed again, with a new issue time, but keeps
+    /// this value, so that it does not count as a newer policy than the ones
+    /// published since. Absent in documents of DDS 1.8.4 and older; the
+    /// issue time of the token counts then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<u64>,
 }
 
 /// Strongly-typed Linux policy directives (L-2).
@@ -568,9 +593,10 @@ pub enum LinuxUserAction {
     /// Remove the account. The applier must refuse unless the account
     /// is DDS-managed in local applied state.
     Delete,
-    /// Lock the account (`passwd -l`) but preserve home and files.
+    /// Lock the password and expire the account (`usermod -L -e 1`); home
+    /// and files stay.
     Disable,
-    /// Unlock a previously locked account (`passwd -u`).
+    /// Remove the expiry and unlock the password if there is one.
     Enable,
     /// Modify mutable fields (shell, groups) on an existing account.
     Modify,
@@ -715,7 +741,7 @@ pub struct LinuxPackageDirective {
 /// What to do with a kernel parameter.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SysctlAction {
-    /// Write the value to `/etc/sysctl.d/dds-managed.conf` and apply via
+    /// Write the value to `/etc/sysctl.d/60-dds-managed.conf` and apply via
     /// `sysctl --system`.
     Set,
     /// Remove the key from the DDS-managed drop-in and reload.
@@ -918,6 +944,13 @@ pub struct SoftwareAssignment {
     /// without performing any actual package operations.
     #[serde(default = "default_software_enforcement")]
     pub enforcement: Enforcement,
+    /// When this content was really published, in Unix seconds. The node
+    /// sets it: a renewal is signed again, with a new issue time, but keeps
+    /// this value, so that it does not count as a newer policy than the ones
+    /// published since. Absent in documents of DDS 1.8.4 and older; the
+    /// issue time of the token counts then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<u64>,
 }
 
 fn default_software_enforcement() -> Enforcement {
@@ -1453,6 +1486,7 @@ mod tests {
     #[test]
     fn macos_policy_embed_extract_round_trip() {
         let doc = MacOsPolicyDocument {
+            published_at: None,
             policy_id: "security/screensaver".into(),
             display_name: "Screensaver".into(),
             version: 7,
@@ -1491,6 +1525,7 @@ mod tests {
     #[test]
     fn macos_policy_extract_returns_none_for_other_body_type() {
         let doc = WindowsPolicyDocument {
+            published_at: None,
             policy_id: "win".into(),
             display_name: "Windows".into(),
             version: 1,
@@ -1578,6 +1613,7 @@ mod tests {
     #[test]
     fn software_assignment_round_trip_with_uninstall_script() {
         let doc = SoftwareAssignment {
+            published_at: None,
             package_id: "com.example.app".into(),
             display_name: "Example App".into(),
             version: "2.0".into(),
@@ -1610,6 +1646,7 @@ mod tests {
         // publishers) must deserialise with uninstall_script = None so
         // the field is backward-compatible.
         let doc_no_script = SoftwareAssignment {
+            published_at: None,
             package_id: "com.example.legacy".into(),
             display_name: "Legacy App".into(),
             version: "1.0".into(),

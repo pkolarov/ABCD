@@ -164,10 +164,14 @@
          we share by source-include rather than by static-lib refactor. -->
     <ClCompile Include="DdsEnrollUser.cpp" />
     <ClCompile Include="..\DdsTrayAgent\EnrollmentFlow.cpp" />
+    <ClCompile Include="..\DdsTrayAgent\PasswordPrompt.cpp" />
     <ClCompile Include="..\DdsTrayAgent\WebAuthnHelper.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\DdsTrayAgent\EnrollmentFlow.h" />
+    <ClInclude Include="..\DdsTrayAgent\PasswordPrompt.h" />
+    <ClInclude Include="..\DdsTrayAgent\TrayCommon.h" />
+    <ClInclude Include="..\DdsTrayAgent\UserAccount.h" />
     <ClInclude Include="..\DdsTrayAgent\WebAuthnHelper.h" />
   </ItemGroup>
   <ItemGroup>

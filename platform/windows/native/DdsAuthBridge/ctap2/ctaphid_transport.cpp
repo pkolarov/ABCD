@@ -38,9 +38,54 @@ void CCtapHidDevice::Close()
     m_cid = CTAPHID_BROADCAST_CID;
 }
 
-bool CCtapHidDevice::OpenFirst(std::string& outError)
+HANDLE CCtapHidDevice::OpenFidoPath(const wchar_t* path, USHORT& outLen, USHORT& inLen)
 {
-    Close();
+    // Overlapped so reads/writes can honor a timeout (keys can take seconds
+    // to be touched; a missing frame must not block forever).
+    HANDLE h = CreateFileW(
+        path, GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return INVALID_HANDLE_VALUE;
+
+    bool isFido = false;
+    PHIDP_PREPARSED_DATA pd = nullptr;
+    if (HidD_GetPreparsedData(h, &pd))
+    {
+        HIDP_CAPS caps{};
+        if (HidP_GetCaps(pd, &caps) == HIDP_STATUS_SUCCESS &&
+            caps.UsagePage == FIDO_USAGE_PAGE && caps.Usage == FIDO_USAGE)
+        {
+            isFido = true;
+            outLen = caps.OutputReportByteLength;
+            inLen  = caps.InputReportByteLength;
+        }
+        HidD_FreePreparsedData(pd);
+    }
+
+    if (!isFido)
+    {
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    // A conformant CTAPHID report is report-ID(1) + 64 data bytes = 65.
+    // CTAPHID mandates report ID 0, so we always write a 0x00 prefix byte and
+    // strip the leading byte on read (see WriteFrame/ReadFrame).
+    if (outLen < HID_RPT_SIZE + 1 || inLen < HID_RPT_SIZE + 1)
+    {
+        FileLog::Writef("ctaphid: skipping FIDO device with odd report lengths "
+                        "(out=%u in=%u)\n", (unsigned)outLen, (unsigned)inLen);
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+std::vector<std::wstring> CCtapHidDevice::ListFidoPaths()
+{
+    std::vector<std::wstring> paths;
 
     GUID hidGuid;
     HidD_GetHidGuid(&hidGuid);
@@ -49,16 +94,16 @@ bool CCtapHidDevice::OpenFirst(std::string& outError)
         &hidGuid, nullptr, nullptr, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT);
     if (hDev == INVALID_HANDLE_VALUE)
     {
-        outError = "SetupDiGetClassDevs failed";
-        return false;
+        FileLog::Writef("ctaphid: SetupDiGetClassDevs failed gle=%lu\n",
+                        (unsigned long)GetLastError());
+        return paths;
     }
 
-    bool opened = false;
     SP_DEVICE_INTERFACE_DATA ifData{};
     ifData.cbSize = sizeof(ifData);
 
     for (DWORD i = 0;
-         !opened && SetupDiEnumDeviceInterfaces(hDev, nullptr, &hidGuid, i, &ifData);
+         SetupDiEnumDeviceInterfaces(hDev, nullptr, &hidGuid, i, &ifData);
          ++i)
     {
         DWORD reqSize = 0;
@@ -71,61 +116,33 @@ bool CCtapHidDevice::OpenFirst(std::string& outError)
         if (!SetupDiGetDeviceInterfaceDetailW(hDev, &ifData, detail, reqSize, nullptr, nullptr))
             continue;
 
-        // Overlapped so reads/writes can honor a timeout (keys can take seconds
-        // to be touched; a missing frame must not block forever).
-        HANDLE h = CreateFileW(
-            detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        USHORT outLen = 65, inLen = 65;
+        HANDLE h = OpenFidoPath(detail->DevicePath, outLen, inLen);
         if (h == INVALID_HANDLE_VALUE)
             continue;
-
-        bool isFido = false;
-        USHORT outLen = 65, inLen = 65;
-        PHIDP_PREPARSED_DATA pd = nullptr;
-        if (HidD_GetPreparsedData(h, &pd))
-        {
-            HIDP_CAPS caps{};
-            if (HidP_GetCaps(pd, &caps) == HIDP_STATUS_SUCCESS &&
-                caps.UsagePage == FIDO_USAGE_PAGE && caps.Usage == FIDO_USAGE)
-            {
-                isFido = true;
-                outLen = caps.OutputReportByteLength;
-                inLen  = caps.InputReportByteLength;
-            }
-            HidD_FreePreparsedData(pd);
-        }
-
-        if (!isFido)
-        {
-            CloseHandle(h);
-            continue;
-        }
-
-        // A conformant CTAPHID report is report-ID(1) + 64 data bytes = 65.
-        // CTAPHID mandates report ID 0, so we always write a 0x00 prefix byte and
-        // strip the leading byte on read (see WriteFrame/ReadFrame).
-        if (outLen < HID_RPT_SIZE + 1 || inLen < HID_RPT_SIZE + 1)
-        {
-            FileLog::Writef("ctaphid: skipping FIDO device with odd report lengths "
-                            "(out=%u in=%u)\n", (unsigned)outLen, (unsigned)inLen);
-            CloseHandle(h);
-            continue;
-        }
-
-        m_handle = h;
-        m_outLen = outLen;
-        m_inLen  = inLen;
-        opened   = true;
+        CloseHandle(h);
+        paths.push_back(detail->DevicePath);
     }
 
     SetupDiDestroyDeviceInfoList(hDev);
+    return paths;
+}
 
-    if (!opened)
+bool CCtapHidDevice::Open(const std::wstring& path, std::string& outError)
+{
+    Close();
+
+    USHORT outLen = 65, inLen = 65;
+    HANDLE h = OpenFidoPath(path.c_str(), outLen, inLen);
+    if (h == INVALID_HANDLE_VALUE)
     {
-        outError = "no FIDO2 USB-HID authenticator found";
+        m_ioFailed = true;
+        outError = "cannot open the FIDO2 USB-HID authenticator";
         return false;
     }
+    m_handle = h;
+    m_outLen = outLen;
+    m_inLen  = inLen;
 
     if (!Init(outError))
     {
@@ -133,6 +150,19 @@ bool CCtapHidDevice::OpenFirst(std::string& outError)
         return false;
     }
     return true;
+}
+
+bool CCtapHidDevice::OpenFirst(std::string& outError)
+{
+    Close();
+
+    const std::vector<std::wstring> paths = ListFidoPaths();
+    if (paths.empty())
+    {
+        outError = "no FIDO2 USB-HID authenticator found";
+        return false;
+    }
+    return Open(paths.front(), outError);
 }
 
 bool CCtapHidDevice::Init(std::string& outError)
@@ -405,6 +435,7 @@ bool CCtapHidDevice::WriteFrame(const uint8_t frame[64], ULONGLONG deadlineTick,
 
     if (!ok)
     {
+        m_ioFailed = true;
         char msg[64];
         sprintf_s(msg, "WriteFile(HID) failed gle=%lu", (unsigned long)GetLastError());
         outError = msg;
@@ -472,6 +503,7 @@ bool CCtapHidDevice::ReadFrame(uint8_t frame[64], ULONGLONG deadlineTick,
 
     if (!ok)
     {
+        m_ioFailed = true;
         char msg[64];
         sprintf_s(msg, "ReadFile(HID) failed gle=%lu", (unsigned long)GetLastError());
         outError = msg;

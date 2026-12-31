@@ -4,7 +4,7 @@
 //! Exercises the software backend round-trip and error paths:
 //! - Positive: key is created and pubkey hex is printed.
 //! - Idempotency: running twice with the same data_dir returns the same pubkey.
-//! - Error: `--backend tpm2` returns a Phase A3 pending error.
+//! - Error: `--backend tpm2` is refused and names the backend that works.
 //! - Error: `--backend <unknown>` is rejected with a clear message.
 //! - Error: missing `--data-dir` is caught and named.
 
@@ -194,7 +194,7 @@ fn provision_admission_key_default_backend_is_software() {
 // ──────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn provision_admission_key_tpm2_returns_phase_a3_error() {
+fn provision_admission_key_tpm2_is_refused_with_an_alternative() {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path();
 
@@ -207,8 +207,12 @@ fn provision_admission_key_tpm2_returns_phase_a3_error() {
     ]));
     assert!(!ok, "provision with --backend tpm2 must fail");
     assert!(
-        stderr.contains("Phase A3"),
-        "error must mention Phase A3 pending status: {stderr}"
+        stderr.contains("The tpm2 backend is not available yet. Use --backend software."),
+        "error must name what works: {stderr}"
+    );
+    assert!(
+        !data_dir.join("admission_key.bin").exists(),
+        "a refused backend must not leave a software key behind"
     );
 }
 

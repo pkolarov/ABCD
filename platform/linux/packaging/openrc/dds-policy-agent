@@ -4,7 +4,14 @@ description="DDS Linux Policy Agent"
 
 command="${DDS_POLICY_AGENT_COMMAND:-/usr/bin/dotnet}"
 command_args="${DDS_POLICY_AGENT_ARGS:-/usr/local/lib/dds/DdsPolicyAgent.Linux/DdsPolicyAgent.Linux.dll}"
-command_background=true
+# Start the agent again when it ends, as systemd does. OpenRC cannot tell
+# exit code 78 (the settings are missing or wrong) from other errors, and
+# with that another start does not help. So it gives up after 5 failures in a
+# minute, and start_pre looks for the usual case before the first start.
+supervisor=supervise-daemon
+respawn_delay=5
+respawn_max=5
+respawn_period=60
 pidfile="${DDS_POLICY_AGENT_PIDFILE:-/run/dds/dds-policy-agent.pid}"
 output_log="${DDS_POLICY_AGENT_OUTPUT_LOG:-/var/log/dds/dds-policy-agent.log}"
 error_log="${DDS_POLICY_AGENT_ERROR_LOG:-/var/log/dds/dds-policy-agent.err}"
@@ -16,6 +23,14 @@ depend() {
 }
 
 start_pre() {
+    # Before this machine joined a domain, the file is not there or still has
+    # its placeholders. (The settings can also come from conf.d.)
+    if [ -z "${DdsPolicyAgent__DeviceUrn:-}" ]; then
+        if [ ! -f "$DDS_POLICY_AGENT_CONFIG" ] || grep -qE '__(DEVICE_URN|NODE_PUBKEY_B64)__' "$DDS_POLICY_AGENT_CONFIG"; then
+            eerror "The DDS policy agent is not set up on this machine yet. See what is missing: sudo dds-status"
+            return 1
+        fi
+    fi
     checkpath -d -m 0750 -o root:root /run/dds
     checkpath -d -m 0700 -o root:root /var/lib/dds/policy-agent
     checkpath -d -m 0750 -o root:root /var/log/dds

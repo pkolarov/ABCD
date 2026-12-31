@@ -7,7 +7,8 @@ namespace DDS.PolicyAgent.Linux.Enforcers;
 
 /// Applies LinuxPackageDirective entries (install / remove) via the host package manager.
 ///
-/// Package manager detection order: dpkg (apt-get) → dnf → zypper → rpm.
+/// Package manager detection order: dpkg (apt-get) → dnf → zypper → rpm (which can only
+/// remove: it cannot fetch packages).
 /// Remove is refused for packages not in the `managedPackages` set (caller-supplied).
 public sealed class PackageEnforcer
 {
@@ -22,115 +23,195 @@ public sealed class PackageEnforcer
         _log = log;
     }
 
-    public async Task<List<string>> ApplyAsync(
+    /// <param name="from184">
+    /// An agent up to 1.8.4 reported this policy as applied. It never managed to install a
+    /// certain version with dnf, so that request may be old and the installed package newer.
+    /// </param>
+    public Task<List<DirectiveResult>> ApplyAsync(
         IReadOnlyList<JsonElement> directives,
         IReadOnlySet<string> managedPackages,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool from184 = false)
+        => DirectiveLoop.RunAsync(
+            directives, Identify,
+            (d, results) => ApplyOneAsync(d, managedPackages, from184, results, ct), ct);
+
+    private static (string Tag, string Problem) Identify(JsonElement d)
     {
-        var applied = new List<string>();
-
-        foreach (var d in directives)
-        {
-            var name    = d.TryGetProperty("name",    out var n) ? n.GetString() : null;
-            var action  = d.TryGetProperty("action",  out var a) ? a.GetString() : null;
-            var version = d.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String
-                ? v.GetString()
-                : null;
-
-            if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(action))
-            {
-                _log.LogWarning("PackageEnforcer: directive missing name or action; skipping");
-                continue;
-            }
-
-            if (!IsValidPackageName(name))
-            {
-                _log.LogWarning("PackageEnforcer: unsafe package name {N}; skipping", name);
-                continue;
-            }
-
-            if (version != null && !IsValidVersion(version))
-            {
-                _log.LogWarning("PackageEnforcer: unsafe version string {V} for {N}; skipping", version, name);
-                continue;
-            }
-
-            var tag = $"pkg:{action.ToLowerInvariant()}:{name}";
-
-            switch (action)
-            {
-                case "Install":
-                    await InstallAsync(name, version, ct).ConfigureAwait(false);
-                    break;
-
-                case "Remove":
-                    if (!managedPackages.Contains(name))
-                    {
-                        _log.LogWarning("PackageEnforcer: {N} not DDS-managed; refusing Remove", name);
-                        continue;
-                    }
-                    await RemoveAsync(name, ct).ConfigureAwait(false);
-                    break;
-
-                default:
-                    _log.LogWarning("PackageEnforcer: unknown action {A}; skipping", action);
-                    continue;
-            }
-
-            applied.Add(_auditOnly ? $"[AUDIT] {tag}" : tag);
-        }
-
-        return applied;
+        var name   = PlainText.OneLine(DirectiveJson.Str(d, "name"));
+        var action = PlainText.OneLine(DirectiveJson.Str(d, "action")).ToLowerInvariant();
+        return ($"pkg:{action}:{name}", $"Could not {action} the package {name}");
     }
 
-    private async Task InstallAsync(string name, string? version, CancellationToken ct)
+    private async Task ApplyOneAsync(
+        JsonElement d, IReadOnlySet<string> managedPackages, bool from184,
+        List<DirectiveResult> results, CancellationToken ct)
     {
-        var spec = string.IsNullOrEmpty(version) ? name : $"{name}={version}";
+        var name    = DirectiveJson.Str(d, "name");
+        var action  = DirectiveJson.Str(d, "action");
+        var version = DirectiveJson.Str(d, "version");
+        var (tag, problem) = Identify(d);
 
-        if (_auditOnly)
+        if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(action))
         {
-            _log.LogInformation("[AUDIT] would install package {Spec}", spec);
+            results.Add(DirectiveResult.Failed(tag,
+                "A package entry in this policy has no name or no action. Correct the policy."));
             return;
         }
 
-        var pm = await DetectPackageManagerAsync(ct).ConfigureAwait(false);
-        (string cmd, string[] args) = pm switch
+        if (!IsValidPackageName(name))
         {
-            PackageManager.Apt    => ("apt-get", new[] { "install", "-y", spec }),
-            PackageManager.Dnf    => ("dnf",     new[] { "install", "-y", spec }),
-            PackageManager.Zypper => ("zypper",  new[] { "install", "-y", spec }),
-            PackageManager.Rpm    => ("rpm",     new[] { "-i", spec }),
-            _                     => throw new InvalidOperationException("no supported package manager found"),
-        };
+            results.Add(DirectiveResult.Failed(tag, $"{problem}: this is not a valid package name. Correct the policy."));
+            return;
+        }
 
-        var result = await _runner.RunAsync(cmd, args, ct).ConfigureAwait(false);
-        if (!result.Success)
-            _log.LogWarning("{Cmd} {Args} exited {Code}: {Err}",
-                cmd, string.Join(" ", args), result.ExitCode, result.Stderr);
+        if (version != null && !IsValidVersion(version))
+        {
+            results.Add(DirectiveResult.Failed(tag, $"{problem}: the version is not valid. Correct the policy."));
+            return;
+        }
+
+        switch (action)
+        {
+            case "Install":
+                results.Add(await InstallAsync(
+                    name, version, managedPackages.Contains(name), from184, tag, ct).ConfigureAwait(false));
+                break;
+
+            case "Remove":
+                if (!managedPackages.Contains(name))
+                {
+                    results.Add(DirectiveResult.Skipped(tag,
+                        $"Did not remove the package {name}: DDS did not install it. If it should go, remove it by hand on this machine."));
+                    break;
+                }
+                results.Add(await RemoveAsync(name, tag, ct).ConfigureAwait(false));
+                break;
+
+            default:
+                results.Add(DirectiveResult.Failed(tag,
+                    $"{problem}: this agent does not know that action. Update the agent or correct the policy."));
+                break;
+        }
     }
 
-    private async Task RemoveAsync(string name, CancellationToken ct)
+    private const string NoPackageManager =
+        "no supported package manager (apt, dnf, zypper or rpm) was found on this machine";
+
+    private async Task<DirectiveResult> InstallAsync(
+        string name, string? version, bool managed, bool from184, string tag, CancellationToken ct)
+    {
+        var shown = string.IsNullOrEmpty(version) ? name : $"{name} {version}";
+
+        if (_auditOnly)
+        {
+            _log.LogInformation("[AUDIT] would install package {Spec}", shown);
+            return DirectiveResult.Audited(tag);
+        }
+
+        var pm = await DetectPackageManagerAsync(ct).ConfigureAwait(false);
+        if (pm == PackageManager.Unknown)
+            return DirectiveResult.Failed(tag, $"Could not install the package {name}: {NoPackageManager}.");
+
+        bool IsThere(HashSet<string>? versions)
+            => versions is { Count: > 0 } && (string.IsNullOrEmpty(version) || versions.Contains(version));
+
+        // Asked first so that a policy that is tried again every minute does not take the
+        // lock of the package manager each time.
+        var before = await InstalledVersionsAsync(pm, name, ct).ConfigureAwait(false);
+        var present = before is { Count: > 0 };
+        string? note = null;
+        if (!IsThere(before))
+        {
+            if (pm == PackageManager.Rpm)
+                return DirectiveResult.Failed(tag,
+                    $"Could not install the package {shown}: this machine only has the tool rpm, which cannot fetch packages. Install dnf or zypper first, or install the package by hand.");
+
+            if (pm == PackageManager.Dnf && present && from184)
+                return DirectiveResult.Failed(tag,
+                    $"The package {name} was not changed. This policy asks for version {version}, which agents up to version 1.8.4 could not install with dnf, and another version is installed. The upgrade does not change it, because that could replace a newer package by an older one. If version {version} is still what you want, publish the policy again with --auto-version.");
+
+            var cmd = pm switch
+            {
+                PackageManager.Apt => "apt-get",
+                PackageManager.Dnf => "dnf",
+                _                  => "zypper",
+            };
+            // dnf looks for a package called "name=version" and finds none.
+            var separator = pm == PackageManager.Dnf ? '-' : '=';
+            var spec = string.IsNullOrEmpty(version) ? name : $"{name}{separator}{version}";
+
+            var result = await _runner.RunAsync(cmd, ["install", "-y", spec], ct).ConfigureAwait(false);
+            if (!result.Success)
+            {
+                // zypper also exits with an error (107) after installing a package whose own
+                // script had a problem. It is there now, and DDS brought it.
+                if (!IsThere(await InstalledVersionsAsync(pm, name, ct).ConfigureAwait(false)))
+                    return DirectiveResult.Failed(tag,
+                        $"Could not install the package {shown}: {PlainText.Describe(cmd, result)}.");
+                note = $"The package {shown} was installed, but the package manager reported a problem: {PlainText.Describe(cmd, result)}.";
+            }
+        }
+
+        // A package that was here before DDS is not recorded as installed by DDS, so
+        // withdrawing the policy never uninstalls it (it may be openssh-server).
+        return present && !managed
+            ? DirectiveResult.Applied($"pkg:exists:{name}",
+                $"The package {name} was already installed on this machine. DDS will not remove it.")
+            : DirectiveResult.Applied(tag, note);
+    }
+
+    private async Task<DirectiveResult> RemoveAsync(string name, string tag, CancellationToken ct)
     {
         if (_auditOnly)
         {
             _log.LogInformation("[AUDIT] would remove package {Name}", name);
-            return;
+            return DirectiveResult.Audited(tag);
         }
 
         var pm = await DetectPackageManagerAsync(ct).ConfigureAwait(false);
+        if (pm == PackageManager.Unknown)
+            return DirectiveResult.Failed(tag, $"Could not remove the package {name}: {NoPackageManager}.");
+
         (string cmd, string[] args) = pm switch
         {
             PackageManager.Apt    => ("apt-get", new[] { "remove", "-y", name }),
             PackageManager.Dnf    => ("dnf",     new[] { "remove", "-y", name }),
             PackageManager.Zypper => ("zypper",  new[] { "remove", "-y", name }),
-            PackageManager.Rpm    => ("rpm",     new[] { "-e", name }),
-            _                     => throw new InvalidOperationException("no supported package manager found"),
+            _                     => ("rpm",     new[] { "-e", name }),
         };
 
         var result = await _runner.RunAsync(cmd, args, ct).ConfigureAwait(false);
-        if (!result.Success)
-            _log.LogWarning("{Cmd} {Args} exited {Code}: {Err}",
-                cmd, string.Join(" ", args), result.ExitCode, result.Stderr);
+        if (result.Success)
+            return DirectiveResult.Applied(tag);
+        // Several package managers fail when the package is not installed (any more).
+        return await InstalledVersionsAsync(pm, name, ct).ConfigureAwait(false) is { Count: 0 }
+            ? DirectiveResult.Applied(tag, $"The package {name} was already gone.")
+            : DirectiveResult.Failed(tag, $"Could not remove the package {name}: {PlainText.Describe(cmd, result)}.");
+    }
+
+    /// The installed versions in every way a policy may write them, empty when the package is
+    /// not installed, null when the package database could not be read.
+    private async Task<HashSet<string>?> InstalledVersionsAsync(PackageManager pm, string name, CancellationToken ct)
+    {
+        var (cmd, args, expected) = pm == PackageManager.Apt
+            ? ("dpkg-query", new[] { "-W", "-f", "${db:Status-Status} ${Version}\n", name }, "installed")
+            : ("rpm", new[] { "-q", "--qf", "%{NAME} %{EPOCHNUM} %{VERSION} %{RELEASE}\n", name }, name);
+        var result = await _runner.RunAsync(cmd, args, ct).ConfigureAwait(false);
+        if (result.ExitCode is not (0 or 1)) return null;
+
+        var versions = new HashSet<string>(StringComparer.Ordinal);
+        if (result.ExitCode == 1) return versions; // both tools: no such package
+        foreach (var line in result.Stdout.Split('\n'))
+        {
+            var fields = line.Split(' ', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length < 2 || fields[0] != expected) continue;
+            if (fields is [_, var epoch, var version, var release])
+                versions.UnionWith([version, $"{version}-{release}", $"{epoch}:{version}", $"{epoch}:{version}-{release}"]);
+            else
+                versions.Add(fields[1]);
+        }
+        return versions;
     }
 
     private enum PackageManager { Apt, Dnf, Zypper, Rpm, Unknown }
@@ -151,33 +232,31 @@ public sealed class PackageEnforcer
     }
 
     /// Removes each stale DDS-managed package via the host package manager.
-    public async Task<List<string>> ReconcileStalePackagesAsync(
+    public Task<List<DirectiveResult>> ReconcileStalePackagesAsync(
         IEnumerable<string> stalePackages, CancellationToken ct)
-    {
-        var applied = new List<string>();
-        foreach (var name in stalePackages)
-        {
-            if (!IsValidPackageName(name))
+        => DirectiveLoop.RunAsync(
+            stalePackages,
+            n => ($"pkg:remove:{n}", $"Could not remove the package {n}"),
+            async (name, results) =>
             {
-                _log.LogWarning("PackageEnforcer: reconcile skip unsafe package {N}", name);
-                continue;
-            }
-            if (_auditOnly)
-            {
-                _log.LogInformation("[AUDIT] would remove stale DDS-managed package {N}", name);
-                applied.Add($"[AUDIT] pkg:remove:{name}");
-                continue;
-            }
-            _log.LogInformation("Reconciliation: removing stale DDS-managed package {N}", name);
-            await RemoveAsync(name, ct).ConfigureAwait(false);
-            applied.Add($"pkg:remove:{name}");
-        }
-        return applied;
-    }
+                var tag = $"pkg:remove:{name}";
+                if (!IsValidPackageName(name))
+                {
+                    results.Add(DirectiveResult.Skipped(tag,
+                        $"Ignored the stored package name {PlainText.OneLine(name)}: it is not valid."));
+                    return;
+                }
+                if (!_auditOnly)
+                    _log.LogDebug("Reconciliation: removing stale DDS-managed package {N}", name);
+                results.Add(await RemoveAsync(name, tag, ct).ConfigureAwait(false));
+            },
+            ct);
 
     internal static bool IsValidPackageName(string name)
     {
         if (name.Length == 0 || name.Length > 128) return false;
+        // "-x" would be an option, and "apt-get install x-" removes x.
+        if (name[0] is '-' or '+' or '.' || name[^1] == '-') return false;
         foreach (var c in name)
             if (!char.IsAsciiLetterOrDigit(c) && c != '-' && c != '_' && c != '.' && c != '+')
                 return false;

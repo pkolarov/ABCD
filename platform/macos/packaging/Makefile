@@ -5,6 +5,8 @@
 #   make pkg                 # Build everything and produce .pkg
 #   make rust-binaries       # Build dds-node + dds CLI
 #   make dotnet-agent        # Publish self-contained DdsPolicyAgent
+#   make verify-pkg          # Check a built .pkg: every program fits ARCH
+#   make test                # Run the tests of the operator scripts
 #   make clean               # Remove build artifacts
 #
 # Variables:
@@ -32,27 +34,35 @@ AGENT_PROJ    := $(REPO_ROOT)/platform/macos/DdsPolicyAgent/DdsPolicyAgent.MacOS
 ifeq ($(ARCH),arm64)
   RUST_TARGET := aarch64-apple-darwin
   DOTNET_RID  := osx-arm64
+  MAC_ARCH    := arm64
 else ifeq ($(ARCH),aarch64)
   RUST_TARGET := aarch64-apple-darwin
   DOTNET_RID  := osx-arm64
-else
+  MAC_ARCH    := arm64
+else ifeq ($(ARCH),x86_64)
   RUST_TARGET := x86_64-apple-darwin
   DOTNET_RID  := osx-x64
+  MAC_ARCH    := x86_64
+else
+  # Anything else would build x86_64 programs under a wrong package name.
+  $(error ARCH must be arm64 or x86_64, not "$(ARCH)")
 endif
 
+# Always with --target, also for this machine's own architecture. Without
+# it cargo builds for the host whatever ARCH says, and the x86_64 package
+# contained arm64 programs.
 CARGO_FLAGS := --$(BUILD_MODE)
 ifeq ($(BUILD_MODE),debug)
   CARGO_FLAGS :=
-  CARGO_OUT   := $(REPO_ROOT)/target/debug
-else
-  CARGO_OUT   := $(REPO_ROOT)/target/release
 endif
+CARGO_FLAGS += --target $(RUST_TARGET)
+CARGO_OUT   := $(REPO_ROOT)/target/$(RUST_TARGET)/$(BUILD_MODE)
 
 PKG_NAME := DDS-Platform-macOS-$(VERSION)-$(ARCH).pkg
 
 # ---- Targets ----
 
-.PHONY: pkg rust-binaries dotnet-agent pkg-payload component-pkg product-pkg sign clean
+.PHONY: pkg rust-binaries dotnet-agent pkg-payload component-pkg product-pkg verify-pkg sign test clean
 
 pkg: product-pkg
 	@echo ""
@@ -101,6 +111,10 @@ pkg-payload: rust-binaries dotnet-agent
 	chmod +x "$(PAYLOAD_DIR)/usr/local/bin/dds-enroll-admin"
 	chmod +x "$(PAYLOAD_DIR)/usr/local/bin/dds-admit-node"
 
+	# Code shared by the scripts above and below
+	cp "$(PKG_DIR)/dds-common.sh" "$(PAYLOAD_DIR)/usr/local/lib/dds/dds-common.sh"
+	chmod 644 "$(PAYLOAD_DIR)/usr/local/lib/dds/dds-common.sh"
+
 	# CRUD wizard entry points (domain/user/account) + uninstall
 	cp "$(PKG_DIR)/dds-domain.sh" "$(PAYLOAD_DIR)/usr/local/bin/dds-domain"
 	cp "$(PKG_DIR)/dds-user.sh" "$(PAYLOAD_DIR)/usr/local/bin/dds-user"
@@ -124,10 +138,12 @@ pkg-payload: rust-binaries dotnet-agent
 	cp "$(PKG_DIR)/helpers/dds-keychain-unseal.sh" "$(PAYLOAD_DIR)/usr/local/sbin/dds-keychain-unseal"
 	cp "$(PKG_DIR)/helpers/dds-launchd-wrapper.sh" "$(PAYLOAD_DIR)/usr/local/sbin/dds-launchd-wrapper"
 	cp "$(PKG_DIR)/helpers/dds-watchdog.sh"        "$(PAYLOAD_DIR)/usr/local/sbin/dds-watchdog"
+	cp "$(PKG_DIR)/helpers/dds-policyagent-wrapper.sh" "$(PAYLOAD_DIR)/usr/local/sbin/dds-policyagent-wrapper"
 	chmod +x "$(PAYLOAD_DIR)/usr/local/sbin/dds-keychain-seal"
 	chmod +x "$(PAYLOAD_DIR)/usr/local/sbin/dds-keychain-unseal"
 	chmod +x "$(PAYLOAD_DIR)/usr/local/sbin/dds-launchd-wrapper"
 	chmod +x "$(PAYLOAD_DIR)/usr/local/sbin/dds-watchdog"
+	chmod +x "$(PAYLOAD_DIR)/usr/local/sbin/dds-policyagent-wrapper"
 
 	# .NET agent (self-contained single binary)
 	cp "$(BUILD_DIR)/agent/DdsPolicyAgent.MacOS" "$(PAYLOAD_DIR)/usr/local/lib/dds/"
@@ -159,11 +175,19 @@ component-pkg: pkg-payload
 		"$(BUILD_DIR)/dds-platform-component.pkg"
 
 product-pkg: component-pkg
+	# The installer then refuses a package for the wrong kind of Mac.
+	sed 's/hostArchitectures="[^"]*"/hostArchitectures="$(MAC_ARCH)"/' "$(PKG_DIR)/distribution.xml" > "$(BUILD_DIR)/distribution.xml"
 	productbuild \
-		--distribution "$(PKG_DIR)/distribution.xml" \
+		--distribution "$(BUILD_DIR)/distribution.xml" \
 		--package-path "$(BUILD_DIR)" \
 		--version "$(VERSION)" \
 		"$(BUILD_DIR)/$(PKG_NAME)"
+
+verify-pkg:
+	"$(PKG_DIR)/verify-pkg-arch.sh" "$(BUILD_DIR)/$(PKG_NAME)" "$(MAC_ARCH)"
+
+test:
+	"$(REPO_ROOT)/platform/macos/tests/wizards/run.zsh"
 
 sign: product-pkg
 ifdef SIGNING_IDENTITY

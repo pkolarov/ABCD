@@ -223,6 +223,13 @@
       <Component Id="C_DdsNodeConfig" Guid="22222222-2222-2222-2222-222222222222" Directory="DIR_CONFIG" NeverOverwrite="yes" Permanent="yes">
         <File Id="node_config_toml" Source="$(var.ConfigDir)\node.toml" KeyPath="yes" />
       </Component>
+      <!-- The same template under a second name, replaced on every upgrade.
+           Leaving a domain deletes node.toml, and the MSI never puts it back;
+           Reset-DdsBootstrap.ps1 and Enroll-DdsDevice.ps1 restore it from
+           here, so the PC can join again without a reinstall. -->
+      <Component Id="C_DdsNodeConfigTemplate" Guid="8D41B7F0-6C2E-4E53-A9B1-5F7C30D2E684" Directory="DIR_CONFIG">
+        <File Id="node_config_toml_dist" Name="node.toml.dist" Source="$(var.ConfigDir)\node.toml" KeyPath="yes" />
+      </Component>
       <!-- =====================================================================
            Pre-upgrade config backup (defense-in-depth safety net). On a MAJOR
            UPGRADE ONLY (Condition=WIX_UPGRADE_DETECTED, the property authored by
@@ -445,7 +452,9 @@
     <!-- /v1/status (via "dds.exe stats" with format=json, over the   -->
     <!-- pipe transport — no new client plumbing) and force-restarts  -->
     <!-- the DdsNode service if connected_peers stays greater than     -->
-    <!-- admitted_peers for 3 consecutive polls (~15 minutes).        -->
+    <!-- admitted_peers for 3 consecutive polls (~15 minutes). It also -->
+    <!-- starts DDS services that ended with an error, for example     -->
+    <!-- because something was not ready at boot.                     -->
     <!--                                                               -->
     <!-- This is a deliberately separate backstop, not a substitute    -->
     <!-- for the in-process fix: DdsNode::retry_unadmitted_peers       -->
@@ -454,15 +463,11 @@
     <!-- but-unadmitted peer. This Task only ever fires after that     -->
     <!-- in-process retry has had ample time to work and failed to.   -->
     <!--                                                               -->
-    <!-- Chosen over SCM restart-on-exit (util:ServiceConfig /         -->
-    <!-- FirstFailureActionType) specifically to avoid pulling in      -->
-    <!-- WixToolset.Util.wixext — SCM restart-on-exit is completely    -->
-    <!-- unconfigured today, so adding it would mean more installer/   -->
-    <!-- build surface (a new -ext flag in Build-Msi.ps1 plus new WiX  -->
-    <!-- elements here) than this standalone, independently tunable/   -->
-    <!-- disableable Scheduled Task requires. schtasks.exe (System32)  -->
-    <!-- needs no extension either, same reasoning as CA_SetNgcSvcAuto -->
-    <!-- above using sc.exe directly.                                  -->
+    <!-- Chosen over the recovery actions of the Service Control       -->
+    <!-- Manager (which are not configured): those never start a       -->
+    <!-- service that failed only because DdsNode, which it depends    -->
+    <!-- on, had failed, and they would retry for ever on a PC that    -->
+    <!-- has not joined a domain. The task needs no WiX extension.     -->
     <!--                                                               -->
     <!-- /F on /Create makes registration idempotent across upgrades   -->
     <!-- (overwrites the existing task definition instead of erroring  -->
@@ -479,6 +484,15 @@
     <CustomAction Id="CA_RegisterWatchdogTask"
                   Directory="DIR_BIN"
                   ExeCommand='"[System64Folder]schtasks.exe" /Create /TN "DDS Node Watchdog" /TR "[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"[DIR_BIN]Watchdog-DdsNode.ps1\"" /SC MINUTE /MO 5 /RU SYSTEM /RL HIGHEST /F'
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <!-- schtasks.exe creates tasks that do not run on battery, and it -->
+    <!-- has no switch for that: a laptop would have no watchdog.      -->
+    <CustomAction Id="CA_WatchdogOnBattery"
+                  Directory="DIR_BIN"
+                  ExeCommand='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Set-ScheduledTask -TaskName &apos;DDS Node Watchdog&apos; -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)"'
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
@@ -572,6 +586,22 @@
                   Impersonate="no"
                   Return="ignore" />
 
+    <!-- Saves domain_key.bin before CA_UninstallCleanup deletes the data
+         root: without that key no PC can be added to or revoked from the
+         domain again, and "Settings > Apps > Uninstall" cannot ask. A no-op
+         on PCs without the key. Return="ignore": a PC where policy forbids
+         PowerShell must still be able to uninstall. -->
+    <CustomAction Id="CA_BackupDomainKey"
+                  Directory="DIR_BIN"
+                  ExeCommand='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "[DIR_BIN]Backup-DdsDomainKey.ps1" -DataRoot "[CommonAppDataFolder]DDS"'
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <!-- Uninstall-Dds.ps1 -KeepData: remove the program, leave node-data,
+         the vault and config\ for a later reinstall. -->
+    <Property Id="KEEPDATA" Secure="yes" />
+
     <!-- [System64Folder] (not [SystemFolder]) — [SystemFolder] resolved
          to the WOW64-redirected SysWOW64 on this ARM64 build, where
          cmd.exe either doesn't exist or can't run under a deferred
@@ -641,6 +671,7 @@
            exist. Sequenced last among the deferred install-time CAs,
            same rationale as CA_SetNgcSvcAuto immediately above. -->
       <Custom Action="CA_RegisterWatchdogTask" After="CA_SetNgcSvcAuto" Condition="NOT REMOVE" />
+      <Custom Action="CA_WatchdogOnBattery" After="CA_RegisterWatchdogTask" Condition="NOT REMOVE" />
 
       <!-- Native-uninstall wiring (see the CA_UninstallCleanup /
            CA_UninstallRemoveInstallDir definitions above for the full
@@ -662,8 +693,10 @@
            RemoveFiles, but running it there is harmless. -->
       <Custom Action="CA_UnregisterWatchdogTask" Before="CA_UninstallCleanup"
               Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="CA_BackupDomainKey" Before="CA_UninstallCleanup"
+              Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT KEEPDATA' />
       <Custom Action="CA_UninstallCleanup" Before="RemoveFiles"
-              Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+              Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT KEEPDATA' />
       <!-- Runs Before InstallFinalize — i.e. dead last, after RemoveFiles
            has deleted dds-node.exe and everything else MSI tracks AND
            after the standard CreateFolders action. CreateFolders always
@@ -675,7 +708,7 @@
            CreateFolders re-created an empty [INSTALLFOLDER]\config right
            behind it, leaving a stray empty directory. -->
       <Custom Action="CA_UninstallRemoveInstallDir" Before="InstallFinalize"
-              Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+              Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND NOT KEEPDATA' />
     </InstallExecuteSequence>
 
     <!-- ============================================================ -->
@@ -701,8 +734,11 @@
            into System32 by hand. This GUID MUST be bumped on every release
            that changes DdsCredentialProvider.dll until the DLL carries a
            real VERSIONINFO resource (the durable fix — then MSI can detect
-           source-vs-target differences and this whole dance goes away). -->
-      <Component Id="C_CredProvDll" Guid="44444444-4444-4444-4444-444444444446" Permanent="yes">
+           source-vs-target differences and this whole dance goes away).
+
+           After 1.8.4: bumped ...46 -> ...47, the DLL and the bridge change
+           together (more than 4 people on the logon screen). -->
+      <Component Id="C_CredProvDll" Guid="44444444-4444-4444-4444-444444444447" Permanent="yes">
         <File Id="credprov_dll" Source="$(var.BuildDir)\DdsCredentialProvider.dll" KeyPath="yes" />
 
         <!-- COM registration: HKCR\CLSID\{...}\InprocServer32 -->
@@ -847,6 +883,19 @@
               Source="$(var.BuildDir)\Watchdog-DdsNode.ps1"
               KeyPath="yes" />
       </Component>
+      <!-- Here and not in the optional CG_BootstrapScript: the watchdog
+           loads the first one, and CA_BackupDomainKey runs the second one
+           before an uninstall deletes the domain key. -->
+      <Component Id="C_DdsSetupLogicScript" Guid="D6D6D6D6-D6D6-D6D6-D6D6-D6D6D6D6D6D6">
+        <File Id="dds_setup_logic_ps1"
+              Source="$(var.BuildDir)\DdsSetup.Logic.ps1"
+              KeyPath="yes" />
+      </Component>
+      <Component Id="C_BackupDomainKeyScript" Guid="D7D7D7D7-D7D7-D7D7-D7D7-D7D7D7D7D7D7">
+        <File Id="backup_domain_key_ps1"
+              Source="$(var.BuildDir)\Backup-DdsDomainKey.ps1"
+              KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <!-- ============================================================ -->
@@ -881,6 +930,16 @@
       <Component Id="C_UninstallScript" Guid="D4D4D4D4-D4D4-D4D4-D4D4-D4D4D4D4D4D4">
         <File Id="uninstall_ps1"
               Source="$(var.BuildDir)\Uninstall-Dds.ps1"
+              KeyPath="yes" />
+      </Component>
+      <Component Id="C_DdsConsoleLogicScript" Guid="D5D5D5D5-D5D5-D5D5-D5D5-D5D5D5D5D5D5">
+        <File Id="dds_console_logic_ps1"
+              Source="$(var.BuildDir)\DdsConsole.Logic.ps1"
+              KeyPath="yes" />
+      </Component>
+      <Component Id="C_VerifyReplicationScript" Guid="D8D8D8D8-D8D8-D8D8-D8D8-D8D8D8D8D8D8">
+        <File Id="verify_replication_ps1"
+              Source="$(var.BuildDir)\Verify-DdsReplication.ps1"
               KeyPath="yes" />
       </Component>
     </ComponentGroup>

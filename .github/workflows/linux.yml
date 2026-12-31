@@ -1,9 +1,11 @@
 name: Linux Tarball
 
-# Builds versioned Linux tarballs containing the dds CLI + dds-node binaries
-# for x86_64 and aarch64. Tarballs are SLSA Level 3 attested and cosign-signed
-# on tag pushes, mirroring the MSI and macOS .pkg pipelines so a single
-# v1.1.8.<n> tag produces a complete cross-platform release.
+# Builds the versioned Linux .deb and tarball for x86_64 and aarch64: dds-node
+# with security-key support, dds, dds-fido2, the policy agent and the operator
+# commands. The .deb is installed, set up and upgraded on the runner before it
+# is published. Both are SLSA Level 3 attested and cosign-signed on tag pushes,
+# mirroring the MSI and macOS .pkg pipelines so a single v1.1.8.<n> tag
+# produces a complete cross-platform release.
 
 on:
   push:
@@ -16,6 +18,8 @@ on:
       - 'dds-domain/**'
       - 'dds-store/**'
       - 'dds-net/**'
+      - 'dds-fido2-cli/**'
+      - 'platform/linux/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'VERSION'
@@ -28,6 +32,8 @@ on:
       - 'dds-domain/**'
       - 'dds-store/**'
       - 'dds-net/**'
+      - 'dds-fido2-cli/**'
+      - 'platform/linux/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'VERSION'
@@ -51,14 +57,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Both pinned to the same release: the packages need at least the C
+          # library of the machine that built them.
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             rust_target: x86_64-unknown-linux-gnu
+            dotnet_rid: linux-x64
+            deb_arch: amd64
           - arch: aarch64
             # GitHub hosted ARM64 Linux runner (GA 2025). Native build avoids
             # cross-compile overhead and toolchain headaches with ring/openssl.
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
+            dotnet_rid: linux-arm64
+            deb_arch: arm64
 
     steps:
       - uses: actions/checkout@v4
@@ -85,6 +97,9 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "Tarball version: $v"
 
+      - name: Test the operator commands and the packaging
+        run: bash platform/linux/tests/run-tests.sh
+
       - name: Install libudev-dev
         run: sudo apt-get update && sudo apt-get install -y libudev-dev
 
@@ -96,78 +111,140 @@ jobs:
         with:
           key: linux-${{ matrix.arch }}
 
-      - name: Build dds + dds-node (release)
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Build dds, dds-node and dds-fido2 (release)
         run: |
           cargo build --release --target ${{ matrix.rust_target }} \
             -p dds-cli \
-            -p dds-node
+            -p dds-node \
+            -p dds-fido2-cli \
+            --features dds-node/fido2,dds-cli/fido2
 
-      # ── Assemble tarball ─────────────────────────────────────────
-      - name: Stage tarball payload
-        id: tarball
+      # Without it the first question of dds-bootstrap-domain, "Protect domain
+      # key with FIDO2 hardware key? [Y/n]", ends in an error.
+      - name: Check that dds-node supports security keys
+        run: |
+          said="$(target/${{ matrix.rust_target }}/release/dds-node --version)"
+          echo "$said"
+          [[ "$said" == *"security keys: yes"* ]] \
+            || { echo "::error::dds-node was built without security-key support"; exit 1; }
+
+      # Self-contained, so that the machines need no .NET.
+      - name: Publish the policy agent
+        run: |
+          dotnet publish platform/linux/DdsPolicyAgent/DdsPolicyAgent.Linux.csproj \
+            -c Release \
+            -r ${{ matrix.dotnet_rid }} \
+            --self-contained true \
+            /p:UseAppHost=true \
+            -o artifacts/DdsPolicyAgent.Linux
+
+      # ── Debian package ───────────────────────────────────────────
+      # The second one, with a higher version, is only for the upgrade check.
+      - name: Build the .deb
         run: |
           v="${{ steps.version.outputs.version }}"
-          name="dds-platform-linux-${{ matrix.arch }}-${v}"
-          stage="stage/${name}"
-          mkdir -p "${stage}/bin"
+          for target in "$v out" "$v.1 upgrade"; do
+            read -r version dir <<< "$target"
+            platform/linux/packaging/debian/build-deb.sh \
+              --version "$version" \
+              --arch ${{ matrix.deb_arch }} \
+              --node target/${{ matrix.rust_target }}/release/dds-node \
+              --cli target/${{ matrix.rust_target }}/release/dds \
+              --fido2 target/${{ matrix.rust_target }}/release/dds-fido2 \
+              --agent-dir artifacts/DdsPolicyAgent.Linux \
+              --out "$dir"
+          done
+          dpkg -c out/*.deb | grep -v DdsPolicyAgent.Linux/
 
-          cp "target/${{ matrix.rust_target }}/release/dds" "${stage}/bin/dds"
-          cp "target/${{ matrix.rust_target }}/release/dds-node" "${stage}/bin/dds-node"
-          chmod +x "${stage}/bin/dds" "${stage}/bin/dds-node"
+      - name: Install the .deb and start a domain with it
+        run: |
+          set -o pipefail
+          sudo apt-get install -y ./out/*.deb | tee install.log
+          grep -F "sudo dds-bootstrap-domain" install.log
+          for command in dds dds-cli dds-node dds-fido2 dds-domain dds-user dds-account \
+            dds-enroll-admin dds-status dds-verify-replication; do
+            command -v "$command"
+          done
+          # Name, short name, no security key, passphrase twice, no admin yet.
+          printf '%s\n' ci.test ci n ci-smoke-only ci-smoke-only n | sudo dds-bootstrap-domain
+          sudo systemctl is-active dds-node dds-policy-agent dds-watchdog.timer
+          sudo dds-status | tee status.log
+          grep -E "readiness +: READY" status.log
 
-          cat > "${stage}/VERSION" <<EOF
-          ${v}
-          EOF
+      - name: Upgrade the .deb and check that the services were restarted
+        run: |
+          set -o pipefail
+          before="$(systemctl show -p MainPID --value dds-node)"
+          peer="$(sudo dds-status | grep 'peer id')"
+          sudo apt-get install -y ./upgrade/*.deb | tee upgrade.log
+          grep -F "and restarted." upgrade.log
+          after="$(systemctl show -p MainPID --value dds-node)"
+          [[ "$after" != 0 && "$after" != "$before" ]] \
+            || { echo "::error::dds-node was not restarted"; exit 1; }
+          sudo systemctl is-active dds-node dds-policy-agent
+          # The node needs a moment before it answers.
+          for _ in $(seq 30); do
+            sudo dds-status > status.log 2>&1 || true
+            grep -qF "$peer" status.log && break
+            sleep 1
+          done
+          grep -F "$peer" status.log
 
-          # Lightweight README pointing at install steps; full docs ship in repo.
-          cat > "${stage}/README" <<'EOF'
-          DDS Platform — Linux tarball
-          ============================
+      - name: Remove and install again
+        run: |
+          sudo apt-get remove -y dds-linux
+          sudo apt-get install -y ./upgrade/*.deb
+          sleep 5
+          sudo systemctl is-active dds-node dds-policy-agent dds-watchdog.timer
 
-          Contents:
-            bin/dds        — DDS CLI
-            bin/dds-node   — DDS node daemon
-            VERSION        — release version
+      - name: The upgrade points out a machine that only watches
+        run: |
+          set -o pipefail
+          sudo sed -i 's/"AuditOnly": false/"AuditOnly": true/' /etc/dds/policy-agent.json
+          sudo apt-get install -y --reinstall ./upgrade/*.deb | tee audit.log
+          grep -F 'changes NOTHING on this machine' audit.log
+          sudo grep -F '"AuditOnly": true' /etc/dds/policy-agent.json
 
-          Install:
-            sudo install -m 0755 bin/dds      /usr/local/bin/dds
-            sudo install -m 0755 bin/dds-node /usr/local/bin/dds-node
+      - name: Journal of the services
+        if: failure()
+        run: sudo journalctl -u dds-node -u dds-policy-agent -n 200 --no-pager
 
-          Verify (with cosign + the .bundle from the release):
-            cosign verify-blob \
-              --bundle dds-platform-linux-<arch>-<ver>.tar.gz.bundle \
-              --certificate-identity-regexp \
-                "https://github.com/.*/\.github/workflows/linux\.yml@.*" \
-              --certificate-oidc-issuer \
-                "https://token.actions.githubusercontent.com" \
-              dds-platform-linux-<arch>-<ver>.tar.gz
-          EOF
-
-          mkdir -p out
-          tarball="out/${name}.tar.gz"
-          tar -czf "${tarball}" -C stage "${name}"
-          echo "tarball=${tarball}" >> "$GITHUB_OUTPUT"
-          echo "name=${name}" >> "$GITHUB_OUTPUT"
+      # ── Assemble tarball ─────────────────────────────────────────
+      - name: Build the tarball
+        run: |
+          platform/linux/packaging/build-tarball.sh \
+            --version "${{ steps.version.outputs.version }}" \
+            --arch ${{ matrix.arch }} \
+            --node target/${{ matrix.rust_target }}/release/dds-node \
+            --cli target/${{ matrix.rust_target }}/release/dds \
+            --fido2 target/${{ matrix.rust_target }}/release/dds-fido2 \
+            --agent-dir artifacts/DdsPolicyAgent.Linux \
+            --out out
           ls -lh out/
 
       # ── SHA-256 ──────────────────────────────────────────────────
       - name: Generate SHA-256 checksum
         run: |
           cd out
-          sha256sum *.tar.gz > "SHA256SUMS-${{ matrix.arch }}.txt"
+          sha256sum *.tar.gz *.deb > "SHA256SUMS-${{ matrix.arch }}.txt"
           cat "SHA256SUMS-${{ matrix.arch }}.txt"
 
-      - name: Upload tarball
+      - name: Upload tarball and .deb
         uses: actions/upload-artifact@v4
         with:
           name: dds-linux-${{ matrix.arch }}
           path: |
             out/*.tar.gz
+            out/*.deb
             out/SHA256SUMS-${{ matrix.arch }}.txt
           if-no-files-found: error
 
   # ── Collect SLSA hashes ──────────────────────────────────────────
-  # Mirrors pkg.yml: download every tarball from both matrix legs and
+  # Mirrors pkg.yml: download every tarball and .deb from both matrix legs and
   # produce a single base64 subjects blob for the provenance generator.
   collect-hashes:
     name: Collect tarball hashes
@@ -186,9 +263,9 @@ jobs:
       - name: Compute SHA-256 hashes
         id: hash
         run: |
-          echo "hashes=$(sha256sum artifacts/*.tar.gz | base64 -w0)" >> "$GITHUB_OUTPUT"
+          echo "hashes=$(sha256sum artifacts/*.tar.gz artifacts/*.deb | base64 -w0)" >> "$GITHUB_OUTPUT"
           echo "SLSA subjects:"
-          sha256sum artifacts/*.tar.gz
+          sha256sum artifacts/*.tar.gz artifacts/*.deb
 
   # ── SLSA Level 3 provenance ──────────────────────────────────────
   provenance:
@@ -222,10 +299,10 @@ jobs:
           pattern: dds-linux-*
           merge-multiple: true
 
-      - name: Sign tarballs
+      - name: Sign tarballs and .deb packages
         working-directory: artifacts
         run: |
-          for f in *.tar.gz; do
+          for f in *.tar.gz *.deb; do
             cosign sign-blob --yes --bundle "${f}.bundle" "$f"
             echo "Signed: $f  →  ${f}.bundle"
           done
@@ -245,7 +322,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that CI passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/require-green-ci.sh
+
       - name: Download tarball artifacts
         uses: actions/download-artifact@v4
         with:
@@ -275,6 +360,7 @@ jobs:
         with:
           files: |
             artifacts/*.tar.gz
+            artifacts/*.deb
             artifacts/SHA256SUMS-*.txt
             artifacts/*.intoto.jsonl
             artifacts/*.bundle

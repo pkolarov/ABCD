@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 using System.Text.Json;
+using DDS.PolicyAgent.State;
 using Microsoft.Extensions.Logging;
 
 namespace DDS.PolicyAgent.Enforcers;
@@ -42,36 +43,32 @@ public sealed class RegistryEnforcer : IEnforcer
     }
 
     public Task<EnforcementOutcome> ApplyAsync(
-        JsonElement directive, EnforcementMode mode, CancellationToken ct = default)
+        JsonElement directive, EnforcementMode mode, IManagedInventory inventory,
+        CancellationToken ct = default)
     {
         if (directive.ValueKind != JsonValueKind.Array)
             return Task.FromResult(new EnforcementOutcome(EnforcementStatus.Skipped));
 
-        var changes = new List<string>();
-        string? firstError = null;
-        var overallStatus = EnforcementStatus.Ok;
+        var section = new SectionResult();
 
         foreach (var item in directive.EnumerateArray())
         {
             try
             {
-                var result = ApplyOne(item, mode);
-                changes.Add(result);
+                section.Applied(ApplyOne(item, mode, inventory));
             }
             catch (Exception ex)
             {
                 var desc = DescribeDirective(item);
                 _log.LogError(ex, "Registry enforcer failed on {Directive}", desc);
-                changes.Add($"FAILED: {desc} — {ex.Message}");
-                firstError ??= ex.Message;
-                overallStatus = EnforcementStatus.Failed;
+                section.Failed(desc, ex.Message);
             }
         }
 
-        return Task.FromResult(new EnforcementOutcome(overallStatus, firstError, changes));
+        return Task.FromResult(section.ToOutcome());
     }
 
-    private string ApplyOne(JsonElement item, EnforcementMode mode)
+    private string ApplyOne(JsonElement item, EnforcementMode mode, IManagedInventory inventory)
     {
         var hive = item.GetProperty("hive").GetString()!;
         var key = item.GetProperty("key").GetString()!;
@@ -98,13 +95,18 @@ public sealed class RegistryEnforcer : IEnforcer
         {
             case "Set":
                 var (value, kind) = ParseValue(item);
+                var managedKey = ExtractManagedKey(item)!;
                 var existing = _ops.GetValue(hive, key, name);
                 if (existing is not null && RegistryValuesEqual(existing, value))
                 {
                     _log.LogDebug("Registry: {Key}\\{Name} already at desired value", key, displayName);
-                    return $"[NO-OP] {desc} (already set)";
+                    // Only a value DDS wrote is taken away again later.
+                    return inventory.IsManaged(ManagedCategory.Registry, managedKey)
+                        ? $"[NO-OP] {desc} (already set)"
+                        : $"[NO-OP] {desc} (already set before; DDS will not remove it later)";
                 }
                 _ops.SetValue(hive, key, name, value, kind);
+                inventory.AddManagedItem(ManagedCategory.Registry, managedKey);
                 _log.LogInformation("Registry: {Action}", desc);
                 return desc;
 
@@ -116,6 +118,9 @@ public sealed class RegistryEnforcer : IEnforcer
                 else
                 {
                     _ops.DeleteKey(hive, key);
+                    if (_ops.KeyExists(hive, key))
+                        throw new InvalidOperationException(
+                            $"{hive}\\{key} was not deleted because it contains other keys. Delete those first.");
                 }
                 _log.LogInformation("Registry: {Action}", desc);
                 return desc;
@@ -161,9 +166,7 @@ public sealed class RegistryEnforcer : IEnforcer
                     "MultiString" => (
                         prop.Value.EnumerateArray().Select(e => e.GetString()!).ToArray(),
                         RegValueKind.MultiString),
-                    "Binary" => (
-                        Convert.FromBase64String(prop.Value.GetString()!),
-                        RegValueKind.Binary),
+                    "Binary" => (ParseBinary(item, prop.Value), RegValueKind.Binary),
                     _ => throw new InvalidOperationException(
                         $"Unknown RegistryValue variant: {prop.Name}"),
                 };
@@ -173,6 +176,39 @@ public sealed class RegistryEnforcer : IEnforcer
         throw new InvalidOperationException(
             $"Cannot parse registry value from JSON kind {val.ValueKind}");
     }
+
+    // The node writes the bytes as a list of numbers. Base64 text is
+    // accepted too, because earlier agents only knew that form.
+    private static byte[] ParseBinary(JsonElement item, JsonElement value)
+    {
+        try
+        {
+            return value.ValueKind == JsonValueKind.Array
+                ? value.EnumerateArray().Select(b => b.GetByte()).ToArray()
+                : Convert.FromBase64String(value.GetString()!);
+        }
+        catch (Exception e) when (e is FormatException or InvalidOperationException or ArgumentNullException)
+        {
+            var key = item.TryGetProperty("key", out var k) ? k.GetString() : "?";
+            var name = item.TryGetProperty("name", out var n) && n.ValueKind != JsonValueKind.Null
+                ? n.GetString()
+                : "(Default)";
+            throw new InvalidOperationException(
+                $"Registry value {key}\\{name}: Binary must be a list of byte values (0-255).");
+        }
+    }
+
+    /// <summary>
+    /// The value as <c>Microsoft.Win32.Registry</c> takes it. It only
+    /// accepts signed numbers, and refuses a DWORD or QWORD whose highest
+    /// bit is set (such as 0xFFFFFFFF) when it is given unsigned.
+    /// </summary>
+    internal static object ToRegistryObject(object value) => value switch
+    {
+        uint dword => unchecked((int)dword),
+        ulong qword => unchecked((long)qword),
+        _ => value,
+    };
 
     /// <summary>
     /// Compare registry values across type boundaries. The real
@@ -202,7 +238,7 @@ public sealed class RegistryEnforcer : IEnforcer
 
     /// <summary>
     /// Prefix marking a managed key as <i>key-level</i> (the directive
-    /// carried no <c>name</c>, so the whole registry key is managed).
+    /// carried no <c>name</c>: the key's (Default) value is managed).
     /// </summary>
     /// <remarks>
     /// <b>L-15 (pre-prod review 2026-07-24)</b>. See
@@ -267,8 +303,12 @@ public sealed class RegistryEnforcer : IEnforcer
     /// Remove registry entries that were previously managed by DDS
     /// but are no longer present in the current policy.
     /// </summary>
+    /// <param name="failedKeys">
+    /// Receives the items that could not be cleaned up; the caller keeps
+    /// them in the inventory so the next poll tries again.
+    /// </param>
     public List<string> ReconcileStaleItems(
-        IReadOnlySet<string> staleKeys, EnforcementMode mode)
+        IReadOnlySet<string> staleKeys, EnforcementMode mode, ICollection<string>? failedKeys = null)
     {
         var changes = new List<string>();
         foreach (var managedKey in staleKeys)
@@ -300,32 +340,50 @@ public sealed class RegistryEnforcer : IEnforcer
                     continue;
                 }
 
-                if (valueName is not null)
-                {
-                    if (_ops.GetValue(hive, key, valueName) is not null)
-                    {
-                        _ops.DeleteValue(hive, key, valueName);
-                        _log.LogInformation("Registry reconcile: deleted stale value {Key}", managedKey);
-                        changes.Add(desc);
-                    }
-                }
-                else
-                {
-                    if (_ops.KeyExists(hive, key))
-                    {
-                        _ops.DeleteKey(hive, key);
-                        _log.LogInformation("Registry reconcile: deleted stale key {Key}", managedKey);
-                        changes.Add(desc);
-                    }
-                }
+                (key, valueName) = LocateValue(hive, key, valueName ?? string.Empty);
+                if (_ops.GetValue(hive, key, valueName) is null)
+                    continue;
+
+                _ops.DeleteValue(hive, key, valueName);
+                // A key-level item is the (Default) value. The key goes with
+                // it only when nobody else keeps anything there.
+                if (valueName.Length == 0
+                    && _ops.GetValueNames(hive, key).Count == 0
+                    && _ops.GetSubKeyNames(hive, key).Count == 0)
+                    _ops.DeleteKey(hive, key);
+                _log.LogInformation("Registry reconcile: deleted stale value {Key}", managedKey);
+                changes.Add(desc);
             }
             catch (Exception ex)
             {
                 _log.LogError(ex, "Registry reconcile failed for {Key}", managedKey);
                 changes.Add($"FAILED: Reconcile-Delete {managedKey} — {ex.Message}");
+                failedKeys?.Add(managedKey);
             }
         }
         return changes;
+    }
+
+    /// <summary>
+    /// The inventory joins key and value name with a backslash, but a value
+    /// name may contain backslashes itself ("\\*\SYSVOL" in the policy for
+    /// hardened UNC paths). Returns the split at which the value exists, or
+    /// the arguments when there is none.
+    /// </summary>
+    private (string Key, string ValueName) LocateValue(string hive, string key, string valueName)
+    {
+        if (valueName.Length == 0)
+            return (key, valueName);
+
+        var (k, name) = (key, valueName);
+        while (_ops.GetValue(hive, k, name) is null)
+        {
+            var sep = k.LastIndexOf('\\');
+            if (sep < 0 || !IsAllowed(hive, k[..sep]))
+                return (key, valueName);
+            (k, name) = (k[..sep], $@"{k[(sep + 1)..]}\{name}");
+        }
+        return (k, name);
     }
 
     /// <summary>

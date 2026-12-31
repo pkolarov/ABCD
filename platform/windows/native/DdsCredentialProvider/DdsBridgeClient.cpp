@@ -94,31 +94,6 @@ static bool GenRandom(uint8_t* buf, size_t len)
                                           BCRYPT_USE_SYSTEM_PREFERRED_RNG));
 }
 
-// Base64url encode (no padding) for clientDataJSON challenge field.
-static std::string Base64UrlEncode(const uint8_t* data, size_t len)
-{
-    static const char table[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve((len * 4 + 2) / 3);
-    for (size_t i = 0; i < len; i += 3)
-    {
-        uint32_t n = static_cast<uint32_t>(data[i]) << 16;
-        if (i + 1 < len) n |= static_cast<uint32_t>(data[i + 1]) << 8;
-        if (i + 2 < len) n |= static_cast<uint32_t>(data[i + 2]);
-        out.push_back(table[(n >> 18) & 0x3F]);
-        out.push_back(table[(n >> 12) & 0x3F]);
-        if (i + 1 < len) out.push_back(table[(n >> 6) & 0x3F]);
-        if (i + 2 < len) out.push_back(table[n & 0x3F]);
-    }
-    for (auto& c : out)
-    {
-        if (c == '+') c = '-';
-        else if (c == '/') c = '_';
-    }
-    return out;
-}
-
 // Re-kick NgcSvc ("Microsoft Passport") from the CP side and confirm it reaches
 // SERVICE_RUNNING.
 //
@@ -304,6 +279,33 @@ void CDdsBridgeClient::CancelCurrentWebAuthn()
           seqIdCopy, (unsigned long)hr);
 }
 
+void CDdsBridgeClient::SetCurrentAuth(UINT32 seqId)
+{
+    EnterCriticalSection(&m_csWebAuthn);
+    m_currentAuthSeqId = seqId;
+    LeaveCriticalSection(&m_csWebAuthn);
+}
+
+void CDdsBridgeClient::CancelCurrentAuth()
+{
+    EnterCriticalSection(&m_csWebAuthn);
+    const UINT32 seqId     = m_currentAuthSeqId;
+    const BOOL   inWindows = m_webauthnInProgress;
+    LeaveCriticalSection(&m_csWebAuthn);
+
+    if (inWindows)
+    {
+        // The Windows dialog ends, and the sign-in thread then tells the bridge.
+        CancelCurrentWebAuthn();
+        return;
+    }
+    if (seqId == 0)
+        return;
+
+    const BOOL sent = m_client.CancelAuth(seqId);
+    CPLog("CancelCurrentAuth: seqId=%u CANCEL_AUTH sent=%d", seqId, (int)sent);
+}
+
 // Pre-flight: enumerate HID-class device interfaces and look for one
 // whose top-level collection advertises the FIDO usage page (0xF1D0).
 // Doesn't open the device for any I/O — just reads the preparsed HID
@@ -376,10 +378,10 @@ BOOL CDdsBridgeClient::AnyFidoHidDevicePresent()
     return found;
 }
 
-BOOL CDdsBridgeClient::EnsureConnected()
+BOOL CDdsBridgeClient::EnsureConnected(DWORD timeoutMs)
 {
     if (m_client.IsConnected()) return TRUE;
-    return m_client.Connect(IPC_PIPE::PIPE_CONNECT_MS);
+    return m_client.Connect(timeoutMs);
 }
 
 // ============================================================================
@@ -433,65 +435,86 @@ BOOL CDdsBridgeClient::GetStatusShort(DWORD connectTimeoutMs,
 // DDS user enumeration
 // ============================================================================
 
-std::vector<DdsBridgeUser> CDdsBridgeClient::ListDdsUsers(PCWSTR deviceUrn)
+DdsBridgeUserList CDdsBridgeClient::ListDdsUsers(
+    PCWSTR deviceUrn, DWORD connectTimeoutMs, DWORD replyTimeoutMs)
 {
-    std::vector<DdsBridgeUser> result;
-    if (!EnsureConnected()) return result;
+    DdsBridgeUserList result;
+    std::vector<BYTE> buf(IPC_PIPE::RESPONSE_BUFFER_SIZE);
+    INT32 count = -1;
 
-    BYTE buf[IPC_PIPE::BUFFER_SIZE]{};
-    INT32 count = m_client.ListDdsUsers(deviceUrn, buf, sizeof(buf));
-    if (count <= 0) return result;
+    const bool ok = dds::SendWithReconnect(
+        [&] { return EnsureConnected(connectTimeoutMs) != FALSE; },
+        [&] {
+            count = m_client.ListDdsUsers(deviceUrn, buf.data(),
+                                          static_cast<DWORD>(buf.size()), replyTimeoutMs);
+            return count >= 0;
+        },
+        [&] { return m_client.IsConnected() != FALSE; });
+
+    result.bridgeUp = m_client.IsConnected() != FALSE;
+    if (!ok)
+    {
+        if (result.bridgeUp)
+        {
+            result.statusCode = IPC_ERROR::SERVICE_ERROR;
+            result.statusText = dds::UserText(dds::UserMsg::NodeNotResponding);
+        }
+        return result;
+    }
 
     // Payload starts after the 10-byte IPC_MESSAGE_HEADER.
-    const BYTE* pPayload = buf + sizeof(IPC_MESSAGE_HEADER);
+    const BYTE* pPayload = buf.data() + sizeof(IPC_MESSAGE_HEADER);
     const IPC_RESP_DDS_USER_LIST* pList =
         reinterpret_cast<const IPC_RESP_DDS_USER_LIST*>(pPayload);
     const IPC_DDS_USER_ENTRY* pEntries =
         reinterpret_cast<const IPC_DDS_USER_ENTRY*>(pPayload + sizeof(IPC_RESP_DDS_USER_LIST));
 
-    UINT32 safeCount = static_cast<UINT32>(count);
-    for (UINT32 i = 0; i < safeCount; ++i)
+    result.statusCode = pList->status_code;
+    result.statusText = pList->status_text;
+    for (INT32 i = 0; i < count; ++i)
     {
         DdsBridgeUser u;
         u.subjectUrn   = pEntries[i].subject_urn;
         u.displayName  = pEntries[i].display_name;
         u.credentialId = pEntries[i].credential_id;
-        result.push_back(u);
+        result.users.push_back(u);
     }
     return result;
 }
 
-std::vector<DdsBridgeUser> CDdsBridgeClient::ListDdsUsersTimeout(PCWSTR deviceUrn, DWORD timeoutMs)
+// ============================================================================
+// Waiting for sign-in messages
+// ============================================================================
+
+dds::PipeRead CDdsBridgeClient::ReadAuthMessage(
+    UINT32 seqId, ULONGLONG deadline, std::vector<BYTE>& buf,
+    IPC_MESSAGE_HEADER& hdr, const BYTE*& payload, DWORD& payloadLen)
 {
-    std::vector<DdsBridgeUser> result;
-    // Quick connect attempt with short timeout
-    if (!m_client.IsConnected())
-    {
-        if (!m_client.Connect(timeoutMs))
-            return result; // service not available within timeout
-    }
-
-    BYTE buf[IPC_PIPE::BUFFER_SIZE]{};
-    INT32 count = m_client.ListDdsUsers(deviceUrn, buf, sizeof(buf));
-    if (count <= 0) return result;
-
-    // Payload starts after the 10-byte IPC_MESSAGE_HEADER.
-    const BYTE* pPayload = buf + sizeof(IPC_MESSAGE_HEADER);
-    const IPC_RESP_DDS_USER_LIST* pList =
-        reinterpret_cast<const IPC_RESP_DDS_USER_LIST*>(pPayload);
-    const IPC_DDS_USER_ENTRY* pEntries =
-        reinterpret_cast<const IPC_DDS_USER_ENTRY*>(pPayload + sizeof(IPC_RESP_DDS_USER_LIST));
-
-    UINT32 safeCount = static_cast<UINT32>(count);
-    for (UINT32 i = 0; i < safeCount; ++i)
-    {
-        DdsBridgeUser u;
-        u.subjectUrn   = pEntries[i].subject_urn;
-        u.displayName  = pEntries[i].display_name;
-        u.credentialId = pEntries[i].credential_id;
-        result.push_back(u);
-    }
-    return result;
+    payload    = nullptr;
+    payloadLen = 0;
+    return dds::ReadReplyFor(
+        seqId, true, deadline, 2000,
+        [&](uint32_t sliceMs, uint32_t& replySeq) {
+            DWORD bytesRead = 0;
+            hdr = IPC_MESSAGE_HEADER{};
+            // The previous message may have carried the password.
+            SecureZeroMemory(buf.data(), buf.size());
+            if (!m_client.ReadMessage(&hdr, buf.data(), static_cast<DWORD>(buf.size()),
+                                      &bytesRead, sliceMs))
+                return m_client.IsConnected() ? dds::PipeRead::Timeout
+                                              : dds::PipeRead::Disconnected;
+            // ReadMessage fills `buf` with the RAW FRAME (10-byte header +
+            // payload). Casting buf itself to a response struct would read the
+            // header bytes as the first fields of the struct.
+            if (bytesRead >= sizeof(IPC_MESSAGE_HEADER))
+            {
+                payload    = buf.data() + sizeof(IPC_MESSAGE_HEADER);
+                payloadLen = bytesRead - static_cast<DWORD>(sizeof(IPC_MESSAGE_HEADER));
+            }
+            replySeq = hdr.seqId;
+            return dds::PipeRead::Message;
+        },
+        [] { return static_cast<uint64_t>(GetTickCount64()); });
 }
 
 // ============================================================================
@@ -503,50 +526,42 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForDdsAuthComplete(
     std::function<void(UINT32, PCWSTR)> progressCallback)
 {
     DdsBridgeAuthResult result;
-    const DWORD start    = GetTickCount();
-    const DWORD deadline = start + timeoutMs;
+    const ULONGLONG start = GetTickCount64();
+    ULONGLONG deadline    = start + timeoutMs;
+    bool bridgeReadsKey   = false;
+
+    std::vector<BYTE> buf(IPC_PIPE::RESPONSE_BUFFER_SIZE);
 
     CPLog("WaitForDdsAuthComplete: seqId=%u timeoutMs=%lu", seqId, timeoutMs);
 
     while (true)
     {
-        DWORD now       = GetTickCount();
-        DWORD remaining = (now >= deadline) ? 0 : (deadline - now);
-        if (remaining == 0)
+        IPC_MESSAGE_HEADER hdr{};
+        const BYTE* payload = nullptr;
+        DWORD payloadLen    = 0;
+
+        const dds::PipeRead read =
+            ReadAuthMessage(seqId, deadline, buf, hdr, payload, payloadLen);
+        if (read == dds::PipeRead::Disconnected)
         {
-            CPLog("WaitForDdsAuthComplete: seqId=%u TIMEOUT after %lu ms",
-                  seqId, (unsigned long)(now - start));
-            result.errorMessage = L"Authentication timed out";
-            result.errorCode    = IPC_ERROR::AUTH_TIMEOUT;
+            CPLog("WaitForDdsAuthComplete: seqId=%u bridge went away after %lu ms",
+                  seqId, (unsigned long)(GetTickCount64() - start));
+            result.errorCode    = IPC_ERROR::SERVICE_ERROR;
+            result.errorMessage = dds::UserText(dds::UserMsg::BridgeStopped);
             return result;
         }
-
-        IPC_MESSAGE_HEADER hdr{};
-        BYTE buf[IPC_PIPE::BUFFER_SIZE]{};
-        DWORD bytesRead = 0;
-
-        BOOL ok = m_client.ReadMessage(&hdr, buf, sizeof(buf), &bytesRead, min(remaining, 2000));
-        if (!ok)
+        if (read == dds::PipeRead::Timeout)
         {
-            // Timeout on this read — keep waiting if overall deadline not passed
-            continue;
+            CPLog("WaitForDdsAuthComplete: seqId=%u TIMEOUT after %lu ms (bridgeReadsKey=%d)",
+                  seqId, (unsigned long)(GetTickCount64() - start), bridgeReadsKey ? 1 : 0);
+            // Without this the bridge refuses the next try as "in progress".
+            m_client.CancelAuth(seqId);
+            result.errorCode    = IPC_ERROR::AUTH_TIMEOUT;
+            result.errorMessage = dds::UserText(
+                bridgeReadsKey ? dds::UserMsg::TouchTimeout
+                               : dds::UserMsg::NodeNotResponding);
+            return result;
         }
-
-        if (hdr.seqId != seqId && hdr.seqId != 0)
-        {
-            CPLog("WaitForDdsAuthComplete: seqId=%u IGNORING msgType=%u from seqId=%u",
-                  seqId, (unsigned)hdr.msgType, hdr.seqId);
-            continue;
-        }
-
-        // ReadMessage fills `buf` with the RAW FRAME (10-byte header +
-        // payload). The payload starts sizeof(IPC_MESSAGE_HEADER) bytes
-        // into buf.
-        const BYTE* payload    = buf + sizeof(IPC_MESSAGE_HEADER);
-        const DWORD payloadLen =
-            (bytesRead >= sizeof(IPC_MESSAGE_HEADER))
-                ? (bytesRead - (DWORD)sizeof(IPC_MESSAGE_HEADER))
-                : 0u;
 
         switch (hdr.msgType)
         {
@@ -555,6 +570,10 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForDdsAuthComplete(
             {
                 const IPC_RESP_DDS_AUTH_PROGRESS* prog =
                     reinterpret_cast<const IPC_RESP_DDS_AUTH_PROGRESS*>(payload);
+                // "Touch your key" is only for the case without a Windows
+                // dialog; otherwise the dialog itself asks for the touch.
+                if (prog->state == IPC_AUTH_STATE::USER_PRESENCE && !bridgeReadsKey)
+                    break;
                 if (progressCallback)
                     progressCallback(prog->state, prog->message);
             }
@@ -574,9 +593,9 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForDdsAuthComplete(
                       (unsigned)pChallenge->credential_id_len,
                       (unsigned)pChallenge->salt_len,
                       strnlen(pChallenge->challenge_id, sizeof(pChallenge->challenge_id)),
-                      (unsigned long)(GetTickCount() - start));
+                      (unsigned long)(GetTickCount64() - start));
 
-                if (!HandleWebAuthnChallenge(seqId, pChallenge, result))
+                if (!HandleWebAuthnChallenge(seqId, pChallenge, result, bridgeReadsKey))
                 {
                     // HandleWebAuthnChallenge already filled result.error*
                     CPLog("WaitForDdsAuthComplete: seqId=%u HandleWebAuthnChallenge returned FALSE "
@@ -585,10 +604,11 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForDdsAuthComplete(
                     return result;
                 }
                 // WebAuthn succeeded and DDS_AUTH_RESPONSE sent — continue waiting for AUTH_COMPLETE
-                CPLog("WaitForDdsAuthComplete: seqId=%u WebAuthn OK, waiting for DDS_AUTH_COMPLETE",
-                      seqId);
-                if (progressCallback)
-                    progressCallback(IPC_AUTH_STATE::PROCESSING, L"Verifying with DDS node...");
+                CPLog("WaitForDdsAuthComplete: seqId=%u WebAuthn done (bridgeReadsKey=%d), "
+                      "waiting for DDS_AUTH_COMPLETE", seqId, bridgeReadsKey ? 1 : 0);
+                // A touch in the last second must not be lost: the bridge still
+                // needs time to check it.
+                deadline = dds::DeadlineAfterTouch(deadline, GetTickCount64());
             }
             else
             {
@@ -599,7 +619,7 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForDdsAuthComplete(
             break;
 
         case IPC_MSG::DDS_AUTH_COMPLETE:
-            if (payloadLen >= sizeof(IPC_RESP_DDS_AUTH_COMPLETE))
+            if (payloadLen >= DDS_AUTH_COMPLETE_MIN_SIZE)
             {
                 const IPC_RESP_DDS_AUTH_COMPLETE* complete =
                     reinterpret_cast<const IPC_RESP_DDS_AUTH_COMPLETE*>(payload);
@@ -615,7 +635,7 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForDdsAuthComplete(
                           "(tokenLen=%zu) after %lu ms",
                           seqId,
                           strnlen(complete->session_token, IPC_MAX_SESSION_TOKEN_LEN),
-                          (unsigned long)(GetTickCount() - start));
+                          (unsigned long)(GetTickCount64() - start));
                     result.success         = true;
                     result.domain          = complete->domain;
                     result.username        = complete->username;
@@ -623,16 +643,25 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForDdsAuthComplete(
                     result.sessionTokenB64 = complete->session_token;
                     result.subjectUrn      = complete->subject_urn;
                     result.expiresAt       = complete->expires_at;
+                    result.credentialId    = complete->credential_id;
                 }
                 else
                 {
                     CPLog("WaitForDdsAuthComplete: seqId=%u DDS_AUTH_COMPLETE success=false "
                           "after %lu ms",
-                          seqId, (unsigned long)(GetTickCount() - start));
+                          seqId, (unsigned long)(GetTickCount64() - start));
                     result.errorCode    = IPC_ERROR::AUTH_FAILED;
-                    result.errorMessage = L"DDS authentication failed";
+                    result.errorMessage = dds::UserText(dds::UserMsg::SignInFailed);
                 }
             }
+            else
+            {
+                CPLog("WaitForDdsAuthComplete: seqId=%u DDS_AUTH_COMPLETE payload too small "
+                      "(got %lu)", seqId, (unsigned long)payloadLen);
+                result.errorCode    = IPC_ERROR::SERVICE_ERROR;
+                result.errorMessage = dds::UserText(dds::UserMsg::SignInFailed);
+            }
+            SecureZeroMemory(buf.data(), buf.size());
             return result;
 
         case IPC_MSG::DDS_AUTH_ERROR:
@@ -645,7 +674,7 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForDdsAuthComplete(
                 CPLog("WaitForDdsAuthComplete: seqId=%u DDS_AUTH_ERROR errorCode=%d msg='%s' "
                       "after %lu ms",
                       seqId, (int)err->error_code, msgA,
-                      (unsigned long)(GetTickCount() - start));
+                      (unsigned long)(GetTickCount64() - start));
                 result.errorCode    = err->error_code;
                 result.errorMessage = err->message;
             }
@@ -655,7 +684,7 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForDdsAuthComplete(
                       "(got %lu) — treating as SERVICE_ERROR",
                       seqId, (unsigned long)payloadLen);
                 result.errorCode    = IPC_ERROR::SERVICE_ERROR;
-                result.errorMessage = L"Unknown DDS error";
+                result.errorMessage = dds::UserText(dds::UserMsg::SignInFailed);
             }
             return result;
 
@@ -674,46 +703,30 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForAuthComplete(
     std::function<void(UINT32, PCWSTR)> progressCallback)
 {
     DdsBridgeAuthResult result;
-    const DWORD deadline = GetTickCount() + timeoutMs;
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    std::vector<BYTE> buf(IPC_PIPE::RESPONSE_BUFFER_SIZE);
 
     while (true)
     {
-        DWORD now       = GetTickCount();
-        DWORD remaining = (now >= deadline) ? 0 : (deadline - now);
-        if (remaining == 0)
+        IPC_MESSAGE_HEADER hdr{};
+        const BYTE* payload = nullptr;
+        DWORD payloadLen    = 0;
+
+        const dds::PipeRead read =
+            ReadAuthMessage(seqId, deadline, buf, hdr, payload, payloadLen);
+        if (read == dds::PipeRead::Disconnected)
         {
-            result.errorMessage = L"Authentication timed out";
-            result.errorCode    = IPC_ERROR::AUTH_TIMEOUT;
+            result.errorCode    = IPC_ERROR::SERVICE_ERROR;
+            result.errorMessage = dds::UserText(dds::UserMsg::BridgeStopped);
             return result;
         }
-
-        IPC_MESSAGE_HEADER hdr{};
-        BYTE buf[IPC_PIPE::BUFFER_SIZE]{};
-        DWORD bytesRead = 0;
-
-        BOOL ok = m_client.ReadMessage(&hdr, buf, sizeof(buf), &bytesRead, min(remaining, 2000));
-        if (!ok)
+        if (read == dds::PipeRead::Timeout)
         {
-            // Timeout on this read — keep waiting if overall deadline not passed
-            continue;
+            m_client.CancelAuth(seqId);
+            result.errorCode    = IPC_ERROR::AUTH_TIMEOUT;
+            result.errorMessage = dds::UserText(dds::UserMsg::TouchTimeout);
+            return result;
         }
-
-        if (hdr.seqId != seqId && hdr.seqId != 0)
-        {
-            // Not our response — ignore
-            continue;
-        }
-
-        // ReadMessage fills `buf` with the RAW FRAME (10-byte header +
-        // payload). The payload starts sizeof(IPC_MESSAGE_HEADER) bytes
-        // into buf. Casting buf itself to a response struct silently
-        // reads the header bytes as the first fields of the struct,
-        // producing garbage. Always work off payload+payloadLen.
-        const BYTE* payload    = buf + sizeof(IPC_MESSAGE_HEADER);
-        const DWORD payloadLen =
-            (bytesRead >= sizeof(IPC_MESSAGE_HEADER))
-                ? (bytesRead - (DWORD)sizeof(IPC_MESSAGE_HEADER))
-                : 0u;
 
         switch (hdr.msgType)
         {
@@ -742,9 +755,10 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForAuthComplete(
                 else
                 {
                     result.errorCode    = IPC_ERROR::AUTH_FAILED;
-                    result.errorMessage = L"Authentication failed";
+                    result.errorMessage = dds::UserText(dds::UserMsg::SignInFailed);
                 }
             }
+            SecureZeroMemory(buf.data(), buf.size());
             return result;
 
         case IPC_MSG::AUTH_ERROR:
@@ -758,7 +772,7 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForAuthComplete(
             else
             {
                 result.errorCode    = IPC_ERROR::SERVICE_ERROR;
-                result.errorMessage = L"Unknown error";
+                result.errorMessage = dds::UserText(dds::UserMsg::SignInFailed);
             }
             return result;
 
@@ -772,10 +786,27 @@ DdsBridgeAuthResult CDdsBridgeClient::WaitForAuthComplete(
 // WebAuthn platform API call
 // ============================================================================
 
+bool CDdsBridgeClient::FailChallenge(
+    UINT32 seqId, DdsBridgeAuthResult& result, UINT32 errorCode, dds::UserMsg msg)
+{
+    // Wake the bridge worker so it doesn't sit on its own AUTH_TIMEOUT_MS.
+    IPC_REQ_CANCEL_AUTH cancelReq = {};
+    cancelReq.targetSeqId = seqId;
+    const BOOL sent = m_client.SendMessageWithSeqId(
+        IPC_MSG::CANCEL_AUTH, seqId,
+        reinterpret_cast<const BYTE*>(&cancelReq), sizeof(cancelReq));
+    CPLog("HandleWebAuthnChallenge: seqId=%u CANCEL_AUTH sent=%d", seqId, (int)sent);
+
+    result.errorCode    = errorCode;
+    result.errorMessage = dds::UserText(msg);
+    return false;
+}
+
 bool CDdsBridgeClient::HandleWebAuthnChallenge(
     UINT32 seqId,
     const IPC_RESP_DDS_AUTH_CHALLENGE* pChallenge,
-    DdsBridgeAuthResult& result)
+    DdsBridgeAuthResult& result,
+    bool& bridgeReadsKey)
 {
     const DWORD fnStart = GetTickCount();
 
@@ -797,9 +828,8 @@ bool CDdsBridgeClient::HandleWebAuthnChallenge(
         CPLog("HandleWebAuthnChallenge: seqId=%u FAIL — WebAuthn API not available "
               "(version=%lu < %d)",
               seqId, (unsigned long)apiVersion, (int)WEBAUTHN_API_VERSION_1);
-        result.errorCode = IPC_ERROR::SERVICE_ERROR;
-        result.errorMessage = L"WebAuthn API not available on this system";
-        return false;
+        return FailChallenge(seqId, result, IPC_ERROR::SERVICE_ERROR,
+                             dds::UserMsg::WindowsKeyServiceBusy);
     }
 
     // Probe whether a platform/user-verifying platform authenticator is even
@@ -820,17 +850,8 @@ bool CDdsBridgeClient::HandleWebAuthnChallenge(
         CPLog("HandleWebAuthnChallenge: seqId=%u FAIL — no FIDO HID device "
               "enumerated, refusing to enter blocking WebAuthn call",
               seqId);
-        result.errorCode    = IPC_ERROR::DEVICE_NOT_FOUND;
-        result.errorMessage = L"Insert your security key and try again.";
-
-        // Wake the bridge worker so it doesn't sit on its own AUTH_TIMEOUT_MS
-        // — same pattern as the post-WebAuthn cancel path below.
-        IPC_REQ_CANCEL_AUTH cancelReq = {};
-        cancelReq.targetSeqId = seqId;
-        m_client.SendMessageWithSeqId(
-            IPC_MSG::CANCEL_AUTH, seqId,
-            reinterpret_cast<const BYTE*>(&cancelReq), sizeof(cancelReq));
-        return false;
+        return FailChallenge(seqId, result, IPC_ERROR::DEVICE_NOT_FOUND,
+                             dds::UserMsg::NoKeyFound);
     }
     CPLog("HandleWebAuthnChallenge: seqId=%u pre-flight: FIDO HID device "
           "present", seqId);
@@ -843,9 +864,8 @@ bool CDdsBridgeClient::HandleWebAuthnChallenge(
     if (challengeB64.empty())
     {
         CPLog("HandleWebAuthnChallenge: seqId=%u FAIL — empty server challenge", seqId);
-        result.errorCode = IPC_ERROR::SERVICE_ERROR;
-        result.errorMessage = L"Bridge did not supply a server challenge";
-        return false;
+        return FailChallenge(seqId, result, IPC_ERROR::SERVICE_ERROR,
+                             dds::UserMsg::SignInFailed);
     }
 
     // Use the enrolled RP ID for the origin — must exactly match what the server
@@ -869,9 +889,8 @@ bool CDdsBridgeClient::HandleWebAuthnChallenge(
     {
         CPLog("HandleWebAuthnChallenge: seqId=%u FAIL — Sha256(clientDataJson) returned false",
               seqId);
-        result.errorCode = IPC_ERROR::SERVICE_ERROR;
-        result.errorMessage = L"Failed to compute clientDataHash";
-        return false;
+        return FailChallenge(seqId, result, IPC_ERROR::SERVICE_ERROR,
+                             dds::UserMsg::SignInFailed);
     }
 
     {
@@ -1134,7 +1153,10 @@ bool CDdsBridgeClient::HandleWebAuthnChallenge(
             CPLog("HandleWebAuthnChallenge: seqId=%u 0x8000401A — requested bridge "
                   "raw-CTAP fallback (DDS_CTAP_FALLBACK sent=%d)", seqId, (int)fbSent);
             if (fbSent)
+            {
+                bridgeReadsKey = true;
                 return true;  // keep waiting for DDS_AUTH_COMPLETE from the bridge
+            }
             CPLog("HandleWebAuthnChallenge: seqId=%u fallback request failed to send — "
                   "falling through to error handling", seqId);
         }
@@ -1160,63 +1182,25 @@ bool CDdsBridgeClient::HandleWebAuthnChallenge(
               errNameA,
               (unsigned long)callElapsed);
 
-        IPC_REQ_CANCEL_AUTH cancelReq = {};
-        cancelReq.targetSeqId = seqId;
-        BOOL cancelSent = m_client.SendMessageWithSeqId(
-            IPC_MSG::CANCEL_AUTH, seqId,
-            reinterpret_cast<const BYTE*>(&cancelReq), sizeof(cancelReq));
-        CPLog("HandleWebAuthnChallenge: seqId=%u CANCEL_AUTH sent=%d", seqId, (int)cancelSent);
+        // A person who gave up, a missed touch, the wrong key and a key that was
+        // pulled out each need a different next step.
+        const UINT32 errorCode = dds::WebAuthnIpcError(static_cast<uint32_t>(hr));
+        dds::UserMsg msg       = dds::DescribeWebAuthnError(static_cast<uint32_t>(hr));
 
-        // Map cancellation to USER_CANCELLED specifically so the CP can
-        // distinguish "user gave up" from a real auth failure. Everything
-        // else is still AUTH_FAILED.
-        //
-        // NTE_USER_CANCELLED (0x80090036) covers UV cancel on the FIDO key
-        // itself (e.g. fingerprint sensor cancel, YubiKey-style cancel
-        // button during UV) — its low 16 bits are 0x0036, so the generic
-        // ERROR_CANCELLED low-bits check below would miss it.
-        const bool isUserCancel =
-            hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ||
-            hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)   ||
-            hr == NTE_USER_CANCELLED                  ||
-            (hr & 0x0000FFFF) == ERROR_CANCELLED;
-        result.errorCode = isUserCancel ? IPC_ERROR::USER_CANCELLED
-                                        : IPC_ERROR::AUTH_FAILED;
+        // Survived the re-kick + retry and still 0x8000401A. If NO interactive
+        // user has signed in since boot, this is the pre-first-logon broker
+        // case: one password sign-in is needed, after which the
+        // Interactive-User broker can activate and the key works.
+        if (hr == CO_E_RUNAS_LOGON_FAILURE && !AnyInteractiveUserSessionCP(seqId))
+            msg = dds::UserMsg::SignInOncePerRestart;
 
-        CPLog("HandleWebAuthnChallenge: seqId=%u classified as %s "
+        CPLog("HandleWebAuthnChallenge: seqId=%u classified as errorCode=%u "
               "(elapsed<100ms=%d  pAssertion==nullptr=%d)",
-              seqId,
-              isUserCancel ? "USER_CANCELLED" : "AUTH_FAILED",
+              seqId, errorCode,
               callElapsed < 100 ? 1 : 0,
               pAssertion == nullptr ? 1 : 0);
 
-        wchar_t errMsg[256];
-        if (isUserCancel) {
-            swprintf_s(errMsg, L"Cancelled. Try again or use a different sign-in.");
-        } else if (hr == CO_E_RUNAS_LOGON_FAILURE) {
-            // Survived the re-kick + retry and still 0x8000401A. Distinguish the
-            // two causes so the user gets an honest, actionable message rather
-            // than the misleading "Hello unavailable": if NO interactive user
-            // has signed in since boot, this is the pre-first-logon broker case —
-            // the only remedy today is one password sign-in, after which the
-            // Interactive-User broker can activate and the key works.
-            if (!AnyInteractiveUserSessionCP(seqId)) {
-                swprintf_s(errMsg, L"Security-key sign-in isn't ready yet after a "
-                                   L"restart. Sign in once with your Windows "
-                                   L"password — your security key works right after.");
-            } else {
-                swprintf_s(errMsg, L"Windows Hello service is temporarily "
-                                   L"unavailable. Please try again, or sign in "
-                                   L"with your password.");
-            }
-        } else {
-            swprintf_s(errMsg, L"WebAuthn assertion failed (HRESULT 0x%08lX)", hr);
-        }
-        result.errorMessage = errMsg;
-
-        OutputDebugString(errMsg);
-        OutputDebugString(L"\n");
-        return false;
+        return FailChallenge(seqId, result, errorCode, msg);
     }
 
     CPLog("HandleWebAuthnChallenge: seqId=%u WebAuthn SUCCESS — assertion dwVersion=%lu "
@@ -1254,6 +1238,7 @@ bool CDdsBridgeClient::HandleWebAuthnChallenge(
         pAssertion->pHmacSecret->cbFirst == 32)
     {
         memcpy(response.hmac_secret, pAssertion->pHmacSecret->pbFirst, 32);
+        SecureZeroMemory(pAssertion->pHmacSecret->pbFirst, 32);
         response.hmac_secret_len = 32;
         CPLog("HandleWebAuthnChallenge: seqId=%u hmac-secret received (32 bytes, "
               "cbSecond=%lu)",
@@ -1298,7 +1283,7 @@ bool CDdsBridgeClient::HandleWebAuthnChallenge(
               "(payloadLen=%zu) GetLastError=%lu",
               seqId, sizeof(response), (unsigned long)GetLastError());
         result.errorCode = IPC_ERROR::SERVICE_ERROR;
-        result.errorMessage = L"Failed to send WebAuthn response to Auth Bridge";
+        result.errorMessage = dds::UserText(dds::UserMsg::BridgeStopped);
         return false;
     }
 
@@ -1323,22 +1308,25 @@ DdsBridgeAuthResult CDdsBridgeClient::AuthenticateDds(
     _In_opt_ std::function<void(UINT32, PCWSTR)> progressCallback)
 {
     DdsBridgeAuthResult fail;
-    if (!EnsureConnected())
-    {
-        fail.errorCode    = IPC_ERROR::DEVICE_NOT_FOUND;
-        fail.errorMessage = L"Bridge Service not available";
-        return fail;
-    }
-
     UINT32 seqId = 0;
-    if (!m_client.StartAuthDds(pszDeviceUrn, pszCredentialId, pszRpId, &seqId))
+    const bool sent = dds::SendWithReconnect(
+        [&] { return EnsureConnected() != FALSE; },
+        [&] { return m_client.StartAuthDds(pszDeviceUrn, pszCredentialId, pszRpId, &seqId) != FALSE; },
+        [&] { return m_client.IsConnected() != FALSE; });
+    if (!sent)
     {
+        CPLog("AuthenticateDds: request not sent (connected=%d)", (int)m_client.IsConnected());
         fail.errorCode    = IPC_ERROR::SERVICE_ERROR;
-        fail.errorMessage = L"Failed to send DDS auth request to Bridge Service";
+        fail.errorMessage = dds::UserText(m_client.IsConnected()
+                                              ? dds::UserMsg::SignInFailed
+                                              : dds::UserMsg::BridgeNotRunning);
         return fail;
     }
 
-    return WaitForDdsAuthComplete(seqId, timeoutMs, progressCallback);
+    SetCurrentAuth(seqId);
+    DdsBridgeAuthResult result = WaitForDdsAuthComplete(seqId, timeoutMs, progressCallback);
+    SetCurrentAuth(0);
+    return result;
 }
 
 // ============================================================================
@@ -1352,18 +1340,18 @@ DdsBridgeAuthResult CDdsBridgeClient::AuthenticateFido(
     _In_opt_ std::function<void(UINT32, PCWSTR)> progressCallback)
 {
     DdsBridgeAuthResult fail;
-    if (!EnsureConnected())
-    {
-        fail.errorCode    = IPC_ERROR::DEVICE_NOT_FOUND;
-        fail.errorMessage = L"Bridge Service not available";
-        return fail;
-    }
-
     UINT32 seqId = 0;
-    if (!m_client.StartAuthFido(pszSid, pszRpId, &seqId))
+    const bool sent = dds::SendWithReconnect(
+        [&] { return EnsureConnected() != FALSE; },
+        [&] { return m_client.StartAuthFido(pszSid, pszRpId, &seqId) != FALSE; },
+        [&] { return m_client.IsConnected() != FALSE; });
+    if (!sent)
     {
+        CPLog("AuthenticateFido: request not sent (connected=%d)", (int)m_client.IsConnected());
         fail.errorCode    = IPC_ERROR::SERVICE_ERROR;
-        fail.errorMessage = L"Failed to send auth request to Bridge Service";
+        fail.errorMessage = dds::UserText(m_client.IsConnected()
+                                              ? dds::UserMsg::SignInFailed
+                                              : dds::UserMsg::BridgeNotRunning);
         return fail;
     }
 
@@ -1381,15 +1369,18 @@ BOOL CDdsBridgeClient::ReportLogonResult(
     if (pszCredentialId == nullptr || pszCredentialId[0] == L'\0')
         return FALSE;
 
-    if (!EnsureConnected())
-        return FALSE;
-
     IPC_REQ_DDS_REPORT_LOGON_RESULT req{};
     wcsncpy_s(req.credential_id, pszCredentialId, _TRUNCATE);
     req.ntStatus = ntStatus;
 
-    return m_client.SendRequestNoReply(
-        IPC_MSG::DDS_REPORT_LOGON_RESULT,
-        reinterpret_cast<const BYTE*>(&req),
-        sizeof(req));
+    // Short limit: LogonUI waits for this before it shows the error text.
+    return dds::SendWithReconnect(
+        [&] { return EnsureConnected(500) != FALSE; },
+        [&] {
+            return m_client.SendRequestNoReply(
+                       IPC_MSG::DDS_REPORT_LOGON_RESULT,
+                       reinterpret_cast<const BYTE*>(&req),
+                       sizeof(req)) != FALSE;
+        },
+        [&] { return m_client.IsConnected() != FALSE; });
 }

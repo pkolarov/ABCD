@@ -8,6 +8,8 @@
 //! and error paths for missing data-dir and missing key files must fail
 //! with clear messages.
 
+mod cli_support;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -217,4 +219,142 @@ fn rewrap_identity_stdout_reports_peer_id_and_encryption_status() {
         stdout.contains("PLAINTEXT"),
         "stdout must note plaintext status when no passphrase set; got: {stdout}"
     );
+}
+
+/// The files that DDS_NODE_PASSPHRASE protects.
+const SECRET_FILES: [&str; 4] = [
+    "node_key.bin",
+    "p2p_key.bin",
+    "admission_key.bin",
+    "epoch_keys.cbor",
+];
+
+/// A joined node with all four secret files, and its API address.
+fn full_node(lab: &cli_support::Lab) -> (cli_support::Node, String) {
+    use cli_support::*;
+    let domain = lab.domain("dom", "acme.test", "");
+    let node = lab.node("n1", &lab.bundle(&domain, ""));
+    run(&["provision-admission-key", "--data-dir", s(&node.data())]).ok();
+    for name in SECRET_FILES {
+        assert!(node.data().join(name).exists(), "{name}");
+    }
+    let config = std::fs::read_to_string(node.config()).unwrap();
+    let api = value(&config, "api_addr = ").trim_matches('"').to_string();
+    (node, api)
+}
+
+fn rewrap(node: &cli_support::Node, old: &str, new: &str) -> cli_support::Ran {
+    use cli_support::*;
+    run_env(
+        &["rewrap-identity", "--data-dir", s(&node.data())],
+        &[
+            ("DDS_NODE_PASSPHRASE_OLD", old),
+            ("DDS_NODE_PASSPHRASE", new),
+        ],
+    )
+}
+
+fn starts(node: &cli_support::Node, api: &str, passphrase: &str) {
+    let mut running = cli_support::Running::start(node, &[("DDS_NODE_PASSPHRASE", passphrase)]);
+    running.wait_for_api(api);
+}
+
+#[test]
+fn rewrap_old_to_new_passphrase_node_still_starts() {
+    let lab = cli_support::Lab::new();
+    let (node, api) = full_node(&lab);
+    rewrap(&node, "", "first").ok();
+    let out = rewrap(&node, "first", "second").ok().stdout;
+    for name in SECRET_FILES {
+        assert!(cli_support::value(&out, "files:").contains(name), "{out}");
+        assert!(cli_support::value(&out, "backups:").contains(&format!("{name}.bak")));
+    }
+    assert!(
+        out.contains("Delete them once the node has started."),
+        "{out}"
+    );
+    starts(&node, &api, "second");
+}
+
+#[test]
+fn rewrap_plaintext_to_encrypted_covers_all_secret_files() {
+    let lab = cli_support::Lab::new();
+    let (node, _) = full_node(&lab);
+    let before = SECRET_FILES.map(|f| std::fs::read(node.data().join(f)).unwrap());
+    rewrap(&node, "", "new").ok();
+    for (name, before) in SECRET_FILES.iter().zip(before) {
+        let path = node.data().join(name);
+        assert_ne!(std::fs::read(&path).unwrap(), before, "{name}");
+        // The secret itself is nowhere in the new file.
+        assert_eq!(
+            std::fs::read(node.data().join(format!("{name}.bak"))).unwrap(),
+            before
+        );
+    }
+    assert!(
+        p2p_identity::load_with_passphrase(&node.data().join("admission_key.bin"), None).is_err()
+    );
+    assert!(
+        dds_node::epoch_key_store::EpochKeyStore::load_with_passphrase(
+            &node.data().join("epoch_keys.cbor"),
+            None
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn rewrap_repairs_a_node_where_only_some_files_were_changed() {
+    let lab = cli_support::Lab::new();
+    let (node, _) = full_node(&lab);
+    rewrap(&node, "", "old").ok();
+    // What the earlier version left behind: two files with the new
+    // passphrase, two with the old one.
+    let keep: Vec<_> = ["admission_key.bin", "epoch_keys.cbor"]
+        .map(|f| {
+            (
+                node.data().join(f),
+                std::fs::read(node.data().join(f)).unwrap(),
+            )
+        })
+        .into();
+    rewrap(&node, "old", "new").ok();
+    for (path, bytes) in keep {
+        std::fs::write(path, bytes).unwrap();
+    }
+    rewrap(&node, "old", "new").ok();
+    for (name, open) in [
+        ("p2p_key.bin", open_p2p as fn(&Path) -> bool),
+        ("admission_key.bin", open_p2p),
+        ("epoch_keys.cbor", open_epoch_keys),
+    ] {
+        assert!(open(&node.data().join(name)), "{name}");
+    }
+}
+
+fn open_p2p(path: &Path) -> bool {
+    p2p_identity::load_with_passphrase(path, Some("new")).is_ok()
+}
+
+fn open_epoch_keys(path: &Path) -> bool {
+    dds_node::epoch_key_store::EpochKeyStore::load_with_passphrase(path, Some("new")).is_ok()
+}
+
+#[test]
+fn rewrap_with_a_wrong_old_passphrase_changes_nothing() {
+    let lab = cli_support::Lab::new();
+    let (node, _) = full_node(&lab);
+    rewrap(&node, "", "old").ok();
+    let content = || SECRET_FILES.map(|f| std::fs::read(node.data().join(f)).unwrap());
+    let before = content();
+    let error = rewrap(&node, "mistyped", "new").error(1);
+    assert_eq!(
+        error,
+        format!(
+            "Wrong passphrase, or {} is damaged. Nothing was changed. \
+             If the current passphrase is another one, set DDS_NODE_PASSPHRASE_OLD to it.",
+            node.data().join("node_key.bin").display()
+        )
+    );
+    assert_eq!(content(), before);
 }

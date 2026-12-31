@@ -70,7 +70,8 @@ int main()
 
     // Step 2: GetAssertion #1 (enrollment path)
     printf("\n[Step 2] GetAssertion #1 (encrypt) — touch your key...\n");
-    auto assert1 = CWebAuthnHelper::GetAssertionHmacSecret(hwnd, rpId, makeResult.credentialId, salt);
+    auto assert1 = CWebAuthnHelper::GetAssertionHmacSecret(
+        hwnd, rpId, { HmacCredential{ makeResult.credentialId, salt } });
     if (!assert1.success)
     {
         printf("FAIL: GetAssertion #1: %s\n", assert1.errorMessage.c_str());
@@ -94,7 +95,8 @@ int main()
 
     // Step 3: GetAssertion #2 (login path — same salt, same credential)
     printf("\n[Step 3] GetAssertion #2 (decrypt) — touch your key...\n");
-    auto assert2 = CWebAuthnHelper::GetAssertionHmacSecret(hwnd, rpId, makeResult.credentialId, salt);
+    auto assert2 = CWebAuthnHelper::GetAssertionHmacSecret(
+        hwnd, rpId, { HmacCredential{ makeResult.credentialId, salt } });
     if (!assert2.success)
     {
         printf("FAIL: GetAssertion #2: %s\n", assert2.errorMessage.c_str());

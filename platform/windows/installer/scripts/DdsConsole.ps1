@@ -45,7 +45,11 @@ param(
     [string]$Mode        = 'Auto',
     [string]$BundlePath  = '',
     [string]$InstallRoot = "C:\Program Files\DDS",
-    [string]$DataRoot    = "C:\ProgramData\DDS"
+    [string]$DataRoot    = "C:\ProgramData\DDS",
+    # SID of the person who started the console, passed on by the elevation
+    # below: UAC may continue as another account.
+    [ValidatePattern('^(S-1-[0-9-]+)?$')]
+    [string]$ForUser     = ''
 )
 
 Set-StrictMode -Version Latest
@@ -74,15 +78,32 @@ trap {
     exit 1
 }
 
+. (Join-Path $PSScriptRoot "DdsSetup.Logic.ps1")
+. (Join-Path $PSScriptRoot "DdsConsole.Logic.ps1")
+
 # ── Self-elevate ─────────────────────────────────────────────────
 $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal $identity
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    $argList += @("-InstallRoot", $InstallRoot, "-DataRoot", $DataRoot)
     if ($Mode -ne 'Auto')  { $argList += @("-Mode", $Mode) }
-    if ($BundlePath)       { $argList += @("-BundlePath", "`"$BundlePath`"") }
-    Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
+    if ($BundlePath)       { $argList += @("-BundlePath", $BundlePath) }
+    $argList += @("-ForUser", $identity.User.Value)
+    Start-Process powershell.exe -Verb RunAs -ArgumentList (Join-ProcessArguments $argList)
     exit
+}
+
+# A standard user gets here with an administrator's password, and "this
+# account" is then the administrator's, not theirs.
+$ElevatedAsOther = Test-ElevatedAsOtherUser -OriginalSid $ForUser -CurrentSid $identity.User.Value
+$OtherUserText   = ''
+if ($ElevatedAsOther) {
+    $originalName = 'the person signed in'
+    try {
+        $originalName = (New-Object Security.Principal.SecurityIdentifier $ForUser).Translate([Security.Principal.NTAccount]).Value -replace '^.*\\', ''
+    } catch { Write-Host "Could not look up $ForUser" }
+    $OtherUserText = Get-OtherUserText -OriginalName $originalName -CurrentName ($identity.Name -replace '^.*\\', '')
 }
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
@@ -111,17 +132,23 @@ $EnrollUserBin       = Join-Path $BinDir      "dds-enroll-user.exe"
 $NodeUrl             = 'pipe:dds-api'
 $TrayAgent           = Join-Path $BinDir      "DdsTrayAgent.exe"
 $AuthBridgeLog       = Join-Path $DataRoot    "authbridge.log"
+$NodeLog             = Join-Path $DataRoot    "logs\dds-node.log"
+$AppliedStateFile    = Join-Path $DataRoot    "applied-state.json"
 $ProvisionBundle     = Join-Path $DataRoot    "provision.dds"
 $NodeData            = Join-Path $DataRoot    "node-data"
 $AdmissionCert       = Join-Path $NodeData    "admission.cbor"
 $DomainTomlFile      = Join-Path $NodeData    "domain.toml"
 $NodeConfigFile      = Join-Path $InstallRoot "config\node.toml"
+$DomainKeyFile       = Join-Path $NodeData    "domain_key.bin"
+$VerifyScript        = Join-Path $BinDir      "Verify-DdsReplication.ps1"
+$SetupLogicScript    = Join-Path $PSScriptRoot "DdsSetup.Logic.ps1"
+$PowerShellExe       = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
 
 # ── Initial state probe ───────────────────────────────────────────
 function Get-OnboardingState {
     if (Test-Path $StateScript) {
         try {
-            return & $StateScript -InstallRoot $InstallRoot -DataRoot $DataRoot -BundlePath $BundlePath
+            return & $StateScript -InstallRoot $InstallRoot -DataRoot $DataRoot -BundlePath $BundlePath -UserSid $ForUser
         } catch {
             Write-Host "Get-DdsOnboardingState.ps1 failed: $($_.Exception.Message)" -ForegroundColor Yellow
         }
@@ -306,6 +333,7 @@ function Resolve-InitialPage {
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
           </Grid.RowDefinitions>
           <Label Grid.Row="0" Grid.Column="0" Content="Domain name:" VerticalAlignment="Center"/>
           <TextBox Grid.Row="0" Grid.Column="1" x:Name="TbName" Text="acme.corp"
@@ -313,7 +341,11 @@ function Resolve-InitialPage {
           <Label Grid.Row="1" Grid.Column="0" Content="Org tag:" VerticalAlignment="Center"/>
           <TextBox Grid.Row="1" Grid.Column="1" x:Name="TbOrg" Text="acme"
                    Margin="0,3" Padding="6,4"/>
-          <CheckBox Grid.Row="2" Grid.Column="1" x:Name="CbForce" Margin="0,8,0,0"
+          <Label Grid.Row="2" Grid.Column="0" Content="First administrator:" VerticalAlignment="Center"/>
+          <TextBox Grid.Row="2" Grid.Column="1" x:Name="TbAdminName" MaxLength="60"
+                   ToolTip="The name of the person whose security key will approve people. It is shown in the lists."
+                   Margin="0,3" Padding="6,4"/>
+          <CheckBox Grid.Row="3" Grid.Column="1" x:Name="CbForce" Margin="0,8,0,0"
                     Content="Wipe any existing domain state on this machine (required if re-bootstrapping)"/>
         </Grid>
         <TextBlock Grid.Row="3" x:Name="TbIdentityWarn" Foreground="#cc4400" Margin="0,4,0,0"
@@ -333,6 +365,8 @@ function Resolve-InitialPage {
         <TextBlock Grid.Row="1" Foreground="#555555" Margin="0,4,0,16" TextWrapping="Wrap"
                    Text="The domain signing key needs to be wrapped with something only you can produce. The default is a FIDO2 hardware key, which is the most secure option and what we recommend. Choose passphrase only if no FIDO2 key is available."/>
         <StackPanel Grid.Row="2">
+          <TextBlock Foreground="#B33A00" TextWrapping="Wrap" Margin="0,0,0,12"
+                     Text="The domain key is needed to add, renew and block machines. If a security key protects it and that security key is lost, the domain cannot be managed any more. There is no spare key. The same is true for a passphrase that is forgotten."/>
           <RadioButton x:Name="RbFido2" Content="FIDO2 hardware key (recommended) — touch your security key when prompted."
                        IsChecked="True" Margin="0,0,0,8"/>
           <RadioButton x:Name="RbPass"  Content="Passphrase — you'll type a passphrase you remember. Less secure than FIDO2."/>
@@ -378,22 +412,29 @@ function Resolve-InitialPage {
           <RowDefinition Height="Auto"/>
           <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
-        <TextBlock Grid.Row="0" FontSize="16" FontWeight="SemiBold" Foreground="#107C10"
-                   Text="Domain bootstrap complete"/>
-        <StackPanel Grid.Row="1" Margin="0,8,0,16">
+        <TextBlock Grid.Row="0" x:Name="TbDoneTitle" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <StackPanel Grid.Row="1" Margin="0,8,0,12">
           <TextBlock x:Name="TbDoneDomainId"   FontFamily="Consolas" Margin="0,0,0,2"/>
           <TextBlock x:Name="TbDoneDeviceUrn"  FontFamily="Consolas" Margin="0,0,0,2"/>
           <TextBlock x:Name="TbDonePeerId"     FontFamily="Consolas"/>
         </StackPanel>
-        <TextBlock Grid.Row="2" Foreground="#555555" Margin="0,0,0,16" TextWrapping="Wrap"
-                   Text="To add another machine to this domain, copy the provision bundle below to that machine and double-click it there."/>
-        <StackPanel Grid.Row="3" Orientation="Vertical">
-          <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-            <Button x:Name="BtnDoneSaveBundle" Content="Save provision bundle..." Padding="14,6" Margin="0,0,8,0"/>
-            <TextBlock x:Name="TbDoneBundleStatus" VerticalAlignment="Center" Foreground="#555555"/>
-          </StackPanel>
+        <StackPanel Grid.Row="2" Margin="0,0,0,16">
+          <TextBlock x:Name="TbDoneAdminStatus" TextWrapping="Wrap"/>
+          <Button x:Name="BtnDoneRetryAdmin" Content="Register admin key" Padding="14,6" Margin="0,8,0,0"
+                  HorizontalAlignment="Left" Visibility="Collapsed"/>
+        </StackPanel>
+        <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto">
+        <StackPanel Orientation="Vertical">
+          <TextBlock x:Name="TbDoneBackup" Foreground="#B33A00" TextWrapping="Wrap" Margin="0,0,0,12"/>
+          <TextBlock Foreground="#555555" Margin="0,0,0,8" TextWrapping="Wrap"
+                     Text="To add another machine to this domain, save the provision bundle, copy it to that machine and double-click it there."/>
+          <Button x:Name="BtnDoneSaveBundle" Content="Save provision bundle..." Padding="14,6" HorizontalAlignment="Left"/>
+          <TextBlock x:Name="TbDoneBundleStatus" Foreground="#555555" TextWrapping="Wrap" Margin="0,6,0,12"/>
+          <TextBox x:Name="TbDoneConnect" IsReadOnly="True" BorderThickness="0" Background="Transparent"
+                   TextWrapping="Wrap" Margin="0,0,0,12"/>
           <Button x:Name="BtnDoneTray" Content="Open Tray Agent" Padding="14,6" HorizontalAlignment="Left"/>
         </StackPanel>
+        </ScrollViewer>
       </Grid>
 
       <!-- ============ Branch B: Bundle ============ -->
@@ -407,7 +448,7 @@ function Resolve-InitialPage {
         <TextBlock Grid.Row="0" FontSize="16" FontWeight="SemiBold"
                    Text="Step 1 of 3 — Provision bundle"/>
         <TextBlock Grid.Row="1" Foreground="#555555" Margin="0,4,0,12" TextWrapping="Wrap"
-                   Text="Drop the *.dds provision bundle your administrator gave you here, or click Browse. The bundle is FIDO2-sealed at rest — the admin's hardware key was used to seal it."/>
+                   Text="Drop the *.dds provision bundle your administrator gave you here, or click Browse. You will need the administrator's security key (or the domain passphrase) and the bundle fingerprint."/>
         <Border Grid.Row="2" BorderBrush="#999999" BorderThickness="2" CornerRadius="6"
                 Background="#f7f7f7" AllowDrop="True" x:Name="DropTarget">
           <Grid>
@@ -444,7 +485,7 @@ function Resolve-InitialPage {
           </StackPanel>
         </Border>
         <TextBlock Grid.Row="2" Foreground="#555555" Margin="0,0,0,12" TextWrapping="Wrap"
-                   Text="Touch the admin's FIDO2 key when the new console window prompts you. Output streams below."/>
+                   Text="A second window opens now. In that window: compare the bundle fingerprint with the one your administrator gave you and confirm it, then touch the ADMIN security key (or type the domain passphrase). This page continues by itself afterwards."/>
         <TextBox Grid.Row="3" x:Name="TbJoinLog" IsReadOnly="True" FontFamily="Consolas" FontSize="11"
                  VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                  TextWrapping="NoWrap" Background="#1e1e1e" Foreground="#dcdcdc"/>
@@ -481,11 +522,15 @@ function Resolve-InitialPage {
         <StackPanel Grid.Row="1" Margin="0,8,0,16">
           <TextBlock x:Name="TbJoinDoneDeviceUrn" FontFamily="Consolas" Margin="0,0,0,2"/>
         </StackPanel>
-        <StackPanel Grid.Row="2" Orientation="Vertical">
+        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+        <StackPanel Orientation="Vertical">
+          <TextBox x:Name="TbJoinDoneConnect" IsReadOnly="True" BorderThickness="0" Background="Transparent"
+                   TextWrapping="Wrap" Margin="0,0,0,12"/>
           <Button x:Name="BtnJoinDoneTray" Content="Open Tray Agent" Padding="14,6" HorizontalAlignment="Left" Margin="0,0,0,8"/>
           <TextBlock Foreground="#555555" TextWrapping="Wrap"
-                     Text="To enable passwordless sign-in for the user account on this machine, sign in as that user and run the wizard again — it will offer to enroll a FIDO2 key."/>
+                     Text="Next, set up passwordless sign-in. For anyone: open 'Users &amp; Policy' &gt; 'Create a Windows account for a person'. For your own existing Windows account, if it is an administrator: 'Set up passwordless sign-in for this account' on the start page."/>
         </StackPanel>
+        </ScrollViewer>
       </Grid>
 
       <!-- ============ Branch C: Explainer ============ -->
@@ -559,8 +604,8 @@ function Resolve-InitialPage {
         <TextBlock Grid.Row="1" Margin="0,8,0,4" FontFamily="Consolas"
                    x:Name="TbEnrollUrn" Text=""/>
         <TextBlock Grid.Row="2" Foreground="#555555" Margin="0,8,0,12" TextWrapping="Wrap"
-                   Text="Your enrollment was posted. An administrator must now approve it from their tray agent (Approve Enrollments...). You can close this window — passwordless sign-in becomes active once approved."/>
-        <TextBlock Grid.Row="3" x:Name="TbEnrollPollStatus" Foreground="#555555" Margin="0,0,0,8"/>
+                   Text="Your enrollment was posted. An administrator must now approve it: tray icon &gt; Approve Enrollments..., or 'Users &amp; Policy' step 4 in this console. You can close this window — passwordless sign-in becomes active once approved."/>
+        <TextBlock Grid.Row="3" x:Name="TbEnrollPollStatus" Foreground="#555555" Margin="0,0,0,8" TextWrapping="Wrap"/>
       </Grid>
 
       <!-- ============ Health ============ -->
@@ -583,16 +628,44 @@ function Resolve-InitialPage {
             <DataGridTextColumn Header="Bin path"  Binding="{Binding BinPath}"   Width="*"/>
           </DataGrid.Columns>
         </DataGrid>
-        <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,0,0,8">
-          <TextBlock x:Name="TbPipe"     Text="" Margin="0,0,15,0" VerticalAlignment="Center"/>
-          <TextBlock x:Name="TbStateInv" Text="" Margin="0,0,15,0" VerticalAlignment="Center" FontFamily="Consolas"/>
+        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" MaxHeight="170" Margin="0,0,0,8">
+        <StackPanel>
+          <TextBlock x:Name="TbPipe"     Text="" TextWrapping="Wrap"/>
+          <TextBlock x:Name="TbNodeStatus"   TextWrapping="Wrap"/>
+          <TextBlock x:Name="TbNodeWarnings" TextWrapping="Wrap" Foreground="#B33A00"/>
+          <TextBlock x:Name="TbStateInv" Text="" TextWrapping="Wrap" FontFamily="Consolas"/>
+          <TextBlock TextWrapping="Wrap" Foreground="#555555" Margin="0,6,0,0"
+                     Text="An administrator can approve people for 365 days. 'Manage people &amp; admins...' shows until when, and how to get a second administrator in time."/>
+          <TextBlock x:Name="TbHealthMsg" TextWrapping="Wrap" Foreground="#B33A00" Margin="0,6,0,0"/>
         </StackPanel>
-        <GroupBox Grid.Row="3" Header="authbridge.log (tail)">
-          <TextBox x:Name="TbLogTail" IsReadOnly="True" FontFamily="Consolas" FontSize="11"
-                   VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
-                   TextWrapping="NoWrap" Background="#1e1e1e" Foreground="#dcdcdc"/>
-        </GroupBox>
-        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
+        </ScrollViewer>
+        <TabControl Grid.Row="3">
+          <TabItem Header="Policies and software on this PC">
+            <DockPanel>
+              <TextBlock DockPanel.Dock="Top" x:Name="TbApplied" TextWrapping="Wrap" Margin="4"/>
+              <DataGrid x:Name="DgApplied" AutoGenerateColumns="False" CanUserAddRows="False" IsReadOnly="True"
+                        HeadersVisibility="Column" GridLinesVisibility="Horizontal">
+                <DataGrid.Columns>
+                  <DataGridTextColumn Header="Kind"   Binding="{Binding Kind}"   Width="70"/>
+                  <DataGridTextColumn Header="ID"     Binding="{Binding Id}"     Width="200"/>
+                  <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="90"/>
+                  <DataGridTextColumn Header="Time"   Binding="{Binding Time}"   Width="115"/>
+                  <DataGridTextColumn Header="Reason" Binding="{Binding Reason}" Width="*">
+                    <DataGridTextColumn.ElementStyle>
+                      <Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style>
+                    </DataGridTextColumn.ElementStyle>
+                  </DataGridTextColumn>
+                </DataGrid.Columns>
+              </DataGrid>
+            </DockPanel>
+          </TabItem>
+          <TabItem Header="authbridge.log (tail)">
+            <TextBox x:Name="TbLogTail" IsReadOnly="True" FontFamily="Consolas" FontSize="11"
+                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                     TextWrapping="NoWrap" Background="#1e1e1e" Foreground="#dcdcdc"/>
+          </TabItem>
+        </TabControl>
+        <WrapPanel Grid.Row="4" HorizontalAlignment="Right" Margin="0,8,0,0">
           <Button x:Name="BtnUsersPolicy" Content="Users &amp; Policy..." Padding="14,4" Margin="4"/>
           <Button x:Name="BtnManage" Content="Manage people &amp; admins..." Padding="14,4" Margin="4"/>
           <Button x:Name="BtnDecommission" Content="Leave domain..." Padding="14,4" Margin="4"/>
@@ -600,7 +673,10 @@ function Resolve-InitialPage {
           <Button x:Name="BtnTray"    Content="Open Tray Agent" Padding="14,4" Margin="4"/>
           <Button x:Name="BtnStartAll" Content="Start all services" Padding="14,4" Margin="4"/>
           <Button x:Name="BtnStopAll"  Content="Stop all services"  Padding="14,4" Margin="4"/>
-        </StackPanel>
+          <Button x:Name="BtnVerifyReplication" Content="Check replication" Padding="14,4" Margin="4"/>
+          <Button x:Name="BtnHealthSaveBundle" Content="Save provision bundle..." Padding="14,4" Margin="4"
+                  Visibility="Collapsed"/>
+        </WrapPanel>
       </Grid>
 
       <!-- ============ Users & Policy ============ -->
@@ -637,7 +713,7 @@ function Resolve-InitialPage {
             <GroupBox Header="Create a Windows account for a person" Padding="12" Margin="0,0,0,10">
               <StackPanel>
                 <TextBlock TextWrapping="Wrap" Foreground="#444444" Margin="0,0,0,12"
-                           Text="Onboard anyone onto DDS with their security key -- from THIS machine, whatever account you're signed in as. No password is ever typed and no borrowed account is used: the person's Windows account is created automatically the first time they sign in with their key."/>
+                           Text="Onboard anyone onto DDS with their security key -- from THIS machine, whatever account you're signed in as. No password is ever typed and no borrowed account is used: the computers you choose create the person's Windows account by themselves, and the person signs in there with their key."/>
 
                 <!-- 1. The person -->
                 <TextBlock Text="1.  Who is the account for?" FontWeight="SemiBold" Margin="0,0,0,4"/>
@@ -703,14 +779,14 @@ function Resolve-InitialPage {
                 <StackPanel Margin="0,0,0,12">
                   <TextBlock Text="3.  Which computers can this account be created on?" FontWeight="SemiBold"/>
                   <TextBlock Foreground="#666666" FontSize="11" TextWrapping="Wrap" Margin="0,2,0,5"
-                             Text="'All computers' is the usual choice. Pick a specific computer only if this account should exist on just one machine -- then paste that computer's device ID (starts with urn:vouchsafe:). Note: the account is auto-created only on workgroup or Entra-joined PCs, not on Active-Directory domain-joined machines."/>
+                             Text="'All computers' is the usual choice. Pick a specific computer if this account should exist only there; publish again to add another computer. Note: accounts are created automatically only on workgroup PCs. PCs joined to Active Directory or Entra ID are not supported yet."/>
                   <RadioButton x:Name="RbAcctAllDevices" GroupName="AcctScope"
                                Content="All computers in the domain" IsChecked="True" Margin="0,0,0,4"/>
                   <StackPanel Orientation="Horizontal">
                     <RadioButton x:Name="RbAcctDevice" GroupName="AcctScope"
                                  Content="Only a specific computer:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                    <TextBox x:Name="TbAcctDeviceUrn" Width="300" FontFamily="Consolas" FontSize="11"
-                             ToolTip="The target computer's device ID (urn:vouchsafe:...). Run 'dds status' on that PC to find it."/>
+                    <ComboBox x:Name="CbAcctDevice" Width="340" IsEditable="False"
+                              ToolTip="Windows PCs in this domain. Click Refresh next to the list of people to reload."/>
                   </StackPanel>
                 </StackPanel>
 
@@ -740,7 +816,7 @@ function Resolve-InitialPage {
                 <Button x:Name="BtnCreateAccount" Content="Publish -- create this account" IsEnabled="False"
                         HorizontalAlignment="Left" Padding="16,6" Margin="0,2,0,2"/>
                 <TextBlock Foreground="#666666" FontSize="11" TextWrapping="Wrap" Margin="0,3,0,0"
-                           Text="Unlocks once step 4 approves this person. Publishes the account to the domain; it reaches the target computer(s) within about a minute and is created when the person first signs in with their security key. Progress and errors appear in the Output box below."/>
+                           Text="Unlocks once step 4 approves this person. Publishes the account to the domain. The computers you chose create it by themselves, normally within two minutes. After that the person can sign in there with their security key. Progress and errors appear in the Output box below."/>
               </StackPanel>
             </GroupBox>
 
@@ -821,6 +897,8 @@ function Resolve-InitialPage {
                           Padding="10,5" Margin="0,0,0,6"/>
                   <Button x:Name="BtnMgMakeAdmin" Content="Make this person an admin…" IsEnabled="False"
                           Padding="10,5"/>
+                  <TextBlock Foreground="#888888" FontSize="10" TextWrapping="Wrap" Margin="0,6,0,0"
+                             Text="Only for an ID that was made for approving: on a Windows PC with 'Make THIS PC able to approve' below, on a Mac or Linux computer with 'sudo dds-user'. Somebody who only registered a key to sign in cannot approve anybody, also not as an admin."/>
                 </StackPanel>
               </Grid>
             </GroupBox>
@@ -835,6 +913,16 @@ function Resolve-InitialPage {
                 <StackPanel Grid.Column="0" Margin="0,0,10,0">
                   <Button x:Name="BtnMgRefreshAdmins" Content="Refresh" Padding="10,3" HorizontalAlignment="Left" Margin="0,0,0,4"/>
                   <ListBox x:Name="LbMgAdmins" Height="110" FontFamily="Consolas" FontSize="11"/>
+                  <TextBlock x:Name="TbMgAdminNote" Foreground="#555555" FontSize="11" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                  <WrapPanel Margin="0,8,0,0">
+                    <TextBlock Text="Name of the new admin:" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <TextBox x:Name="TbMgNewAdminName" Width="170" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <Button x:Name="BtnMgRequestAdmin" Content="Make THIS PC able to approve…" Padding="10,3"/>
+                  </WrapPanel>
+                  <Button x:Name="BtnMgRenewAdmin" Content="Renew my admin rights…" Padding="10,3"
+                          HorizontalAlignment="Left" Margin="0,8,0,0"/>
+                  <TextBox x:Name="TbMgRequestedId" IsReadOnly="True" TextWrapping="Wrap" Margin="0,6,0,0"
+                           FontFamily="Consolas" FontSize="11" Visibility="Collapsed"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1">
                   <TextBlock Text="Selected admin" FontWeight="SemiBold"/>
@@ -876,17 +964,27 @@ function Resolve-InitialPage {
         <TextBlock Grid.Row="1" Foreground="#555555" Margin="0,6,0,10" TextWrapping="Wrap"
                    Text="This wipes this machine's DDS domain identity (node key, domain files, admission cert) and stops the services, returning the machine to an un-provisioned state. Windows accounts already created on this PC are NOT deleted. Use this before uninstalling, or to re-join a different domain."/>
         <StackPanel Grid.Row="2">
+          <StackPanel x:Name="PanelDecomKey" Visibility="Collapsed" Margin="0,0,0,10">
+            <TextBlock x:Name="TbDecomKeyWarning" Foreground="#D13438" FontWeight="SemiBold" TextWrapping="Wrap"/>
+            <Button x:Name="BtnDecomBackupKey" Content="Back up domain key..." Padding="12,4" Margin="0,6,0,8"
+                    HorizontalAlignment="Left"/>
+            <StackPanel Orientation="Horizontal">
+              <TextBlock x:Name="TbDecomTypePrompt" VerticalAlignment="Center" Margin="0,0,8,0"/>
+              <TextBox x:Name="TbDecomTyped" Width="220" Padding="4,2"/>
+            </StackPanel>
+          </StackPanel>
           <CheckBox x:Name="CbDecomRevoke" Margin="0,0,0,6"
-                    Content="Also revoke this machine's admission so peers stop trusting it (recommended)"/>
-          <TextBlock Foreground="#888888" FontSize="11" TextWrapping="Wrap" Margin="20,0,0,10"
-                     Text="Requires the domain key on THIS machine. If the domain key lives elsewhere, leave this off and run 'dds-node revoke-admission' from the machine that has it. Without revocation, other nodes keep trusting this machine's peer id until its admission cert expires."/>
+                    Content="Also revoke this machine's admission so other nodes stop trusting it (recommended)"/>
+          <TextBox x:Name="TbDecomRevokeNote" Foreground="#666666" FontSize="11" TextWrapping="Wrap"
+                   Margin="16,0,0,10" IsReadOnly="True" BorderThickness="0" Background="Transparent"/>
           <CheckBox x:Name="CbDecomConfirm" Margin="0,0,0,10"
                     Content="I understand this wipes DDS provisioning state on this machine."/>
           <StackPanel Orientation="Horizontal">
             <Button x:Name="BtnDecomRun" Content="Leave domain / wipe state" IsEnabled="False"
                     Padding="14,6" Margin="0,0,10,0" Background="#F3D6C6"/>
-            <TextBlock x:Name="TbDecomStatus" VerticalAlignment="Center" Foreground="#555555"/>
+            <Button x:Name="BtnDecomCancel" Content="Cancel" Padding="14,6" Visibility="Collapsed"/>
           </StackPanel>
+          <TextBlock x:Name="TbDecomStatus" Foreground="#555555" TextWrapping="Wrap" Margin="0,8,0,0"/>
         </StackPanel>
         <TextBox Grid.Row="3" x:Name="TbDecomLog" IsReadOnly="True" FontFamily="Consolas" FontSize="11"
                  Margin="0,10,0,0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
@@ -902,7 +1000,11 @@ function Resolve-InitialPage {
         </Grid.RowDefinitions>
         <TextBlock Grid.Row="0" FontSize="16" FontWeight="SemiBold" Foreground="#D13438"
                    Text="Something went wrong"/>
-        <TextBlock Grid.Row="1" x:Name="TbErrorMsg" Margin="0,8,0,12" TextWrapping="Wrap"/>
+        <StackPanel Grid.Row="1" Margin="0,8,0,12">
+          <TextBlock x:Name="TbErrorMsg" TextWrapping="Wrap"/>
+          <Button x:Name="BtnErrorRetry" Content="Try again" Padding="18,5" Margin="0,10,0,0"
+                  HorizontalAlignment="Left" Visibility="Collapsed"/>
+        </StackPanel>
         <TextBox   Grid.Row="2" x:Name="TbErrorLog" IsReadOnly="True" FontFamily="Consolas" FontSize="11"
                    VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                    TextWrapping="NoWrap" Background="#1e1e1e" Foreground="#dcdcdc"/>
@@ -919,8 +1021,10 @@ function Resolve-InitialPage {
           <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
         <Button Grid.Column="0" x:Name="BtnBack"   Content="Back"   Padding="18,5" Margin="0,0,8,0"/>
-        <Button Grid.Column="2" x:Name="BtnCancel" Content="Cancel" Padding="18,5" Margin="0,0,8,0"/>
-        <Button Grid.Column="2" x:Name="BtnNext"   Content="Next"   Padding="18,5" Margin="0,0,0,0" HorizontalAlignment="Right"/>
+        <StackPanel Grid.Column="2" Orientation="Horizontal">
+          <Button x:Name="BtnCancel" Content="Cancel" Padding="18,5" Margin="0,0,8,0"/>
+          <Button x:Name="BtnNext"   Content="Next"   Padding="18,5"/>
+        </StackPanel>
       </Grid>
     </Border>
   </Grid>
@@ -941,34 +1045,37 @@ $names = @(
     'PageEnrollUser_Explainer','PageEnrollUser_Password','PageEnrollUser_Touch','PageEnrollUser_AwaitingApproval',
     'PageHealth','PagePolicy','PageManage','PageDecommission','PageError',
     'BtnManage','BtnMgRefreshUsers','CbMgShowRevoked','LbMgUsers','TbMgUserDetail',
-    'BtnMgOffboard','BtnMgMakeAdmin','BtnMgRefreshAdmins','LbMgAdmins','TbMgAdminDetail',
-    'BtnMgRemoveAdmin','TbMgReplStatus','TbMgLog',
+    'BtnMgOffboard','BtnMgMakeAdmin','BtnMgRefreshAdmins','LbMgAdmins','TbMgAdminNote','TbMgAdminDetail',
+    'BtnMgRemoveAdmin','TbMgReplStatus','TbMgLog','TbMgNewAdminName','BtnMgRequestAdmin','TbMgRequestedId','BtnMgRenewAdmin',
+    'PanelDecomKey','TbDecomKeyWarning','BtnDecomBackupKey','TbDecomTypePrompt','TbDecomTyped','TbDecomRevokeNote','BtnDecomCancel',
     'CbDecomRevoke','CbDecomConfirm','BtnDecomRun','TbDecomStatus','TbDecomLog','BtnDecommission',
     'PubBanner','TbPubStatus','BtnPubCheck','BtnPubCopyGrant','BtnPubAuthorize',
     'BtnEnrollNewPerson','TbEnrollNpStatus','CbClaimSubject','BtnLoadUsers','TbClaimSubject','TbAcctUser','TbAcctFullName','TbAcctGroups',
-    'RbAcctAllDevices','RbAcctDevice','TbAcctDeviceUrn','CbAcctPwNever','BtnCreateAccount',
+    'RbAcctAllDevices','RbAcctDevice','CbAcctDevice','CbAcctPwNever','BtnCreateAccount',
     'BtnApproveNewPerson','TbApproveNpStatus',
     'CbPlatform','CbTemplate','BtnFillTemplate','TbPolicyJson','BtnPublishJson','TbPolicyLog',
     'BtnUsersPolicy',
     'WelcomeDetected','TileNewDomain','TileJoinDomain','TileEnrollUser','TileUsersPolicy','TileHealth',
     'ResumeDetail','BtnResumeRestart','BtnResumeNew',
-    'TbName','TbOrg','CbForce','TbIdentityWarn',
+    'TbName','TbOrg','TbAdminName','CbForce','TbIdentityWarn',
     'RbFido2','RbPass',
     'Steps','TbStatus','TbLog',
-    'TbDoneDomainId','TbDoneDeviceUrn','TbDonePeerId','BtnDoneSaveBundle','TbDoneBundleStatus','BtnDoneTray',
+    'TbDoneTitle','TbDoneAdminStatus','BtnDoneRetryAdmin','TbDoneDomainId','TbDoneDeviceUrn','TbDonePeerId','BtnDoneSaveBundle','TbDoneBundleStatus','BtnDoneTray','TbDoneBackup','TbDoneConnect',
     'DropTarget','TbDropHint','BtnJoinBrowse','TbJoinSelectedPath','TbJoinBundleSummary','TbJoinLog',
     'TbDeviceEnrollStatus','TbDeviceEnrollLog',
-    'TbJoinDoneDeviceUrn','BtnJoinDoneTray',
+    'TbJoinDoneDeviceUrn','BtnJoinDoneTray','TbJoinDoneConnect',
     'TbEnrollExplain','PwBox','TbPwStatus',
     'TbTouchStatus','TbEnrollLog',
     'TbEnrollUrn','TbEnrollPollStatus',
     'DgServices','TbPipe','TbStateInv','TbLogTail','BtnRefresh','BtnTray','BtnStartAll','BtnStopAll',
-    'TbErrorMsg','TbErrorLog',
+    'TbHealthMsg','TbNodeStatus','TbNodeWarnings','TbApplied','DgApplied','BtnVerifyReplication','BtnHealthSaveBundle',
+    'TbErrorMsg','BtnErrorRetry','TbErrorLog',
     'BtnBack','BtnNext','BtnCancel'
 )
 foreach ($n in $names) { $el[$n] = $window.FindName($n) }
 
-$el.HdrVersion.Text = "v$DdsVersion"
+$el.HdrVersion.Text  = "v$DdsVersion"
+$el.TbAdminName.Text = $env:USERNAME
 
 # ── Page navigation ────────────────────────────────────────────────
 $script:pageStack = @()
@@ -982,6 +1089,14 @@ $AllPages = @(
     'PageHealth','PagePolicy','PageManage','PageDecommission','PageError'
 )
 
+# Pages that run something or report its result. "Back" never returns to one:
+# the work is over, so its buttons would be dead or would start it again.
+$TransientPages = @(
+    'PageNewDomain_Run','PageNewDomain_Done',
+    'PageJoinDomain_Confirm','PageJoinDomain_DeviceEnroll','PageJoinDomain_Done',
+    'PageEnrollUser_Touch','PageEnrollUser_AwaitingApproval','PageError'
+)
+
 function Show-Page {
     param([string]$Name, [switch]$NoStack)
     foreach ($p in $AllPages) {
@@ -989,7 +1104,8 @@ function Show-Page {
     }
     if (-not $el[$Name]) { Write-Host "Show-Page: unknown page '$Name'" -ForegroundColor Red; return }
     $el[$Name].Visibility = 'Visible'
-    if (-not $NoStack -and $script:currentPage -and $script:currentPage -ne $Name) {
+    if (-not $NoStack -and $script:currentPage -and $script:currentPage -ne $Name -and
+        $TransientPages -notcontains $script:currentPage) {
         $script:pageStack += $script:currentPage
     }
     $script:currentPage = $Name
@@ -999,13 +1115,21 @@ function Show-Page {
 function Pop-Page {
     if ($script:pageStack.Count -lt 1) { return }
     $prev = $script:pageStack[-1]
-    $script:pageStack = $script:pageStack[0..($script:pageStack.Count-2)]
+    $script:pageStack = @($script:pageStack | Select-Object -First ($script:pageStack.Count - 1))
     $script:currentPage = $prev
     foreach ($p in $AllPages) {
         if ($el[$p]) { $el[$p].Visibility = 'Collapsed' }
     }
     $el[$prev].Visibility = 'Visible'
     Update-NavForPage -Name $prev
+}
+
+function Return-ToPage {
+    # Shows an earlier page again, with the history that led to it.
+    param([string]$Name)
+    $at = [Array]::IndexOf([object[]]$script:pageStack, $Name)
+    if ($at -ge 0) { $script:pageStack = @($script:pageStack | Select-Object -First $at) }
+    Show-Page -Name $Name -NoStack
 }
 
 function Update-NavForPage {
@@ -1045,11 +1169,13 @@ function Update-NavForPage {
         }
         'PageJoinDomain_Bundle' {
             $el.HdrSubtitle.Text = 'Join an existing DDS domain'
-            $el.BtnNext.IsEnabled = ($script:joinBundlePath -and (Test-Path $script:joinBundlePath))
+            $el.BtnNext.IsEnabled = ($script:joinBundlePath -and (Test-Path -LiteralPath $script:joinBundlePath))
         }
         'PageJoinDomain_Confirm' {
             $el.HdrSubtitle.Text = 'Join an existing DDS domain'
-            $el.BtnNext.Content = 'Touch FIDO2 key to unseal'
+            $el.BtnBack.IsEnabled = $false
+            $el.BtnNext.IsEnabled = $false
+            $el.BtnNext.Content = 'Working...'
         }
         'PageJoinDomain_DeviceEnroll' {
             $el.HdrSubtitle.Text = 'Join an existing DDS domain'
@@ -1062,7 +1188,11 @@ function Update-NavForPage {
             $el.BtnBack.IsEnabled = $false
             $el.BtnNext.Content = 'Finish'
         }
-        'PageEnrollUser_Explainer' { $el.HdrSubtitle.Text = 'Set up passwordless sign-in'; Set-EnrollExplainerText }
+        'PageEnrollUser_Explainer' {
+            $el.HdrSubtitle.Text = 'Set up passwordless sign-in'
+            Set-EnrollExplainerText
+            $el.BtnNext.IsEnabled = -not $ElevatedAsOther
+        }
         'PageEnrollUser_Password'  { $el.HdrSubtitle.Text = 'Set up passwordless sign-in' }
         'PageEnrollUser_Touch' {
             $el.HdrSubtitle.Text = 'Set up passwordless sign-in'
@@ -1080,6 +1210,9 @@ function Update-NavForPage {
             $el.BtnNext.Visibility = 'Hidden'
             $el.BtnBack.IsEnabled = $false
             $el.BtnCancel.Content = 'Close'
+            $el.TbHealthMsg.Text = ''
+            # Only a PC with the domain key can renew and hand out a bundle.
+            $el.BtnHealthSaveBundle.Visibility = if (Test-Path $DomainKeyFile) { 'Visible' } else { 'Collapsed' }
         }
         'PagePolicy' {
             $el.HdrSubtitle.Text = 'Users & Policy'
@@ -1102,6 +1235,7 @@ function Update-NavForPage {
             $el.BtnNext.Visibility = 'Hidden'
             $el.BtnBack.IsEnabled = ($script:pageStack.Count -gt 0)
             $el.BtnCancel.Content = 'Close'
+            Enter-DecommissionPage
         }
         'PageError' {
             $el.HdrSubtitle.Text = 'Error'
@@ -1153,15 +1287,71 @@ Reset-Steps
 
 # ── Helpers ───────────────────────────────────────────────────────
 function Append-Log    { param($T,[string]$line) $T.AppendText($line + "`r`n"); $T.ScrollToEnd() }
+function ConvertTo-Brush { param([string]$Color) [Windows.Media.BrushConverter]::new().ConvertFromString($Color) }
 function Set-Status    { param([string]$msg, [string]$color='#000000')
     $el.TbStatus.Text = $msg
-    $el.TbStatus.Foreground = [Windows.Media.BrushConverter]::new().ConvertFromString($color)
+    $el.TbStatus.Foreground = ConvertTo-Brush $color
 }
+$script:errorRetry = $null
 function Set-Error     {
-    param([string]$Message, [string]$Detail='')
+    # $Retry is what the "Try again" button does; without it there is none.
+    param([string]$Message, [string]$Detail='', [scriptblock]$Retry=$null)
+    $script:errorRetry = $Retry
+    $el.BtnErrorRetry.Visibility = if ($Retry) { 'Visible' } else { 'Collapsed' }
     $el.TbErrorMsg.Text = $Message
     $el.TbErrorLog.Text = $Detail
     Show-Page -Name 'PageError'
+}
+
+function Start-PayloadWindow {
+    # Runs a script text in its own, visible console window: dds-node needs a
+    # real console for the security-key touch and the passphrase prompt.
+    # -EncodedCommand, because -Command mangles a multi-line quoted payload.
+    param([string]$Template, [hashtable]$Values)
+    $payload = Expand-Payload -Template $Template -Values $Values
+    $cmd = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
+    $process = Start-Process -FilePath $PowerShellExe -PassThru `
+        -ArgumentList (Join-ProcessArguments @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand', $cmd))
+    # Windows PowerShell 5.1 only keeps the ExitCode of a process whose
+    # handle was read while it ran.
+    try { $null = $process.Handle } catch { Write-Host "No handle for PID $($process.Id)" }
+    return $process
+}
+
+function Start-HiddenScript {
+    # Runs one of our setup scripts without a window; its output goes to
+    # $LogPath, as UTF-16 (Tee-Object of Windows PowerShell 5.1). The exit
+    # code must be passed on: a pipeline that ends in Tee-Object counts as
+    # successful whatever the script did. $LASTEXITCODE is set first, here and
+    # in the windows below: it stays empty, which counts as 0, when the program
+    # could not be started.
+    param([string]$Script, [string]$Switches = '', [string]$LogPath)
+    $template = @'
+$global:LASTEXITCODE = 1
+& '__SCRIPT__' __SWITCHES__ -InstallRoot '__INSTALL__' -DataRoot '__DATA__' *>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath '__LOG__'
+exit $LASTEXITCODE
+'@
+    $payload = Expand-Payload -Template $template.Replace('__SWITCHES__', $Switches) `
+        -Values @{ SCRIPT = $Script; INSTALL = $InstallRoot; DATA = $DataRoot; LOG = $LogPath }
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName  = $PowerShellExe
+    $psi.Arguments = Join-ProcessArguments @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',
+        [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload)))
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow  = $true
+    return [Diagnostics.Process]::Start($psi)
+}
+
+function Stop-ProcessTree {
+    # A script window runs dds-node as its child, which would live on.
+    param($Process)
+    if (-not $Process -or $Process.HasExited) { return }
+    & "$env:WINDIR\System32\taskkill.exe" /PID $Process.Id /T /F | Out-Null
+    [void]$Process.WaitForExit(3000)
+}
+
+function New-ChildResultPath {
+    return (Join-Path $env:TEMP ("dds-console-child-{0}.json" -f [Guid]::NewGuid().ToString('N')))
 }
 
 # ── Wizard journal (bulletproofing) ───────────────────────────────
@@ -1245,11 +1435,11 @@ function Confirm-Replication {
             # detect the error shape explicitly (mirrors Refresh-PublisherStatus).
             $props = @($obj.PSObject.Properties.Name)
             if ($props -notcontains 'admitted_connected') {
-                $why = if ($props -contains 'error') { [string]$obj.error } else { 'unexpected response' }
+                $why = ConvertTo-FriendlyDdsError $body
                 # A node error is not a transport failure; report it and
                 # stop (retrying won't change a shutting-down/starved node).
                 return [pscustomobject]@{ Reached=$true; Peers=0; Confirmed=@(); Pending=$jtis;
-                    Message=("The node could not run the replication check ({0}). The change is saved on THIS node; it will still replicate to peers." -f $why) }
+                    Message=("The change is saved on this PC and will still reach the other nodes, but that could not be checked now. {0}" -f $why) }
             }
             $peers = [int]$obj.admitted_connected
             $lastPeers = $peers
@@ -1261,7 +1451,7 @@ function Confirm-Replication {
             }
             if ($pending.Count -eq 0) {
                 return [pscustomobject]@{ Reached=$true; Peers=$peers; Confirmed=$confirmed; Pending=@();
-                    Message=("Confirmed replicated to {0} peer node(s)." -f $peers) }
+                    Message=(Get-ReplicationConfirmedText -Peers $peers) }
             }
             # Some still pending — peers are online but haven't caught up
             # yet; wait a beat and re-probe (sync fires within ~60s but is
@@ -1271,7 +1461,7 @@ function Confirm-Replication {
             if ($attempt -lt $Retries) { Start-Sleep -Milliseconds $DelayMs }
             else {
                 return [pscustomobject]@{ Reached=$false; Peers=0; Confirmed=@(); Pending=$jtis;
-                    Message=("Could not reach the replication-confirm endpoint: {0}" -f $_.Exception.Message) }
+                    Message=("Could not check whether other nodes have the change. {0}" -f (ConvertTo-FriendlyDdsError $_.Exception.Message)) }
             }
         }
     }
@@ -1284,56 +1474,68 @@ $script:bootstrapProcess  = $null
 $script:bootstrapLogPath  = $null
 $script:bootstrapTailPos  = 0
 $script:bootstrapTimer    = $null
+$script:bootstrapSawComplete = $false
 
 function Stop-BootstrapTail {
     if ($script:bootstrapTimer) { $script:bootstrapTimer.Stop(); $script:bootstrapTimer = $null }
 }
 
-function Tick-BootstrapTail {
-    if (-not $script:bootstrapLogPath -or -not (Test-Path $script:bootstrapLogPath)) { return }
-    try {
-        $fs = [IO.File]::Open($script:bootstrapLogPath, 'Open', 'Read', 'ReadWrite')
-        try {
-            if ($fs.Length -le $script:bootstrapTailPos) { return }
-            $fs.Seek($script:bootstrapTailPos, 'Begin') | Out-Null
-            $reader = New-Object IO.StreamReader $fs
-            while (-not $reader.EndOfStream) {
-                $line = $reader.ReadLine()
-                if ($null -eq $line) { break }
-                Append-Log $el.TbLog $line
-                # Prefer the unambiguous machine marker if present.
-                if ($line -match '^##DDS-STEP## (\d)/9') {
-                    $idx = [int]$Matches[1]
-                    if ($idx -gt 1) { Mark-Step -Idx ($idx - 1) -State 'ok' }
-                    Mark-Step -Idx $idx -State 'running'
-                } elseif ($line -match '\[(\d)/9\]') {
-                    $idx = [int]$Matches[1]
-                    if ($idx -gt 1) { Mark-Step -Idx ($idx - 1) -State 'ok' }
-                    Mark-Step -Idx $idx -State 'running'
-                }
-                if ($line -like '*Bootstrap Complete*') { Mark-Step -Idx 9 -State 'ok' }
-                if ($line -like '*Bootstrap FAILED*' -or $line -like 'Error:*') {
-                    for ($i = $stepItems.Count - 1; $i -ge 0; $i--) {
-                        if ($stepItems[$i].Color -eq '#0078d4') {
-                            Mark-Step -Idx $stepItems[$i].Idx -State 'fail'; break
-                        }
-                    }
+function Read-BootstrapLog {
+    param([switch]$Final)
+    $new = Read-NewLogLines -Path $script:bootstrapLogPath -Position $script:bootstrapTailPos -Final:$Final
+    $script:bootstrapTailPos = $new.Position
+    foreach ($line in $new.Lines) {
+        Append-Log $el.TbLog $line
+        # Prefer the unambiguous machine marker if present.
+        if ($line -match '^##DDS-STEP## (\d)/9' -or $line -match '\[(\d)/9\]') {
+            $idx = [int]$Matches[1]
+            if ($idx -gt 1) { Mark-Step -Idx ($idx - 1) -State 'ok' }
+            Mark-Step -Idx $idx -State 'running'
+        }
+        if ($line -like '*Bootstrap Complete*') {
+            Mark-Step -Idx 9 -State 'ok'
+            $script:bootstrapSawComplete = $true
+            Set-Status "The domain is created. Press Enter in the bootstrap window to close it and continue here." '#107C10'
+        }
+        if ($line -like '*Bootstrap FAILED*' -or $line -like 'Error:*') {
+            for ($i = $stepItems.Count - 1; $i -ge 0; $i--) {
+                if ($stepItems[$i].Color -eq '#0078d4') {
+                    Mark-Step -Idx $stepItems[$i].Idx -State 'fail'; break
                 }
             }
-            $script:bootstrapTailPos = $fs.Position
-        } finally { $fs.Dispose() }
-    } catch { }
-    if ($script:bootstrapProcess -and $script:bootstrapProcess.HasExited) {
-        Stop-BootstrapTail
-        $code = $script:bootstrapProcess.ExitCode
-        if ($code -eq 0) {
+        }
+    }
+}
+
+function Tick-BootstrapTail {
+    if (-not $script:bootstrapTimer) { return }
+    Read-BootstrapLog
+    # Check on every tick: the window can also be closed without writing
+    # another line, or before there is any log at all.
+    if (-not $script:bootstrapProcess -or -not $script:bootstrapProcess.HasExited) { return }
+    Stop-BootstrapTail
+    Read-BootstrapLog -Final
+    Complete-Bootstrap -ExitCode $script:bootstrapProcess.ExitCode
+}
+
+function Complete-Bootstrap {
+    param($ExitCode)
+    switch (Get-BootstrapOutcome -ExitCode $ExitCode -SawComplete $script:bootstrapSawComplete) {
+        'Success' {
             for ($i = 0; $i -lt $stepItems.Count; $i++) {
                 if ($stepItems[$i].Color -eq '#0078d4') { Mark-Step -Idx $stepItems[$i].Idx -State 'ok' }
             }
             Run-AdminSetupStep
-        } else {
-            Set-Status "Bootstrap failed (exit $code)." '#D13438'
-            Set-Error -Message "Bootstrap failed with exit code $code." -Detail $el.TbLog.Text
+        }
+        'Cancelled' {
+            $el.TbIdentityWarn.Text = 'Cancelled. Nothing on this PC was changed.'
+            Return-ToPage 'PageNewDomain_Identity'
+        }
+        default {
+            $why = Get-ChildFailureText -What 'The domain was not created.' -ExitCode $ExitCode `
+                -Reason (Get-LastErrorLine $el.TbLog.Text) -Advice "Fix this, then click 'Try again'."
+            Set-Status 'The domain was not created.' '#D13438'
+            Set-Error -Message $why -Detail $el.TbLog.Text -Retry { Return-ToPage 'PageNewDomain_Identity' }
         }
     }
 }
@@ -1354,6 +1556,28 @@ $script:adminSetupTimer = $null
 $script:adminSetupLog   = ''
 $script:adminSetupPos   = 0
 $script:adminSetupOk    = $false
+# What the Done page shows; see Get-DonePageModel for the values.
+$script:adminState      = 'working'
+$script:adminReason     = ''
+$script:adminWarning    = ''
+$script:resealState     = 'none'
+
+function Test-HasBootstrapAdmin {
+    # admin_setup writes the administrator's URN into node.toml.
+    return [bool](Get-TomlString -Path $NodeConfigFile -Key 'bootstrap_admin_urn')
+}
+
+function Update-DonePage {
+    $m = Get-DonePageModel -Admin $script:adminState -Reason $script:adminReason -Reseal $script:resealState -Warning $script:adminWarning
+    $el.TbDoneTitle.Text             = $m.Title
+    $el.TbDoneTitle.Foreground       = ConvertTo-Brush $m.Color
+    $el.TbDoneAdminStatus.Text       = $m.AdminText
+    $el.BtnDoneRetryAdmin.Visibility = if ($m.ShowRetry) { 'Visible' } else { 'Collapsed' }
+    $el.BtnDoneRetryAdmin.IsEnabled  = $m.CanRetry
+    $el.BtnDoneSaveBundle.IsEnabled  = $m.CanSaveBundle
+    $el.TbDoneBundleStatus.Text       = $m.BundleText
+    $el.TbDoneBundleStatus.Foreground = ConvertTo-Brush '#000000'
+}
 
 function Stop-AdminSetupWait {
     if ($script:adminSetupTimer) { $script:adminSetupTimer.Stop(); $script:adminSetupTimer = $null }
@@ -1370,43 +1594,48 @@ function Finish-NewDomainWizard {
             if ($ln -match '^PEER_ID=(.+)$')     { $el.TbDonePeerId.Text     = "Peer ID:    $($Matches[1])" }
         }
     }
+    $el.TbDoneBackup.Text = Get-DomainBackupText -NodeData $NodeData -SecurityKey (-not $el.RbPass.IsChecked)
     Show-Page -Name 'PageNewDomain_Done'
+    Update-DonePage
+    Update-ConnectionHint -Now
 }
 
 # Drain any newly-written NDJSON lines from the admin-setup log. Factored
 # out so the exit branch can drain ONE more time after the process has
 # exited (same race note as Read-AuthLog / Tick-AuthorizeMachine).
 function Read-AdminSetupLog {
-    if (-not ($script:adminSetupLog -and (Test-Path $script:adminSetupLog))) { return }
-    try {
-        $fs = [IO.File]::Open($script:adminSetupLog, 'Open', 'Read', 'ReadWrite')
-        try {
-            $fs.Seek($script:adminSetupPos, 'Begin') | Out-Null
-            $sr = New-Object IO.StreamReader($fs)
-            while ($null -ne ($line = $sr.ReadLine())) {
-                $script:adminSetupPos = $fs.Position
-                if (-not $line.Trim()) { continue }
-                try { $obj = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-                switch ($obj.phase) {
-                    'touch_prompt'       { Set-Status "Touch your FIDO2 key now to register the first admin..." '#0078d4' }
-                    'credential_created' { Set-Status "Key registered; submitting admin setup..." '#0078d4' }
-                    'admin_created'      { $script:adminSetupOk = $true; Append-Log $el.TbLog "[Console] Admin account created: $($obj.urn)" }
-                    'error'              { Append-Log $el.TbLog "[Console] Admin setup error ($($obj.at)): $($obj.message)" }
-                }
+    param([switch]$Final)
+    $new = Read-NdjsonLog -Path $script:adminSetupLog -Position $script:adminSetupPos -Final:$Final
+    $script:adminSetupPos = $new.Position
+    foreach ($obj in $new.Events) {
+        switch (Get-DdsProp $obj 'phase' '') {
+            'touch_prompt'       { Set-Status "Touch your FIDO2 key now to register the first admin..." '#0078d4' }
+            'credential_created' { Set-Status "Key registered; submitting admin setup..." '#0078d4' }
+            'admin_created'      { $script:adminSetupOk = $true; Append-Log $el.TbLog "[Console] Admin account created: $(Get-DdsProp $obj 'urn' '')" }
+            'warning'            {
+                $script:adminWarning = [string](Get-DdsProp $obj 'message' '')
+                Append-Log $el.TbLog "[Console] Admin setup warning: $script:adminWarning"
             }
-        } finally { $fs.Close() }
-    } catch { }
+            'error'              {
+                $script:adminReason = ConvertTo-FriendlyDdsError (Get-DdsProp $obj 'message' '')
+                Append-Log $el.TbLog "[Console] Admin setup error ($(Get-DdsProp $obj 'at' '')): $script:adminReason"
+            }
+        }
+    }
 }
 
 function Tick-AdminSetupWait {
+    if (-not $script:adminSetupTimer) { return }
     Read-AdminSetupLog
     if (-not $script:adminSetupProc -or -not $script:adminSetupProc.HasExited) { return }
     # Race fix (see Tick-AuthorizeMachine): the exe can flush its terminal
     # line and exit back-to-back, landing between a drain and this
     # HasExited check. One final drain guarantees the last line is read.
-    Read-AdminSetupLog
+    Read-AdminSetupLog -Final
     Stop-AdminSetupWait
+    if (Test-HasBootstrapAdmin) { $script:adminSetupOk = $true }
     if ($script:adminSetupOk) {
+        $script:adminState = 'ok'
         Set-Status "Bootstrap and admin setup completed successfully." '#107C10'
         # **C-4 / FIX 2** — admin_setup has just persisted bootstrap_admin_urn
         # into node.toml (dds-node service.rs persist_trusted_roots). Re-seal
@@ -1418,31 +1647,34 @@ function Tick-AdminSetupWait {
         # later "Save provision bundle..." step won't prompt for the domain key
         # again. Guarded so it fires at most once and only while the domain
         # signing key is still on this box.
-        $domainKeyPath = Join-Path $NodeData "domain_key.bin"
+        $domainKeyPath = $DomainKeyFile
         if (-not $script:provisionBundleSeeded -and (Test-Path $domainKeyPath)) {
-            Append-Log $el.TbLog "[Console] Re-sealing the provision bundle with the admin trust anchor - touch your FIDO2 key (or enter the domain passphrase) in the new window..."
+            Append-Log $el.TbLog "[Console] Adding the administrator to the provision bundle - touch the domain security key (or type the domain passphrase) in the new window..."
+            $script:resealState = 'running'
             Invoke-ProvisionBundleReseed -OnDone {
-                param($code)
-                if ($code -eq 0) {
-                    Append-Log $el.TbLog "[Console] Provision bundle re-sealed with the admin trust anchor."
-                } else {
-                    Append-Log $el.TbLog "[Console] Provision bundle re-seal failed (exit $code); the Save provision bundle step will retry when you export it."
-                }
+                param($code, $reason)
+                $script:resealState = if ($code -eq 0) { 'ok' } else { 'failed' }
+                Append-Log $el.TbLog "[Console] Provision bundle update: $script:resealState $reason"
+                Update-DonePage
             }
         }
-    } elseif (-not ($el.TbStatus.Text -match 'error')) {
-        $code = $script:adminSetupProc.ExitCode
-        $suffix = if ($null -ne $code) { " (exit $code)" } else { "" }
-        Set-Status "Domain bootstrapped, but admin setup did not complete$suffix - retry from the tray icon's Admin Setup menu." '#D13438'
+    } else {
+        $script:adminState = 'failed'
+        Set-Status "The domain is created, but it has no administrator yet." '#B35C00'
     }
     if ($script:adminSetupLog -and (Test-Path $script:adminSetupLog)) { Remove-Item -Force -ErrorAction SilentlyContinue $script:adminSetupLog }
     Finish-NewDomainWizard
 }
 
 function Run-AdminSetupStep {
+    $script:adminState   = 'working'
+    $script:adminReason  = ''
+    $script:adminWarning = ''
+    $script:resealState  = 'none'
     if (-not (Test-Path $EnrollUserBin)) {
-        Append-Log $el.TbLog "[Console] $EnrollUserBin not found -- skipping automatic admin setup. Reinstall the MSI, then use the tray icon's Admin Setup menu."
-        Set-Status "Domain bootstrapped. Admin setup skipped (dds-enroll-user.exe missing)." '#D13438'
+        $script:adminState  = 'failed'
+        $script:adminReason = 'dds-enroll-user.exe is missing. Reinstall the DDS MSI.'
+        Append-Log $el.TbLog "[Console] $EnrollUserBin not found."
         Finish-NewDomainWizard
         return
     }
@@ -1450,16 +1682,22 @@ function Run-AdminSetupStep {
     $script:adminSetupPos = 0
     $script:adminSetupOk  = $false
     Set-Status "Bootstrap complete. Registering the first admin - touch your FIDO2 key when prompted..." '#0078d4'
+    Update-DonePage
     Append-Log $el.TbLog "[Console] Launching admin setup ($EnrollUserBin --admin-setup)..."
+    # The name is for the lists that people see; without one it is "DDS Administrator".
+    $setupArgs = @('--admin-setup')
+    $adminName = ([string]$el.TbAdminName.Text).Trim()
+    if ($adminName) { $setupArgs += @('--label', $adminName) }
     try {
-        $script:adminSetupProc = Start-Process -FilePath $EnrollUserBin -ArgumentList '--admin-setup' `
+        $script:adminSetupProc = Start-Process -FilePath $EnrollUserBin -ArgumentList (Join-ProcessArguments $setupArgs) `
             -RedirectStandardOutput $script:adminSetupLog -NoNewWindow -PassThru
         # See Start-AuthorizeMachine: retain .Handle so ExitCode reads back
         # on Windows PowerShell 5.1 after the child exits.
         try { $null = $script:adminSetupProc.Handle } catch { }
     } catch {
-        Append-Log $el.TbLog "[Console] Could not start admin setup: $($_.Exception.Message)"
-        Set-Status "Domain bootstrapped, but admin setup failed to start - retry from the tray icon." '#D13438'
+        $script:adminState  = 'failed'
+        $script:adminReason = "The registration could not be started: $($_.Exception.Message)"
+        Append-Log $el.TbLog "[Console] $script:adminReason"
         Finish-NewDomainWizard
         return
     }
@@ -1484,30 +1722,39 @@ function Run-Bootstrap {
         Show-Page -Name 'PageNewDomain_Identity' -NoStack
         return
     }
+    $problem = "$(Test-DomainText $el.TbName.Text 'The domain name') $(Test-DomainText $el.TbOrg.Text 'The org tag')".Trim()
+    if ($problem) {
+        $el.TbIdentityWarn.Text = $problem
+        Show-Page -Name 'PageNewDomain_Identity' -NoStack
+        return
+    }
 
     Stop-AdminSetupWait
     $script:provisionBundleSeeded = $false
+    $script:bundleFingerprint     = ''
+    $script:bootstrapSawComplete  = $false
+    $el.TbIdentityWarn.Text = ''
     Show-Page -Name 'PageNewDomain_Run'
     $el.TbLog.Clear()
     Reset-Steps
-    Set-Status "Bootstrap window launched - touch your FIDO2 key when prompted there." '#0078d4'
+    Set-Status "Follow the steps in the bootstrap window that opened." '#0078d4'
 
     $script:bootstrapLogPath = Join-Path $env:TEMP ("dds-bootstrap-console-{0:yyyyMMdd-HHmmss-fff}.log" -f (Get-Date))
     $script:bootstrapTailPos = 0
     $env:DDS_BOOTSTRAP_TRANSCRIPT = $script:bootstrapLogPath
 
-    $args = @(
+    $bootstrapArgs = @(
         '-NoProfile','-ExecutionPolicy','Bypass',
-        '-File', "`"$BootstrapScript`"",
-        '-Name',     "`"$($el.TbName.Text.Trim())`"",
-        '-OrgHash',  "`"$($el.TbOrg.Text.Trim())`""
+        '-File',    $BootstrapScript,
+        '-Name',    $el.TbName.Text.Trim(),
+        '-OrgHash', $el.TbOrg.Text.Trim()
     )
-    if ($el.RbPass.IsChecked)  { $args += '-NoFido2' }
-    if ($el.CbForce.IsChecked) { $args += '-Force' }
+    if ($el.RbPass.IsChecked)  { $bootstrapArgs += '-NoFido2' }
+    if ($el.CbForce.IsChecked) { $bootstrapArgs += '-Force' }
 
-    $script:bootstrapProcess = Start-Process `
-        -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" `
-        -ArgumentList $args -PassThru
+    $script:bootstrapProcess = Start-Process -FilePath $PowerShellExe -ArgumentList (Join-ProcessArguments $bootstrapArgs) -PassThru
+    # See Start-PayloadWindow.
+    try { $null = $script:bootstrapProcess.Handle } catch { Write-Host 'No handle for the bootstrap window' }
 
     Append-Log $el.TbLog "[Console] Bootstrap window launched (PID $($script:bootstrapProcess.Id))."
     Append-Log $el.TbLog "[Console] Transcript: $script:bootstrapLogPath"
@@ -1519,63 +1766,47 @@ function Run-Bootstrap {
     $script:bootstrapTimer.Start()
 }
 
-# **CRITICAL (security review)** — several flows below build an
-# -EncodedCommand payload by splicing values into single-quoted
-# PowerShell string literals with naive text substitution
-# (`-replace '__X__', $value`), then execute that payload as a brand
-# NEW, separately-elevated powershell.exe process (this wizard
-# self-elevates at launch, so the child inherits Administrator). A
-# single-quoted PowerShell literal has exactly one escape rule --
-# doubling an embedded `'` -- and nothing else is special inside it
-# (no `$`, no backtick). An UNESCAPED `'` in a spliced value breaks out
-# of the literal, and whatever follows is parsed and RUN as PowerShell
-# code in that elevated process. Confirmed exploitable: setting the
-# free-typed org-tag textbox to something like `foo'; <cmd>;#` executes
-# `<cmd>` as Administrator. A plain apostrophe (e.g. an org named
-# "O'Reilly Corp") also just breaks the payload's quoting outright.
-# Every value spliced into one of these payloads MUST go through this
-# first — it is the ONLY correct way to embed arbitrary text inside a
-# PowerShell single-quoted literal.
-function ConvertTo-SingleQuotedLiteral {
-    param([string]$Value)
-    return $Value -replace "'", "''"
+function Set-BundleStatus {
+    # "Save provision bundle..." is on the Done page and on Service status.
+    param([string]$Text, [string]$Color = '#555555')
+    foreach ($label in @($el.TbDoneBundleStatus, $el.TbHealthMsg)) {
+        $label.Text = $Text
+        $label.Foreground = ConvertTo-Brush $Color
+    }
 }
 
 function Save-ProvisionBundleCopy {
-    # **C-4 round 2 (security review)** — $WarningPrefix carries forward
-    # a caller's failure context (e.g. "bundle regeneration failed, this
-    # is the pre-admin bundle") into the FINAL status message instead of
-    # a bare "Saved to X" success message unconditionally overwriting
-    # it the instant Copy-Item succeeds. Without this, an operator who
-    # sees the regeneration failure warning for a split second before
-    # it flips to green "Saved" has no lasting indication the exported
-    # bundle still lacks the C-4 trust-anchor seed.
-    param([string]$WarningPrefix = '')
+    # **C-4 round 2 (security review)** — $Warning carries a caller's caveat
+    # about the bundle into the FINAL status message instead of letting a
+    # bare "Saved to X" overwrite it the instant Copy-Item succeeds.
+    param([string]$Warning = '')
     $dlg = New-Object Microsoft.Win32.SaveFileDialog
     $dlg.Title = "Save DDS provision bundle"
     $dlg.FileName = "provision.dds"
     $dlg.Filter = "DDS Provision Bundle (*.dds)|*.dds|All files (*.*)|*.*"
     $dlg.OverwritePrompt = $true
-    if (-not $dlg.ShowDialog($window)) { return }
+    if (-not $dlg.ShowDialog($window)) { Set-BundleStatus 'The bundle was not saved.'; return }
     try {
         Copy-Item -LiteralPath $ProvisionBundle -Destination $dlg.FileName -Force
-        if ($WarningPrefix) {
-            $el.TbDoneBundleStatus.Text = "$WarningPrefix Saved (WITHOUT the admin seed) to $($dlg.FileName)"
-            $el.TbDoneBundleStatus.Foreground = [Windows.Media.Brushes]::DarkRed
-        } else {
-            $el.TbDoneBundleStatus.Text = "Saved to $($dlg.FileName)"
-            $el.TbDoneBundleStatus.Foreground = [Windows.Media.Brushes]::DarkGreen
-        }
     } catch {
-        $el.TbDoneBundleStatus.Text = "Save failed: $($_.Exception.Message)"
-        $el.TbDoneBundleStatus.Foreground = [Windows.Media.Brushes]::DarkRed
+        Set-BundleStatus "The bundle could not be saved: $($_.Exception.Message)" '#D13438'
+        return
     }
+    $text = "Saved to $($dlg.FileName)."
+    if ($script:bundleFingerprint) {
+        $text += " Fingerprint: $script:bundleFingerprint. Give it to the person who joins the new PC, separately from the file; they must compare it."
+    }
+    if ($Warning) { Set-BundleStatus "$text $Warning" '#D13438' }
+    else          { Set-BundleStatus $text '#107C10' }
 }
 
 # **C-4** — tracks whether $ProvisionBundle already carries the current
 # bootstrap_admin_urn seed, so clicking "Save provision bundle..." more
 # than once in a session doesn't re-prompt for the domain key every time.
 $script:provisionBundleSeeded = $false
+# Printed by dds-node when it (re)creates the bundle; '' = not known.
+$script:bundleFingerprint     = ''
+$script:saveBundleResult      = ''
 $script:saveBundleProcess     = $null
 $script:saveBundleTimer       = $null
 # Completion callback for the in-flight Invoke-ProvisionBundleReseed run.
@@ -1587,7 +1818,7 @@ $script:saveBundleOnDone      = $null
 
 # **C-4 / FIX 2** — Re-seal $ProvisionBundle so it embeds the domain's
 # bootstrap_admin_urn trust anchor, then invoke $OnDone with the child's
-# exit code. Shared by two call sites:
+# exit code and, on failure, the reason. Shared by two call sites:
 #   (1) Tick-AdminSetupWait, automatically, the instant admin_setup writes
 #       the URN into node.toml (best UX: the operator is still present from
 #       the admin-setup touch); and
@@ -1606,94 +1837,88 @@ function Invoke-ProvisionBundleReseed {
     param([scriptblock]$OnDone)
     $script:saveBundleOnDone = $OnDone
 
-    # Same -EncodedCommand pattern as Run-JoinUnseal / the previous inline
-    # block: a visible console window is required for libfido2 to treat
-    # stdin as interactive, and -Command mangles a multi-line quoted payload.
-    $payload = @'
+    # The org hash comes from node.toml: the text box of the "new domain" page
+    # only holds it right after the bootstrap.
+    $script:saveBundleResult  = New-ChildResultPath
+    $script:saveBundleProcess = Start-PayloadWindow -Template @'
+. '__LOGIC__'
+$global:LASTEXITCODE = 1
 & '__NODEBIN__' create-provision-bundle --dir '__DIR__' --org '__ORG__' --out '__OUT__' --config '__CFG__'
 $code = $LASTEXITCODE
+try { Save-ChildResult -Path '__RESULT__' -ExitCode $code } catch { Write-Host $_ }
 Write-Host ''
-if ($code -eq 0) { Write-Host '=== Bundle Updated ===' -ForegroundColor Green }
-else             { Write-Host "=== Bundle Update FAILED (exit $code) ===" -ForegroundColor Red }
+if ($code -eq 0) {
+    Write-Host '=== Bundle updated ===' -ForegroundColor Green
+    Write-Host 'Write down the fingerprint above. Whoever joins a PC with this bundle must compare it.'
+} else { Write-Host '=== The bundle was NOT updated. The reason is above. ===' -ForegroundColor Red }
 Read-Host 'Press Enter to close'
 exit $code
-'@ -replace '__NODEBIN__', (ConvertTo-SingleQuotedLiteral $NodeBin) `
-   -replace '__DIR__', (ConvertTo-SingleQuotedLiteral $NodeData) `
-   -replace '__ORG__', (ConvertTo-SingleQuotedLiteral $el.TbOrg.Text.Trim()) `
-   -replace '__OUT__', (ConvertTo-SingleQuotedLiteral $ProvisionBundle) `
-   -replace '__CFG__', (ConvertTo-SingleQuotedLiteral $NodeConfigFile)
-    $cmd = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
-    $script:saveBundleProcess = Start-Process `
-        -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" `
-        -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand', $cmd) `
-        -PassThru
+'@ -Values @{
+        LOGIC   = $SetupLogicScript
+        NODEBIN = $NodeBin
+        DIR     = $NodeData
+        ORG     = (Get-TomlString -Path $NodeConfigFile -Key 'org_hash')
+        OUT     = $ProvisionBundle
+        CFG     = $NodeConfigFile
+        RESULT  = $script:saveBundleResult
+    }
 
     $script:saveBundleTimer = New-Object System.Windows.Threading.DispatcherTimer
     $script:saveBundleTimer.Interval = [TimeSpan]::FromMilliseconds(700)
     $script:saveBundleTimer.Add_Tick({
         if ($script:saveBundleTimer -and $script:saveBundleProcess.HasExited) {
             $script:saveBundleTimer.Stop(); $script:saveBundleTimer = $null
-            $code = $script:saveBundleProcess.ExitCode
-            if ($code -eq 0) { $script:provisionBundleSeeded = $true }
+            $child = Get-ChildOutcome -Process $script:saveBundleProcess -Path $script:saveBundleResult
+            if ($child.Code -eq 0) {
+                $script:provisionBundleSeeded = $true
+                $script:bundleFingerprint     = $child.Fingerprint
+            }
             $cb = $script:saveBundleOnDone
             $script:saveBundleOnDone = $null
-            if ($cb) { & $cb $code }
+            if ($cb) { & $cb $child.Code $child.Error }
         }
     })
     $script:saveBundleTimer.Start()
 }
 
 function Run-NewDomainSaveBundle {
-    if (-not (Test-Path $ProvisionBundle)) {
-        $el.TbDoneBundleStatus.Text = "Bundle missing — bootstrap may not have completed."
-        return
-    }
-
     # **C-4** — a bundle created before admin_setup ran (the normal
     # case: Bootstrap-DdsDomain.ps1 creates it in step 2, long before
     # any admin exists) permanently seeded every node that later joined
     # from it with trusted_roots = [] -- no amount of gossip ever fixed
     # that, because the bootstrap admin's own trust anchor is
     # established purely locally and is never itself gossip-replicable
-    # by design. If an admin now exists (this wizard's automatic Admin
-    # Setup step above, or the tray icon's Admin Setup run later),
-    # regenerate the bundle with that URN embedded BEFORE handing it
-    # out, so nodes joining from THIS bundle actually get a working
-    # trust anchor. Costs one more FIDO2/passphrase touch to re-sign
-    # with the domain key -- paid only when an operator actually
-    # exports a bundle, not on every bootstrap.
-    $adminUrn = $null
-    if (Test-Path $NodeConfigFile) {
-        $cfgText = Get-Content $NodeConfigFile -Raw
-        if ($cfgText -match '(?m)^\s*bootstrap_admin_urn\s*=\s*"([^"]+)"') {
-            $adminUrn = $Matches[1]
-        }
-    }
-    $domainKeyPath = Join-Path $NodeData "domain_key.bin"
-    if (-not $adminUrn -or $script:provisionBundleSeeded -or -not (Test-Path $domainKeyPath)) {
-        # No admin yet, already seeded this session, or the domain key
-        # isn't on this box anymore (e.g. deliberately moved off after
-        # bootstrap) -- save whatever bundle already exists, unchanged.
-        Save-ProvisionBundleCopy
+    # by design. So it is never handed out without an administrator, and
+    # it is regenerated with that URN embedded BEFORE it is handed out.
+    # Costs one more FIDO2/passphrase touch to re-sign with the domain
+    # key -- paid only when an operator actually exports a bundle, not on
+    # every bootstrap.
+    $action = Get-BundleExportAction -HasBundle (Test-Path $ProvisionBundle) -HasAdmin (Test-HasBootstrapAdmin) `
+        -Seeded $script:provisionBundleSeeded -HasDomainKey (Test-Path $DomainKeyFile) `
+        -ReseedRunning ([bool]$script:saveBundleTimer)
+    if ($action -eq 'Save') { Save-ProvisionBundleCopy; return }
+    if ($action -eq 'SaveUnchecked') {
+        Save-ProvisionBundleCopy -Warning "The domain key is not on this PC, so the bundle could not be renewed. If it was made before an administrator was registered, PCs joined with it will not trust any administrator."
         return
     }
+    if ($action -ne 'Reseal') { Set-BundleStatus (Get-BundleExportText $action) '#D13438'; return }
 
-    $el.BtnDoneSaveBundle.IsEnabled = $false
-    $el.TbDoneBundleStatus.Text = "Updating bundle with the admin seed - touch your FIDO2 key (or enter the domain passphrase) in the new window..."
-    $el.TbDoneBundleStatus.Foreground = [Windows.Media.Brushes]::Black
+    $el.BtnDoneSaveBundle.IsEnabled   = $false
+    $el.BtnHealthSaveBundle.IsEnabled = $false
+    Set-BundleStatus "Renewing the bundle. Touch the domain security key (or type the domain passphrase) in the new window, then close it..." '#000000'
 
     # The reseed itself (payload, subprocess, exit handling, seeded flag) is
     # shared with the automatic post-admin-setup reseed — see
-    # Invoke-ProvisionBundleReseed. On completion re-enable the button and
-    # save whatever bundle now exists (seeded on exit 0; on failure the
-    # pre-admin one, flagged via -WarningPrefix so the operator knows).
+    # Invoke-ProvisionBundleReseed. A bundle that could not be renewed is not
+    # saved: it may lack the administrator.
     Invoke-ProvisionBundleReseed -OnDone {
-        param($code)
-        $el.BtnDoneSaveBundle.IsEnabled = $true
+        param($code, $reason)
+        $el.BtnDoneSaveBundle.IsEnabled   = $true
+        $el.BtnHealthSaveBundle.IsEnabled = $true
         if ($code -eq 0) {
             Save-ProvisionBundleCopy
         } else {
-            Save-ProvisionBundleCopy -WarningPrefix "Bundle update failed (exit $code) -"
+            Set-BundleStatus (Get-ChildFailureText -What 'The bundle was not renewed and not saved.' -ExitCode $code -Reason $reason -Advice "Click 'Save provision bundle...' to try again.") '#D13438'
         }
     }
 }
@@ -1702,8 +1927,7 @@ function Run-NewDomainSaveBundle {
 $script:joinBundlePath = $null
 $script:joinProcess    = $null
 $script:joinTimer      = $null
-$script:joinStdoutPath = $null
-$script:joinStdoutPos  = 0
+$script:joinResult     = ''
 $script:deviceEnrollProcess = $null
 $script:deviceEnrollTimer   = $null
 $script:deviceEnrollLogPath = $null
@@ -1728,9 +1952,31 @@ function Set-JoinBundle {
     $el.BtnNext.IsEnabled = $true
 }
 
+function Get-CurrentJoinAction {
+    return Get-JoinAction -HasAdmission (Test-Path $AdmissionCert) -HasDomainToml (Test-Path $DomainTomlFile) `
+        -HasJoinEnv (Test-Path (Join-Path $DataRoot 'join.env')) `
+        -IsFounder ((Test-Path (Join-Path $DataRoot 'bootstrap.env')) -or (Test-Path $DomainKeyFile) -or
+                    (Test-Path (Join-Path $DataRoot 'bootstrap\.in-progress.json')))
+}
+
+function Enter-JoinDomain {
+    # Where joining starts depends on how far this PC already is.
+    switch (Get-CurrentJoinAction) {
+        'Blocked'          { Set-Error -Message (Get-JoinBlockedText (Get-TomlString -Path $DomainTomlFile -Key 'name')) }
+        'DeviceEnrollOnly' { Resume-DeviceEnroll }
+        default            { Show-Page -Name 'PageJoinDomain_Bundle' }
+    }
+}
+
+function Resume-DeviceEnroll {
+    # The bundle was accepted earlier, only the registration is missing.
+    Show-Page -Name 'PageJoinDomain_DeviceEnroll'
+    Run-DeviceEnroll
+}
+
 function Run-JoinUnseal {
-    if (-not $script:joinBundlePath -or -not (Test-Path $script:joinBundlePath)) {
-        Set-Error -Message "No bundle selected."
+    if (-not $script:joinBundlePath -or -not (Test-Path -LiteralPath $script:joinBundlePath)) {
+        Set-Error -Message "No bundle selected." -Retry { Return-ToPage 'PageJoinDomain_Bundle' }
         return
     }
     # "Already provisioned" means the node has a domain identity, not
@@ -1740,10 +1986,7 @@ function Run-JoinUnseal {
     # would block Join on every fresh install. Match the signal
     # Get-DdsOnboardingState.ps1 uses — domain.toml AND admission.cbor —
     # which is what 'dds-node provision' actually writes.
-    if ((Test-Path $AdmissionCert) -and (Test-Path $DomainTomlFile)) {
-        Set-Error -Message "This machine is already part of a domain. Run 'Discard and start over' from the wizard's resume page first." -Detail "admission.cbor and domain.toml already exist."
-        return
-    }
+    if ((Get-CurrentJoinAction) -ne 'Provision') { Enter-JoinDomain; return }
 
     $bf = Get-Item -LiteralPath $script:joinBundlePath
     $el.TbJoinBundleSummary.Text = "File:  $($bf.FullName)`nSize:  $('{0:N0}' -f $bf.Length) bytes`nWritten: $($bf.LastWriteTime)"
@@ -1751,33 +1994,29 @@ function Run-JoinUnseal {
     Show-Page -Name 'PageJoinDomain_Confirm'
     $el.TbJoinLog.Clear()
     Append-Log $el.TbJoinLog "[Console] Starting: dds-node provision $script:joinBundlePath"
-    Append-Log $el.TbJoinLog "[Console] A new console window will open. Touch the admin's FIDO2 key when prompted."
 
-    # Use a single-quoted here-string and encode to UTF-16LE base64 for
-    # -EncodedCommand. powershell.exe -Command corrupts inner double-quoted
-    # strings when the payload spans multiple lines (drops the surrounding
-    # quotes), turning the failure branch into a parser error on `exit`.
-    # -EncodedCommand bypasses the quoting layer entirely.
-    $payload = @'
+    # The window closes by itself on success and stays open on failure. It
+    # asks for the fingerprint itself (no --yes): this page cannot show the
+    # fingerprint, so nobody has compared it yet.
+    $script:joinResult  = New-ChildResultPath
+    $script:joinProcess = Start-PayloadWindow -Template @'
+. '__LOGIC__'
+$global:LASTEXITCODE = 1
 & '__NODEBIN__' provision --no-start '__BUNDLE__'
 $code = $LASTEXITCODE
-Write-Host ''
-if ($code -eq 0) { Write-Host '=== Provision Complete ===' -ForegroundColor Green }
-else             { Write-Host "=== Provision FAILED (exit $code) ===" -ForegroundColor Red }
-Read-Host 'Press Enter to close'
+try { Save-ChildResult -Path '__RESULT__' -ExitCode $code } catch { Write-Host $_ }
+if ($code -ne 0) {
+    Write-Host ''
+    Write-Host '=== This PC has NOT joined. The reason is above. ===' -ForegroundColor Red
+    Read-Host 'Press Enter to close'
+}
 exit $code
-'@ -replace '__NODEBIN__', (ConvertTo-SingleQuotedLiteral $NodeBin) `
-   -replace '__BUNDLE__', (ConvertTo-SingleQuotedLiteral $script:joinBundlePath)
-    $cmd = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
-    $script:joinStdoutPath = Join-Path $env:TEMP ("dds-join-{0:yyyyMMdd-HHmmss-fff}.log" -f (Get-Date))
-    $script:joinStdoutPos  = 0
-    # The visible window is required for libfido2 to treat stdin as interactive,
-    # but we can't redirect its stdout cleanly. Rely on the user closing the
-    # window after success/failure; we poll for HasExited.
-    $script:joinProcess = Start-Process `
-        -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" `
-        -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand', $cmd) `
-        -PassThru
+'@ -Values @{
+        LOGIC   = $SetupLogicScript
+        NODEBIN = $NodeBin
+        BUNDLE  = $script:joinBundlePath
+        RESULT  = $script:joinResult
+    }
 
     Append-Log $el.TbJoinLog "[Console] Provision PID $($script:joinProcess.Id)"
 
@@ -1790,17 +2029,21 @@ exit $code
         # through ShowDialog() as a spurious post-success crash.
         if ($script:joinTimer -and $script:joinProcess.HasExited) {
             $script:joinTimer.Stop(); $script:joinTimer = $null
-            $code = $script:joinProcess.ExitCode
-            if ($code -eq 0 -and (Test-Path $AdmissionCert) -and (Test-Path $DomainTomlFile)) {
-                Append-Log $el.TbJoinLog "[Console] Provision succeeded; running device enrollment..."
-                Show-Page -Name 'PageJoinDomain_DeviceEnroll'
-                Run-DeviceEnroll
-            } else {
-                Set-Error -Message "Provision failed (exit $code). Check the bundle file and try again." -Detail $el.TbJoinLog.Text
-            }
+            Complete-Join -Child (Get-ChildOutcome -Process $script:joinProcess -Path $script:joinResult)
         }
     })
     $script:joinTimer.Start()
+}
+
+function Complete-Join {
+    param($Child)
+    if ($Child.Code -eq 0 -and (Test-Path $AdmissionCert) -and (Test-Path $DomainTomlFile)) {
+        Append-Log $el.TbJoinLog "[Console] The bundle was accepted; registering this PC..."
+        Resume-DeviceEnroll
+        return
+    }
+    $why = Get-ChildFailureText -What 'This PC has not joined the domain.' -ExitCode $Child.Code -Reason $Child.Error
+    Set-Error -Message $why -Detail $el.TbJoinLog.Text -Retry { Run-JoinUnseal }
 }
 
 function Run-DeviceEnroll {
@@ -1814,19 +2057,8 @@ function Run-DeviceEnroll {
     $script:deviceEnrollLogPath = Join-Path $env:TEMP ("dds-deviceenroll-{0:yyyyMMdd-HHmmss-fff}.log" -f (Get-Date))
     $script:deviceEnrollLogPos  = 0
 
-    # Spawn a non-window-style PowerShell with stdout+stderr merged to a temp
-    # file we tail. No FIDO2 prompts in this stage so a hidden window is OK.
-    $args = @(
-        '-NoProfile','-ExecutionPolicy','Bypass',
-        '-Command',
-        "& '$EnrollDeviceScript' *>&1 | Tee-Object -FilePath '$script:deviceEnrollLogPath'"
-    )
-    $psi = New-Object Diagnostics.ProcessStartInfo
-    $psi.FileName  = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
-    $psi.Arguments = ($args -join ' ')
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow  = $true
-    $script:deviceEnrollProcess = [Diagnostics.Process]::Start($psi)
+    # No FIDO2 prompts in this stage so a hidden window is OK.
+    $script:deviceEnrollProcess = Start-HiddenScript -Script $EnrollDeviceScript -LogPath $script:deviceEnrollLogPath
 
     Append-Log $el.TbDeviceEnrollLog "[Console] device-enroll PID $($script:deviceEnrollProcess.Id), tailing $script:deviceEnrollLogPath"
 
@@ -1836,68 +2068,68 @@ function Run-DeviceEnroll {
     $script:deviceEnrollTimer.Start()
 }
 
-function Tick-DeviceEnroll {
-    if ($script:deviceEnrollLogPath -and (Test-Path $script:deviceEnrollLogPath)) {
-        try {
-            $fs = [IO.File]::Open($script:deviceEnrollLogPath, 'Open', 'Read', 'ReadWrite')
-            try {
-                if ($fs.Length -gt $script:deviceEnrollLogPos) {
-                    $fs.Seek($script:deviceEnrollLogPos, 'Begin') | Out-Null
-                    $reader = New-Object IO.StreamReader $fs
-                    while (-not $reader.EndOfStream) {
-                        $line = $reader.ReadLine()
-                        if ($null -eq $line) { break }
-                        Append-Log $el.TbDeviceEnrollLog $line
-                        if ($line -match '^##DDS-DEVICE-ENROLL## phase=node-started') {
-                            $el.TbDeviceEnrollStatus.Text = "Node service started."
-                        }
-                        elseif ($line -match '^##DDS-DEVICE-ENROLL## phase=device-enrolled urn=(.+)$') {
-                            $script:joinDeviceUrn = $Matches[1].Trim()
-                            $el.TbDeviceEnrollStatus.Text = "Device enrolled: $script:joinDeviceUrn"
-                        }
-                        elseif ($line -match '^##DDS-DEVICE-ENROLL## phase=appsettings-stamped') {
-                            $el.TbDeviceEnrollStatus.Text = "Configuration stamped."
-                        }
-                        elseif ($line -match '^##DDS-DEVICE-ENROLL## phase=services-started') {
-                            $el.TbDeviceEnrollStatus.Text = "Services running."
-                        }
-                    }
-                    $script:deviceEnrollLogPos = $fs.Position
-                }
-            } finally { $fs.Dispose() }
-        } catch { }
+function Read-DeviceEnrollLog {
+    # Tee-Object of Windows PowerShell 5.1 writes UTF-16.
+    param([switch]$Final)
+    $new = Read-NewLogLines -Path $script:deviceEnrollLogPath -Position $script:deviceEnrollLogPos `
+        -Encoding ([Text.Encoding]::Unicode) -Final:$Final
+    $script:deviceEnrollLogPos = $new.Position
+    foreach ($line in $new.Lines) {
+        Append-Log $el.TbDeviceEnrollLog $line
+        if ($line -match '^##DDS-DEVICE-ENROLL## phase=node-started') {
+            $el.TbDeviceEnrollStatus.Text = "Node service started."
+        }
+        elseif ($line -match '^##DDS-DEVICE-ENROLL## phase=device-enrolled urn=(.+)$') {
+            $script:joinDeviceUrn = $Matches[1].Trim()
+            $el.TbDeviceEnrollStatus.Text = "$env:COMPUTERNAME is registered with the domain."
+        }
+        elseif ($line -match '^##DDS-DEVICE-ENROLL## phase=appsettings-stamped') {
+            $el.TbDeviceEnrollStatus.Text = "Configuration saved."
+        }
+        elseif ($line -match '^##DDS-DEVICE-ENROLL## phase=services-started') {
+            $el.TbDeviceEnrollStatus.Text = "Services running."
+        }
     }
+}
+
+function Tick-DeviceEnroll {
     # Guard on the timer still existing so a re-entrant tick queued before the
     # first nulls it can't call .Stop() on $null (the post-success crash).
-    if ($script:deviceEnrollTimer -and $script:deviceEnrollProcess -and $script:deviceEnrollProcess.HasExited) {
-        $script:deviceEnrollTimer.Stop(); $script:deviceEnrollTimer = $null
-        $code = $script:deviceEnrollProcess.ExitCode
-        if ($code -eq 0) {
-            $el.TbJoinDoneDeviceUrn.Text = if ($script:joinDeviceUrn) { "Device URN: $script:joinDeviceUrn" } else { "" }
-            Show-Page -Name 'PageJoinDomain_Done'
-        } else {
-            Set-Error -Message "Device enrollment failed (exit $code)." -Detail $el.TbDeviceEnrollLog.Text
-        }
+    if (-not $script:deviceEnrollTimer) { return }
+    Read-DeviceEnrollLog
+    if (-not $script:deviceEnrollProcess -or -not $script:deviceEnrollProcess.HasExited) { return }
+    $script:deviceEnrollTimer.Stop(); $script:deviceEnrollTimer = $null
+    Read-DeviceEnrollLog -Final
+    $code = $script:deviceEnrollProcess.ExitCode
+    if ($code -eq 0) {
+        $el.TbJoinDoneDeviceUrn.Text = "This PC: $env:COMPUTERNAME"
+        if ($script:joinDeviceUrn) { $el.TbJoinDoneDeviceUrn.Text += "`nDevice URN: $script:joinDeviceUrn" }
+        Show-Page -Name 'PageJoinDomain_Done'
+        Update-ConnectionHint -Now
+    } else {
+        $why = Get-LastErrorLine $el.TbDeviceEnrollLog.Text
+        if (-not $why) { $why = "The setup script stopped with code $code." }
+        Set-Error -Message "This PC has joined the domain, but setting it up did not finish. $why" `
+            -Detail $el.TbDeviceEnrollLog.Text -Retry { Resume-DeviceEnroll }
     }
 }
 
 # ── Branch C: Enroll FIDO key for current user ────────────────────
 $script:enrollProcess     = $null
 $script:enrollTimer       = $null
-$script:enrollStdoutPath  = $null
-$script:enrollStdoutPos   = 0
-$script:enrollPwTempPath  = $null
+$script:enrollRead        = $null   # pending ReadLineAsync on the helper's stdout
+$script:enrollReason      = ''
 $script:enrollUrn         = $null
 $script:enrollPollTimer   = $null
-$script:enrollPollAttempts = 0
 
 function Set-EnrollExplainerText {
-    try {
-        $u = ([Security.Principal.WindowsIdentity]::GetCurrent()).Name
-        $el.TbEnrollExplain.Text = "This registers a security key for the Windows account you are signed in as right now -- $u -- and the new DDS user will be named after it. IMPORTANT: only the owner of '$u' should register their key here. Setting up a different person? Do NOT enroll them from this account -- their DDS user would be named '$u' and their key would unlock this account. Instead, have them sign in to their own Windows account and run this there. (An admin 'enroll a new person by name' flow is planned.)"
-    } catch {
-        $el.TbEnrollExplain.Text = "This registers a security key for the Windows account you are signed in as right now, and the new DDS user will be named after it. Only the account's own owner should register their key here."
+    if ($ElevatedAsOther) {
+        $el.TbEnrollExplain.Text = $OtherUserText
+        $el.TbEnrollExplain.Foreground = [Windows.Media.Brushes]::DarkRed
+        return
     }
+    $u = $identity.Name
+    $el.TbEnrollExplain.Text = "This registers a security key for the Windows account you are signed in as right now -- $u -- and the new DDS user will be named after it. IMPORTANT: only the owner of '$u' should register their key here. Setting up a different person? Do not do it here: their key would unlock '$u'. Use 'Users & Policy' > 'Create a Windows account for a person' instead."
 }
 
 function Validate-WindowsPassword {
@@ -1943,31 +2175,19 @@ function Run-EnrollUser {
     $el.TbEnrollLog.Clear()
     $el.TbTouchStatus.Text = "Starting enrollment..."
 
-    # Write password to a temp file that's the stdin source for the helper.
-    # Cleaned up the moment the helper exits.
-    $script:enrollPwTempPath = Join-Path $env:TEMP ("dds-enroll-pw-{0}.tmp" -f ([guid]::NewGuid().ToString('N')))
-    [IO.File]::WriteAllText($script:enrollPwTempPath, $pw + "`n", (New-Object Text.UTF8Encoding $false))
-    # Wipe the in-process password.
-    $el.PwBox.Clear()
-
-    $script:enrollStdoutPath = Join-Path $env:TEMP ("dds-enroll-out-{0:yyyyMMdd-HHmmss-fff}.log" -f (Get-Date))
-    $script:enrollStdoutPos  = 0
-    $script:enrollUrn        = $null
-
-    $script:enrollProcess = Start-Process `
-        -FilePath $EnrollUserBin `
-        -ArgumentList @('--password-stdin') `
-        -RedirectStandardInput  $script:enrollPwTempPath `
-        -RedirectStandardOutput $script:enrollStdoutPath `
-        -NoNewWindow -PassThru
-
-    # Cache the process handle NOW, while the child is alive. A Start-Process
-    # -PassThru object created WITH output redirection does not retain a
-    # process handle on Windows PowerShell 5.1, so a later $proc.ExitCode read
-    # returns $null -- which would defeat the exit-code gate in Tick-EnrollUser
-    # and misreport a successful enrollment as a failure. Touching .Handle
-    # forces the handle to be held so ExitCode is populated after exit.
-    try { $null = $script:enrollProcess.Handle } catch { }
+    $script:enrollUrn    = $null
+    $script:enrollReason = ''
+    try {
+        $script:enrollProcess = Start-ProcessWithSecret -FilePath $EnrollUserBin -Arguments '--password-stdin' -Secret $pw
+        $script:enrollRead    = $script:enrollProcess.StandardOutput.ReadLineAsync()
+    } catch {
+        Set-Error -Message "The key registration could not be started: $($_.Exception.Message)" -Retry { Return-ToPage 'PageEnrollUser_Password' }
+        return
+    } finally {
+        # Wipe the in-process password.
+        $el.PwBox.Clear()
+        $pw = $null
+    }
 
     Append-Log $el.TbEnrollLog "[Console] dds-enroll-user PID $($script:enrollProcess.Id)"
 
@@ -1977,78 +2197,81 @@ function Run-EnrollUser {
     $script:enrollTimer.Start()
 }
 
-function Tick-EnrollUser {
-    if ($script:enrollStdoutPath -and (Test-Path $script:enrollStdoutPath)) {
-        try {
-            $fs = [IO.File]::Open($script:enrollStdoutPath, 'Open', 'Read', 'ReadWrite')
-            try {
-                if ($fs.Length -gt $script:enrollStdoutPos) {
-                    $fs.Seek($script:enrollStdoutPos, 'Begin') | Out-Null
-                    $reader = New-Object IO.StreamReader $fs
-                    while (-not $reader.EndOfStream) {
-                        $line = $reader.ReadLine()
-                        if ($null -eq $line) { break }
-                        Append-Log $el.TbEnrollLog $line
-                        try {
-                            $obj = $line | ConvertFrom-Json -ErrorAction Stop
-                            switch ($obj.phase) {
-                                'start'         { $el.TbTouchStatus.Text = "Starting..." }
-                                'touch1_prompt' { $el.TbTouchStatus.Text = "Touch your security key now (1 of 2)." }
-                                'key_made'      { $el.TbTouchStatus.Text = "Key registered. Get ready for the second touch..." }
-                                'touch2_prompt' { $el.TbTouchStatus.Text = "Touch your security key again (2 of 2)." }
-                                'hmac_done'     { $el.TbTouchStatus.Text = "Deriving unlock secret..." }
-                                'vault_written' { $el.TbTouchStatus.Text = "Encrypted password saved locally." }
-                                'enroll_posted' {
-                                    $script:enrollUrn = $obj.urn
-                                    $el.TbTouchStatus.Text = "Enrollment posted to dds-node."
-                                }
-                                'enroll_failed_local_only' {
-                                    $el.TbTouchStatus.Text = "Local enrollment OK; server post failed (will retry)."
-                                }
-                                'cancelled' {
-                                    $el.TbTouchStatus.Text = "Cancelled."
-                                }
-                                'error' {
-                                    $el.TbTouchStatus.Text = "Error at $($obj.at): $($obj.message)"
-                                }
-                            }
-                        } catch { } # tolerate non-JSON lines
-                    }
-                    $script:enrollStdoutPos = $fs.Position
-                }
-            } finally { $fs.Dispose() }
-        } catch { }
+function Read-EnrollOutput {
+    # Shows the helper's status lines that have arrived. With -Final the
+    # helper is gone, so wait shortly for the rest of what it wrote.
+    param([switch]$Final)
+    try {
+        while ($script:enrollRead -and ($script:enrollRead.IsCompleted -or ($Final -and $script:enrollRead.Wait(2000)))) {
+            $line = $script:enrollRead.Result
+            if ($null -eq $line) { $script:enrollRead = $null; return }
+            Show-EnrollLine $line
+            $script:enrollRead = $script:enrollProcess.StandardOutput.ReadLineAsync()
+        }
+    } catch {
+        $script:enrollRead = $null
+        Append-Log $el.TbEnrollLog "[Console] Lost the status output: $($_.Exception.Message)"
     }
+}
+
+function Show-EnrollLine {
+    param([string]$Line)
+    Append-Log $el.TbEnrollLog $Line
+    $obj = ConvertFrom-DdsJson $Line
+    switch (Get-DdsProp $obj 'phase' '') {
+        'start'         { $el.TbTouchStatus.Text = "Starting..." }
+        'touch1_prompt' { $el.TbTouchStatus.Text = "Touch your security key now (1 of 2)." }
+        'key_made'      { $el.TbTouchStatus.Text = "Key registered. Get ready for the second touch..." }
+        'touch2_prompt' { $el.TbTouchStatus.Text = "Touch your security key again (2 of 2)." }
+        'hmac_done'     { $el.TbTouchStatus.Text = "Deriving unlock secret..." }
+        'vault_written' { $el.TbTouchStatus.Text = "Encrypted password saved locally." }
+        'enroll_posted' {
+            $script:enrollUrn = [string](Get-DdsProp $obj 'urn' '')
+            $el.TbTouchStatus.Text = "Sent to DDS."
+        }
+        'cancelled'     { $el.TbTouchStatus.Text = "Cancelled." }
+        # 'local only': DDS refused the key, and its entry could not be taken
+        # back from this PC. It signs nobody in, so it is a failure as well.
+        { $_ -in 'enroll_failed_local_only', 'error' } {
+            $script:enrollReason = ConvertTo-FriendlyDdsError (Get-DdsProp $obj 'message' '')
+            $el.TbTouchStatus.Text = $script:enrollReason
+        }
+    }
+}
+
+function Tick-EnrollUser {
     # Guard on the timer still existing so a re-entrant tick queued before the
     # first nulls it can't call .Stop() on $null (the post-success crash).
-    if ($script:enrollTimer -and $script:enrollProcess -and $script:enrollProcess.HasExited) {
-        $script:enrollTimer.Stop(); $script:enrollTimer = $null
-        # Wipe the stdin password file ASAP.
-        if ($script:enrollPwTempPath -and (Test-Path $script:enrollPwTempPath)) {
-            try {
-                $bytes = [IO.File]::ReadAllBytes($script:enrollPwTempPath)
-                for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = 0 }
-                [IO.File]::WriteAllBytes($script:enrollPwTempPath, $bytes)
-                Remove-Item -Force -ErrorAction SilentlyContinue $script:enrollPwTempPath
-            } catch { }
-        }
+    if (-not $script:enrollTimer) { return }
+    Read-EnrollOutput
+    if (-not $script:enrollProcess -or -not $script:enrollProcess.HasExited) { return }
+    $script:enrollTimer.Stop(); $script:enrollTimer = $null
+    Read-EnrollOutput -Final
+    Complete-EnrollUser -ExitCode $script:enrollProcess.ExitCode
+}
 
-        $code = $script:enrollProcess.ExitCode
-        # Exit codes: 0 OK, 1 vault saved but post failed, 2 error before vault, 3 cancel
-        if ($code -eq 0 -or $code -eq 1) {
+function Complete-EnrollUser {
+    param($ExitCode)
+    # The password box is empty again, so "Try again" starts there.
+    $retry = { Return-ToPage 'PageEnrollUser_Password' }
+    $why = if ($script:enrollReason) { $script:enrollReason } else { "The helper stopped with code $ExitCode." }
+    switch (Get-EnrollOutcome $ExitCode) {
+        'Posted' {
             $el.TbEnrollUrn.Text = if ($script:enrollUrn) { "Your URN: $script:enrollUrn" } else { "" }
             Show-Page -Name 'PageEnrollUser_AwaitingApproval'
             Start-EnrollPolling
-        } elseif ($code -eq 3) {
-            Set-Error -Message "Enrollment cancelled. You can try again from the Welcome page." -Detail $el.TbEnrollLog.Text
-        } else {
-            Set-Error -Message "Enrollment failed (exit $code). Check the log below for details." -Detail $el.TbEnrollLog.Text
+        }
+        'Cancelled' {
+            Set-Error -Message "Cancelled. Your key was not registered." -Detail $el.TbEnrollLog.Text -Retry $retry
+        }
+        default {
+            Set-Error -Message "Your key was not registered. $why" -Detail $el.TbEnrollLog.Text -Retry $retry
         }
     }
 }
 
 function Start-EnrollPolling {
-    $script:enrollPollAttempts = 0
+    if ($script:enrollPollTimer) { $script:enrollPollTimer.Stop() }
     $script:enrollPollTimer = New-Object System.Windows.Threading.DispatcherTimer
     $script:enrollPollTimer.Interval = [TimeSpan]::FromSeconds(5)
     $script:enrollPollTimer.Add_Tick({ Tick-EnrollPoll })
@@ -2057,22 +2280,23 @@ function Start-EnrollPolling {
 }
 
 function Tick-EnrollPoll {
-    $script:enrollPollAttempts++
-    $el.TbEnrollPollStatus.Text = "Poll #$script:enrollPollAttempts — checking with dds-node..."
-    # Best-effort named-pipe HTTP GET. We don't fail the user if this errors;
-    # the wizard is still useful even if polling can't reach the API.
-    try {
-        $payload = Invoke-DdsNodeGet -Path '/v1/enrolled-users'
-        if ($payload -and $payload -match '"urn"\s*:\s*"([^"]+)"') {
-            # Anything matching is fine for now — admin approval flips the
-            # trust graph and the enrolled-users endpoint reflects state.
-            $el.TbEnrollPollStatus.Text = "Approved by admin. Passwordless sign-in is active."
-            $el.TbEnrollPollStatus.Foreground = [Windows.Media.Brushes]::DarkGreen
+    # Best-effort: the enrollment stands whether or not this check works.
+    $json = ''
+    $color = '#555555'
+    try { $json = Invoke-DdsNodeGet -Path '/v1/enrolled-users?device_urn=' } catch { $json = '' }
+    $now = '{0:HH:mm:ss}' -f (Get-Date)
+    $approval = Get-EnrollmentApproval -Json $json -Urn $script:enrollUrn
+    switch ($approval.State) {
+        'Approved' {
+            $text  = 'Approved by an administrator. Passwordless sign-in is active.'
+            $color = '#107C10'
             $script:enrollPollTimer.Stop()
         }
-    } catch {
-        $el.TbEnrollPollStatus.Text = "Poll #$script:enrollPollAttempts — node not reachable yet ($($_.Exception.Message))"
+        'Waiting'  { $text = "Waiting for approval. Last checked $now." }
+        default    { $text = "Waiting for approval. Could not check at $now; trying again. Make sure the DdsNode service is running." }
     }
+    $el.TbEnrollPollStatus.Text = $text
+    $el.TbEnrollPollStatus.Foreground = ConvertTo-Brush $color
 }
 
 function Invoke-DdsNodeGet {
@@ -2095,7 +2319,48 @@ function Invoke-DdsNodeGet {
 }
 
 # ── Health page (re-used) ─────────────────────────────────────────
+$script:nodeStatus   = Get-NodeStatusModel ''
+$script:nodeStatusAt = [DateTime]::MinValue
+$script:appliedJson  = $null
+
+function Update-NodeStatus {
+    # What dds-node says about this PC and what the policy agent has done.
+    # Looked up every 10 seconds at most: this runs on the window's thread.
+    param([switch]$Now)
+    if (-not $Now -and ((Get-Date) - $script:nodeStatusAt).TotalSeconds -lt 10) { return }
+    $script:nodeStatusAt = Get-Date
+    $json = ''
+    if (Test-Path '\\.\pipe\dds-api') {
+        try { $json = Invoke-DdsNodeGet -Path '/v1/status' } catch { Write-Host "No status: $($_.Exception.Message)" }
+    }
+    $script:nodeStatus = Get-NodeStatusModel $json
+    $el.TbNodeStatus.Text   = $script:nodeStatus.Text
+    $el.TbNodeWarnings.Text = $script:nodeStatus.Warnings
+
+    $applied = (Read-NewLogLines -Path $AppliedStateFile -Final).Lines -join "`n"
+    if (-not $applied -and (Test-Path -LiteralPath $AppliedStateFile)) { $applied = 'unreadable' }
+    if ($applied -ne $script:appliedJson) {
+        $script:appliedJson = $applied
+        $model = Get-AppliedStateModel $applied
+        $el.TbApplied.Text        = $model.Text
+        $el.DgApplied.ItemsSource = $model.Rows
+    }
+}
+
+function Update-ConnectionHint {
+    # The last page of a new domain and of a join. A text that did not change is
+    # left alone, so that a command in it can be selected and copied.
+    param([switch]$Now)
+    Update-NodeStatus -Now:$Now
+    $connected = $script:nodeStatus.Connected
+    $first = if ($connected -gt 0) { '' } else { "Before you add another machine: $(Get-FirewallText $InstallRoot)" }
+    $join  = Get-JoinConnectionText -Connected $connected -Steps (Get-ConnectionSteps $InstallRoot)
+    if ($el.TbDoneConnect.Text -ne $first)    { $el.TbDoneConnect.Text = $first }
+    if ($el.TbJoinDoneConnect.Text -ne $join) { $el.TbJoinDoneConnect.Text = $join }
+}
+
 function Refresh-Health {
+    param([switch]$Now)
     $rows = New-Object System.Collections.ObjectModel.ObservableCollection[Object]
     foreach ($svc in @('DdsNode','DdsAuthBridge','DdsPolicyAgent')) {
         $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
@@ -2115,11 +2380,15 @@ function Refresh-Health {
     $pipe = Test-Path '\\.\pipe\dds-api'
     if ($pipe) {
         $el.TbPipe.Text = "DdsNode pipe: OPEN"
-        $el.TbPipe.Foreground = [Windows.Media.Brushes]::Green
+        $el.TbPipe.Foreground = ConvertTo-Brush '#008000'
     } else {
-        $el.TbPipe.Text = "DdsNode pipe: closed"
-        $el.TbPipe.Foreground = [Windows.Media.Brushes]::DarkOrange
+        $reason = Get-NodeStopReason -LogPath $NodeLog
+        $el.TbPipe.Text = if (-not (Test-NodeTomlHasDomain -Path $NodeConfigFile)) { 'DdsNode is not running, because this PC does not belong to a domain yet.' }
+                          elseif ($reason) { "DdsNode has stopped. $reason (Log: $NodeLog)" }
+                          else             { 'DdsNode pipe: closed' }
+        $el.TbPipe.Foreground = ConvertTo-Brush '#B33A00'
     }
+    Update-NodeStatus -Now:($Now -or -not $pipe)
 
     $found = @()
     foreach ($p in @(
@@ -2146,7 +2415,11 @@ function Refresh-Health {
 $healthTimer = New-Object System.Windows.Threading.DispatcherTimer
 $healthTimer.Interval = [TimeSpan]::FromSeconds(2)
 $healthTimer.Add_Tick({
-    if ($script:currentPage -eq 'PageHealth') { Refresh-Health }
+    switch ($script:currentPage) {
+        'PageHealth'          { Refresh-Health }
+        'PageNewDomain_Done'  { Update-ConnectionHint }
+        'PageJoinDomain_Done' { Update-ConnectionHint }
+    }
 })
 
 # ── Welcome tile clicks ───────────────────────────────────────────
@@ -2155,45 +2428,96 @@ function Wire-Tile { param($Tile, [string]$TargetPage)
 }
 
 $el.TileNewDomain.add_MouseLeftButtonUp({ Show-Page -Name 'PageNewDomain_Identity' })
-$el.TileJoinDomain.add_MouseLeftButtonUp({ Show-Page -Name 'PageJoinDomain_Bundle' })
+$el.TileJoinDomain.add_MouseLeftButtonUp({ Enter-JoinDomain })
 $el.TileEnrollUser.add_MouseLeftButtonUp({
     Set-EnrollExplainerText
     Show-Page -Name 'PageEnrollUser_Explainer'
 })
 $el.TileUsersPolicy.add_MouseLeftButtonUp({ Show-Page -Name 'PagePolicy' })
 $el.TileHealth.add_MouseLeftButtonUp({
-    Refresh-Health
+    Refresh-Health -Now
     Show-Page -Name 'PageHealth'
 })
 
 # Annotate Welcome page based on probe.
 function Update-WelcomeText {
     $msg = "Pick the option that matches your role on this machine."
-    switch ($state.Branch) {
+    switch ($script:state.Branch) {
         'NewDomain'  { $msg = "No domain detected. We recommend starting a new DDS domain on this machine." }
         'JoinDomain' { $msg = "A bundle was supplied. Click 'Join an existing DDS domain' below to use it." }
         'EnrollUser' { $msg = "This machine is already part of a domain. We recommend setting up passwordless sign-in for your account." }
         'Health'     { $msg = "Everything looks set up. You can view service status or open the tray agent." }
     }
+    if ((Get-CurrentJoinAction) -eq 'DeviceEnrollOnly') {
+        $msg = "This machine has joined a domain, but its setup is not finished. Click 'Join an existing DDS domain' to finish it."
+    }
     $el.WelcomeDetected.Text = $msg
 }
 Update-WelcomeText
+
+function Update-OnboardingState {
+    # The probe at start is out of date once a domain was joined or left.
+    $script:state = Get-OnboardingState
+    Update-WelcomeText
+}
 
 # ── Resume page wire-up ───────────────────────────────────────────
 if ($state.ResumeMarker) {
     $rm = $state.ResumeMarker
     $el.ResumeDetail.Text = "Last step: $($rm.step)/9 ($($rm.slug)). Started: $($rm.timestamp). Domain: $($rm.domain_name) / $($rm.org_hash)."
 }
+$script:resetProcess = $null
+$script:resetTimer   = $null
+$script:resetLog     = ''
+$script:resetOnDone  = $null
+
+function Start-ResetProcess {
+    # Runs Reset-DdsBootstrap.ps1 without freezing this window, then calls
+    # $OnDone with its exit code and output. The caller has asked the person.
+    param([scriptblock]$OnDone)
+    $script:resetOnDone  = $OnDone
+    $script:resetLog     = Join-Path $env:TEMP ("dds-console-reset-{0:yyyyMMdd-HHmmss-fff}.log" -f (Get-Date))
+    $script:resetProcess = Start-HiddenScript -Script $ResetScript -Switches '-Force -DeleteDomainKey' -LogPath $script:resetLog
+    $script:resetTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:resetTimer.Interval = [TimeSpan]::FromMilliseconds(500)
+    $script:resetTimer.Add_Tick({ Tick-Reset })
+    $script:resetTimer.Start()
+}
+
+function Tick-Reset {
+    if (-not $script:resetTimer -or -not $script:resetProcess.HasExited) { return }
+    $script:resetTimer.Stop(); $script:resetTimer = $null
+    $log = Read-NewLogLines -Path $script:resetLog -Encoding ([Text.Encoding]::Unicode) -Final
+    Update-OnboardingState
+    & $script:resetOnDone $script:resetProcess.ExitCode ($log.Lines -join "`r`n")
+}
+
+function Get-ResetFailureText {
+    param([string]$Log)
+    $why = Get-LastErrorLine $Log
+    if ($why) { return $why }
+    return 'Reset stopped before it was finished. Restart Windows and try again.'
+}
+
 $el.BtnResumeRestart.add_Click({
     if (-not (Test-Path $ResetScript)) {
-        Set-Error -Message "Reset-DdsBootstrap.ps1 not found at $ResetScript."
+        Set-Error -Message "Reset-DdsBootstrap.ps1 not found at $ResetScript. Reinstall the DDS MSI."
         return
     }
-    Start-Process `
-        -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" `
-        -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$ResetScript`"",'-Force') `
-        -Wait
-    Show-Page -Name 'PageWelcome' -NoStack
+    if (Test-Path $DomainKeyFile) {
+        $name = Get-TomlString -Path $DomainTomlFile -Key 'name'
+        $ask  = "This deletes the unfinished domain '$name' and its signing key from this PC. Continue?"
+        if ([Windows.MessageBox]::Show($window, $ask, 'Discard and start over', 'YesNo', 'Warning') -ne 'Yes') { return }
+    }
+    $el.BtnResumeRestart.IsEnabled = $false
+    $el.ResumeDetail.Text = 'Discarding the unfinished domain...'
+    Start-ResetProcess -OnDone {
+        param($code, $log)
+        $el.BtnResumeRestart.IsEnabled = $true
+        if ($code -eq 0) { Show-Page -Name 'PageWelcome' -NoStack; return }
+        $el.ResumeDetail.Text = 'The unfinished domain is still on this PC.'
+        Set-Error -Message (Get-ResetFailureText $log) -Detail $log -Retry { Show-Page -Name 'PageResume' -NoStack }
+    }
 })
 $el.BtnResumeNew.add_Click({ Show-Page -Name 'PageWelcome' -NoStack })
 
@@ -2230,34 +2554,68 @@ if ($BundlePath -and (Test-Path -LiteralPath $BundlePath)) {
 
 # ── Done page wire-up ─────────────────────────────────────────────
 $el.BtnDoneSaveBundle.add_Click({ Run-NewDomainSaveBundle })
-$el.BtnDoneTray.add_Click({
-    if (Test-Path $TrayAgent) { Start-Process $TrayAgent }
-})
-$el.BtnJoinDoneTray.add_Click({
-    if (Test-Path $TrayAgent) { Start-Process $TrayAgent }
-})
+$el.BtnDoneRetryAdmin.add_Click({ Run-AdminSetupStep })
+$el.BtnErrorRetry.add_Click({ if ($script:errorRetry) { & $script:errorRetry } })
+
+function Open-TrayAgent {
+    $problem = ''
+    if (-not (Test-Path $TrayAgent)) { $problem = 'DdsTrayAgent.exe is missing. Reinstall the DDS MSI.' }
+    else {
+        try { Start-Process $TrayAgent } catch { $problem = "The tray agent did not start: $($_.Exception.Message)" }
+    }
+    if ($problem) { [Windows.MessageBox]::Show($window, $problem, 'DDS Console', 'OK', 'Warning') | Out-Null }
+}
+$el.BtnDoneTray.add_Click({ Open-TrayAgent })
+$el.BtnJoinDoneTray.add_Click({ Open-TrayAgent })
 
 # ── Health page wire-up ───────────────────────────────────────────
-$el.BtnRefresh.add_Click({ Refresh-Health })
-$el.BtnTray.add_Click({ if (Test-Path $TrayAgent) { Start-Process $TrayAgent } })
-$el.BtnStartAll.add_Click({
-    foreach ($svc in @('DdsNode','DdsAuthBridge','DdsPolicyAgent')) {
-        try { Start-Service -Name $svc -ErrorAction Stop } catch { }
+function Set-DdsServices {
+    # Starts or stops all three services. Returns one sentence per failure.
+    param([ValidateSet('start','stop')][string]$Change)
+    $names = @('DdsNode','DdsAuthBridge','DdsPolicyAgent')
+    if ($Change -eq 'stop') { [Array]::Reverse($names) }
+    foreach ($svc in $names) {
+        try {
+            if ($Change -eq 'start') { Start-Service -Name $svc -ErrorAction Stop }
+            else                     { Stop-Service -Name $svc -Force -ErrorAction Stop }
+        } catch {
+            "$svc did not ${Change}: $($_.Exception.Message)"
+        }
     }
+}
+
+function Set-DdsServicesFromUi {
+    param([string]$Change)
+    $problems = @(Set-DdsServices -Change $Change)
     Refresh-Health
-})
-$el.BtnStopAll.add_Click({
-    foreach ($svc in @('DdsPolicyAgent','DdsAuthBridge','DdsNode')) {
-        try { Stop-Service -Name $svc -Force -ErrorAction Stop } catch { }
+    $el.TbHealthMsg.Foreground = ConvertTo-Brush '#D13438'
+    $el.TbHealthMsg.Text = if ($problems.Count -eq 0) { '' } else {
+        ($problems -join ' ') + " Why: see $NodeLog for DdsNode, the 'authbridge.log' tab below for DdsAuthBridge, and Event Viewer > Windows Logs > Application for DdsPolicyAgent."
     }
-    Refresh-Health
+}
+
+$el.BtnRefresh.add_Click({ Refresh-Health -Now })
+$el.BtnTray.add_Click({ Open-TrayAgent })
+$el.BtnStartAll.add_Click({ Set-DdsServicesFromUi 'start' })
+$el.BtnStopAll.add_Click({ Set-DdsServicesFromUi 'stop' })
+$el.BtnHealthSaveBundle.add_Click({ Run-NewDomainSaveBundle })
+$el.BtnVerifyReplication.add_Click({
+    if (-not (Test-Path $VerifyScript)) {
+        Set-BundleStatus "Verify-DdsReplication.ps1 is missing. Reinstall the DDS MSI." '#D13438'
+        return
+    }
+    Start-PayloadWindow -Template @'
+& '__SCRIPT__' -InstallRoot '__INSTALL__' -DataRoot '__DATA__'
+Write-Host ''
+Read-Host 'Press Enter to close'
+'@ -Values @{ SCRIPT = $VerifyScript; INSTALL = $InstallRoot; DATA = $DataRoot } | Out-Null
 })
 
 # ── Users & Policy page ───────────────────────────────────────────
 $script:pubGrantCmd       = ''
 $script:pubNodeUrn        = ''
 $script:policyUsersLoaded = $false
-$script:pubInitTried      = $false
+$script:pubInitDone       = $false
 
 function Get-ComboText {
     param($Cb)
@@ -2271,12 +2629,12 @@ function Invoke-DdsCli {
     param([string[]]$DdsArgs)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName  = $DdsBin
-    $psi.Arguments = (($DdsArgs | ForEach-Object {
-        if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
-    }) -join ' ')
+    $psi.Arguments = Join-ProcessArguments $DdsArgs
     $psi.UseShellExecute        = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError  = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding  = [Text.Encoding]::UTF8
     $psi.CreateNoWindow         = $true
     $p = [System.Diagnostics.Process]::Start($psi)
     # Drain stdout asynchronously while reading stderr, so a child that fills
@@ -2289,10 +2647,10 @@ function Invoke-DdsCli {
 }
 
 function Refresh-PublisherStatus {
-    $amber  = [Windows.Media.BrushConverter]::new().ConvertFromString('#FFF4CE')
-    $amberB = [Windows.Media.BrushConverter]::new().ConvertFromString('#E0C36B')
-    $green  = [Windows.Media.BrushConverter]::new().ConvertFromString('#DFF6DD')
-    $greenB = [Windows.Media.BrushConverter]::new().ConvertFromString('#6BB700')
+    $amber  = ConvertTo-Brush '#FFF4CE'
+    $amberB = ConvertTo-Brush '#E0C36B'
+    $green  = ConvertTo-Brush '#DFF6DD'
+    $greenB = ConvertTo-Brush '#6BB700'
     try {
         $body = Invoke-DdsNodeGet -Path '/v1/policy/publisher-status?platform=windows'
         $st = $body | ConvertFrom-Json
@@ -2304,8 +2662,7 @@ function Refresh-PublisherStatus {
         if ($props -notcontains 'can_publish') {
             $el.PubBanner.Background  = $amber
             $el.PubBanner.BorderBrush = $amberB
-            $why = if ($props -contains 'error') { [string]$st.error } else { 'unexpected response' }
-            $el.TbPubStatus.Text = "Could not read publish authorization ($why). This console may not be running as a DDS admin; publishing is unavailable until it is."
+            $el.TbPubStatus.Text = "Could not check whether this machine may publish policy. $(ConvertTo-FriendlyDdsError $body)"
             $el.BtnPubCopyGrant.Visibility = 'Collapsed'
             $el.BtnPubAuthorize.Visibility = 'Collapsed'
             return
@@ -2324,9 +2681,14 @@ function Refresh-PublisherStatus {
             $script:pubGrantCmd = [string]$st.grant_command
             # One-time: publish this node's identity so a future admin
             # approval can bind to it (admin_vouch needs a live attestation).
-            if (-not $script:pubInitTried) {
-                $script:pubInitTried = $true
-                try { $null = Invoke-DdsCli @('--node-url', $NodeUrl, 'policy', 'publisher-init') } catch { }
+            if (-not $script:pubInitDone) {
+                $problem = ''
+                try {
+                    $init = Invoke-DdsCli @('--node-url', $NodeUrl, 'policy', 'publisher-init')
+                    if ($init.ExitCode -ne 0) { $problem = "$($init.Err)$($init.Out)".Trim() }
+                } catch { $problem = $_.Exception.Message }
+                $script:pubInitDone = -not $problem
+                if ($problem) { Append-Log $el.TbPolicyLog "[authorize] This machine is not known to the domain yet, so it cannot be authorized. $problem Click 'Re-check' to try again." }
             }
             $el.TbPubStatus.Text = "This machine is not yet authorized to publish policy to the domain. If the DDS admin key is on THIS PC, click 'Authorize this machine' and touch it (one-time). Otherwise, copy this machine's ID and have an admin authorize it from their PC."
             $el.BtnPubCopyGrant.Visibility = 'Visible'
@@ -2335,36 +2697,63 @@ function Refresh-PublisherStatus {
     } catch {
         $el.PubBanner.Background  = $amber
         $el.PubBanner.BorderBrush = $amberB
-        $el.TbPubStatus.Text = "Could not reach the DDS node to check publish authorization. Is the DdsNode service running?  ($($_.Exception.Message))"
+        $el.TbPubStatus.Text = "Could not check whether this machine may publish policy. Is the DdsNode service running?  ($($_.Exception.Message))"
         $el.BtnPubCopyGrant.Visibility = 'Collapsed'
         $el.BtnPubAuthorize.Visibility = 'Collapsed'
     }
 }
 
+$script:userNames   = @{}   # subject URN -> display name, for messages
+$script:deviceNames = @{}   # device URN  -> host name
+
 function Load-EnrolledUsers {
     try {
-        # /v1/enrolled-users requires a device_urn query param; the node
-        # ignores its value for the list, so an empty one satisfies the
-        # extractor (omitting it returns a plaintext 400, not JSON).
-        $body = Invoke-DdsNodeGet -Path '/v1/enrolled-users?device_urn='
-        $data = $body | ConvertFrom-Json
-        $el.CbClaimSubject.Items.Clear()
-        $count = 0
-        if ($data -and $data.users) {
-            foreach ($u in $data.users) {
-                $suffix = if ($u.vouched) { '' } else { '  (not yet approved)' }
-                $item = New-Object Windows.Controls.ComboBoxItem
-                $item.Content = "$($u.display_name)  -  $($u.subject_urn)$suffix"
-                $item.Tag     = [pscustomobject]@{ Urn = [string]$u.subject_urn; Vouched = [bool]$u.vouched; Display = [string]$u.display_name }
-                [void]$el.CbClaimSubject.Items.Add($item)
-                $count++
-            }
-        }
-        Append-Log $el.TbPolicyLog "[users] loaded $count enrolled user(s)"
-        return $true
+        $list = ConvertFrom-DdsList -Json (Invoke-DdsNodeGet -Path '/v1/enrolled-users?device_urn=') -Name 'users' -IdField 'subject_urn'
     } catch {
-        Append-Log $el.TbPolicyLog "[users] could not load enrolled users: $($_.Exception.Message)"
+        $list = [pscustomobject]@{ Items = @(); Problem = "Is the DdsNode service running? ($($_.Exception.Message))" }
+    }
+    if ($list.Problem) {
+        Append-Log $el.TbPolicyLog "[users] The list of people could not be loaded. $($list.Problem)"
         return $false
+    }
+    $el.CbClaimSubject.Items.Clear()
+    foreach ($u in $list.Items) {
+        $suffix = if ($u.vouched) { '' } else { '  (not yet approved)' }
+        $item = New-Object Windows.Controls.ComboBoxItem
+        $item.Content = "$($u.display_name)  -  $($u.subject_urn)$suffix"
+        $item.Tag     = [pscustomobject]@{ Urn = [string]$u.subject_urn; Vouched = [bool]$u.vouched; Display = [string]$u.display_name }
+        [void]$el.CbClaimSubject.Items.Add($item)
+        $script:userNames[[string]$u.subject_urn] = [string]$u.display_name
+    }
+    Append-Log $el.TbPolicyLog "[users] loaded $($list.Items.Count) enrolled user(s)"
+    if ($list.LeftOut) { Append-Log $el.TbPolicyLog "[users] $($list.LeftOut)" }
+    return $true
+}
+
+function Load-Devices {
+    # Fills "Only a specific computer" and keeps the choice made before.
+    try {
+        $json = Invoke-DdsNodeGet -Path '/v1/devices'
+        $list = ConvertFrom-DdsList -Json $json -Name 'devices' -IdField 'device_urn'
+    } catch {
+        $list = [pscustomobject]@{ Items = @(); Problem = "Is the DdsNode service running? ($($_.Exception.Message))" }
+    }
+    if ($list.Problem) {
+        Append-Log $el.TbPolicyLog "[computers] The list of computers could not be loaded. $($list.Problem)"
+        return
+    }
+    if ($list.LeftOut) { Append-Log $el.TbPolicyLog "[computers] $($list.LeftOut)" }
+    foreach ($d in $list.Items) {
+        $script:deviceNames[[string](Get-DdsProp $d 'device_urn' '')] = [string](Get-DdsProp $d 'hostname' '(no name)')
+    }
+    $before = if ($el.CbAcctDevice.SelectedItem) { [string]$el.CbAcctDevice.SelectedItem.Tag } else { '' }
+    $el.CbAcctDevice.Items.Clear()
+    foreach ($choice in @(ConvertTo-DeviceChoices $json)) {
+        $item = New-Object Windows.Controls.ComboBoxItem
+        $item.Content = $choice.Label
+        $item.Tag     = $choice.Urn
+        [void]$el.CbAcctDevice.Items.Add($item)
+        if ($choice.Urn -eq $before) { $el.CbAcctDevice.SelectedItem = $item }
     }
 }
 
@@ -2375,45 +2764,28 @@ function Enter-PolicyPage {
     if (-not $script:policyUsersLoaded) {
         if (Load-EnrolledUsers) { $script:policyUsersLoaded = $true }
     }
+    Load-Devices
 }
 
-# Build a WindowsPolicyDocument JSON for a first-account claim.
-function New-ClaimPolicyJson {
-    param(
-        [string]$Username, [string]$Subject, [string]$FullName,
-        [string[]]$Groups, [string]$DeviceUrn, [bool]$PwNeverExpires
-    )
-    $acct = [ordered]@{
-        username          = $Username
-        action            = 'Create'
-        claim_subject_urn = $Subject
+# The version of a policy that is in force, as JSON; free text when the node
+# cannot be asked.
+function Get-CurrentPolicyJson {
+    param([string]$Platform, [string]$PolicyId)
+    try {
+        return (Invoke-DdsNodeGet -Path ("/v1/policy/current?platform={0}&policy_id={1}" -f $Platform, [Uri]::EscapeDataString($PolicyId)))
+    } catch {
+        return "The DDS service did not answer ($($_.Exception.Message)). Check that the DdsNode service is running, then try again."
     }
-    if ($FullName)                  { $acct.full_name = $FullName }
-    if ($Groups -and $Groups.Count) { $acct.groups = @($Groups) }
-    if ($PwNeverExpires)            { $acct.password_never_expires = $true }
-
-    $scope = [ordered]@{}
-    if ($DeviceUrn) { $scope.identity_urns = @($DeviceUrn) }
-
-    $doc = [ordered]@{
-        policy_id    = "windows/claim/$Username"
-        display_name = "New account: $Username"
-        version      = 1
-        scope        = $scope
-        settings     = @()
-        enforcement  = 'Enforce'
-        windows      = [ordered]@{ local_accounts = @($acct) }
-    }
-    return ($doc | ConvertTo-Json -Depth 12)
 }
 
 # Write the document to a temp file (UTF-8, no BOM — the CLI's JSON
-# parser does not skip a BOM) and publish via the `dds` CLI.
+# parser does not skip a BOM) and publish via the `dds` CLI. Returns $true
+# when it was published; the output box says what happened.
 function Publish-Policy {
-    param([string]$Platform, [string]$Json)
+    param([string]$Platform, [string]$Json, [switch]$AutoVersion)
     if (-not (Test-Path $DdsBin)) {
         Append-Log $el.TbPolicyLog "[publish] dds.exe not found at $DdsBin — reinstall the MSI."
-        return
+        return $false
     }
     $sub = switch ($Platform) {
         'windows' { 'publish-windows' }
@@ -2425,19 +2797,73 @@ function Publish-Policy {
     try {
         [System.IO.File]::WriteAllText($tmp, $Json, (New-Object System.Text.UTF8Encoding($false)))
         Append-Log $el.TbPolicyLog "[publish] $Platform policy..."
-        $r = Invoke-DdsCli @('--node-url', $NodeUrl, 'policy', $sub, '--from-file', $tmp)
+        $cliArgs = @('--node-url', $NodeUrl, 'policy', $sub, '--from-file', $tmp)
+        if ($AutoVersion) { $cliArgs += '--auto-version' }
+        $r = Invoke-DdsCli $cliArgs
         foreach ($line in ($r.Out -split "`r?`n")) { if ($line.Trim()) { Append-Log $el.TbPolicyLog $line } }
         foreach ($line in ($r.Err -split "`r?`n")) { if ($line.Trim()) { Append-Log $el.TbPolicyLog $line } }
         if ($r.ExitCode -eq 0) {
-            Append-Log $el.TbPolicyLog "[publish] OK — peers replicate within ~60 seconds."
+            Append-Log $el.TbPolicyLog "[publish] Done. Other nodes normally have it within about a minute."
             Refresh-PublisherStatus
-        } else {
-            Append-Log $el.TbPolicyLog "[publish] FAILED (exit $($r.ExitCode))"
+            return $true
         }
+        Append-Log $el.TbPolicyLog "[publish] NOT published. The reason is in the lines above."
+        return $false
     } catch {
-        Append-Log $el.TbPolicyLog "[publish] error: $($_.Exception.Message)"
+        Append-Log $el.TbPolicyLog "[publish] NOT published: $($_.Exception.Message)"
+        return $false
     } finally {
         if (Test-Path $tmp) { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }
+    }
+}
+
+function Publish-PastedPolicy {
+    param([string]$Platform, [string]$Json)
+    if (-not $Json.Trim()) { Append-Log $el.TbPolicyLog "[publish] nothing to publish (JSON is empty)"; return }
+    try { $doc = $Json | ConvertFrom-Json } catch { Append-Log $el.TbPolicyLog "[publish] invalid JSON: $($_.Exception.Message)"; return }
+    $policyId = [string](Get-DdsProp $doc 'policy_id' '')
+    if (-not $policyId) { Append-Log $el.TbPolicyLog "[publish] NOT published: the policy has no policy_id."; return }
+    $question = Get-StaleVersionQuestion -Json $Json -CurrentJson (Get-CurrentPolicyJson -Platform $Platform -PolicyId $policyId)
+    if ($question) {
+        if ([Windows.MessageBox]::Show($window, $question, 'Publish policy', 'YesNo', 'Question') -ne 'Yes') {
+            Append-Log $el.TbPolicyLog "[publish] Cancelled. Nothing was published."
+            return
+        }
+    }
+    [void](Publish-Policy -Platform $Platform -Json $Json -AutoVersion:([bool]$question))
+}
+
+function Publish-ClaimAccount {
+    # Step 5. The inputs were validated by the caller. One policy per
+    # username, so publishing for a second computer extends the first one.
+    param([string]$User, [string]$Subject, [string]$FullName, [string[]]$Groups, [string]$DeviceUrn, [bool]$PwNeverExpires)
+    $current = Get-CurrentPolicyJson -Platform 'windows' -PolicyId "windows/claim/$User"
+    $plan = Resolve-ClaimPublish -Username $User -Subject $Subject -DeviceUrn $DeviceUrn -CurrentJson $current `
+        -Groups $Groups -FullName $FullName -PwNeverExpires $PwNeverExpires
+    if ($plan.Action -eq 'Unknown') { Append-Log $el.TbPolicyLog "[account] $($plan.Message)"; return }
+    if ($plan.Action -eq 'Conflict') {
+        $owner = if ($script:userNames[$plan.OwnerUrn]) { $script:userNames[$plan.OwnerUrn] } else { $plan.OwnerUrn }
+        $where = Format-ClaimReach -AllComputers $plan.OwnerEverywhere -DeviceUrns $plan.OwnerDevices -Names $script:deviceNames
+        $on    = if ($where) { " on $where" } else { '' }
+        Append-Log $el.TbPolicyLog "[account] Not published. The account name '$User' is already assigned to $owner$on. Choose another username or edit that policy."
+        return
+    }
+    $reach = Format-ClaimReach -AllComputers $plan.AllComputers -DeviceUrns $plan.DeviceUrns -Names $script:deviceNames `
+        -Tags $plan.Tags -OrgUnits $plan.OrgUnits
+    if ($plan.Changes) {
+        $ask = "The account '$User' already exists in the domain with other settings (groups: $($plan.CurrentGroups -join ', ')). The new settings (groups: $($Groups -join ', ')) will apply to: $reach. Continue?"
+        if ([Windows.MessageBox]::Show($window, $ask, 'Create the account', 'YesNo', 'Warning') -ne 'Yes') {
+            Append-Log $el.TbPolicyLog "[account] Cancelled. Nothing was published."
+            return
+        }
+    }
+    $json = New-ClaimPolicyJson -Username $User -Subject $Subject -FullName $FullName -Groups $Groups `
+        -PwNeverExpires $PwNeverExpires -Scope $plan.Scope -Version $plan.Version
+    Append-Log $el.TbPolicyLog "[account] publishing the account '$User' for $Subject..."
+    if (Publish-Policy -Platform 'windows' -Json $json) {
+        Append-Log $el.TbPolicyLog "[account] '$User' now applies to: $reach (policy version $($plan.Version)). The account is created there within about two minutes. After that the person can sign in with their security key."
+    } else {
+        Append-Log $el.TbPolicyLog "[account] Nothing was changed. If someone else changed this account at the same moment, click Publish again."
     }
 }
 
@@ -2513,6 +2939,7 @@ $script:npTimer = $null
 $script:npLog   = ''
 $script:npPos   = 0
 $script:npUrn   = ''
+$script:npReason = ''
 
 function Start-EnrollNewPerson {
     if ($script:npProc -and -not $script:npProc.HasExited) {
@@ -2533,18 +2960,15 @@ function Start-EnrollNewPerson {
         $el.TbEnrollNpStatus.Text = "Enter the person's full name first (it becomes the DDS user's name)."
         return
     }
-    # Strip double-quotes AND backslashes: the name is placed inside a
-    # quoted CLI arg, and a trailing backslash would escape the closing
-    # quote (CommandLineToArgvW). Real names contain neither.
-    $fullClean = ($full -replace '["\\]','')
     $script:npUrn = ''
+    $script:npReason = ''
     $script:npLog = Join-Path $env:TEMP ("dds-newperson-{0:yyyyMMdd-HHmmss-fff}.log" -f (Get-Date))
     $script:npPos = 0
     $el.TbEnrollNpStatus.Text = "Ask $full to plug in THEIR security key and touch it when the Windows prompt appears..."
     Append-Log $el.TbPolicyLog "[enroll] registering new person '$full' (username $user) -- waiting for their key touch..."
-    $argLine = "--new-user --label `"$user`" --display-name `"$fullClean`""
     try {
-        $script:npProc = Start-Process -FilePath $EnrollUserBin -ArgumentList $argLine `
+        $script:npProc = Start-Process -FilePath $EnrollUserBin `
+            -ArgumentList (Join-ProcessArguments @('--new-user', '--label', $user, '--display-name', $full)) `
             -RedirectStandardOutput $script:npLog -NoNewWindow -PassThru
         # Retain the process handle while the child is alive so $npProc.ExitCode
         # is readable after exit -- a redirected Start-Process -PassThru object
@@ -2566,25 +2990,20 @@ function Start-EnrollNewPerson {
 # exit branch can drain ONE more time after the process has exited (see the
 # race note there).
 function Read-NpLog {
-    if (-not ($script:npLog -and (Test-Path $script:npLog))) { return }
-    try {
-        $fs = [IO.File]::Open($script:npLog, 'Open', 'Read', 'ReadWrite')
-        try {
-            $fs.Seek($script:npPos, 'Begin') | Out-Null
-            $sr = New-Object IO.StreamReader($fs)
-            while ($null -ne ($line = $sr.ReadLine())) {
-                $script:npPos = $fs.Position
-                if (-not $line.Trim()) { continue }
-                try { $obj = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-                switch ($obj.phase) {
-                    'touch1_prompt' { $el.TbEnrollNpStatus.Text = "Touch the security key now..." }
-                    'key_made'      { $el.TbEnrollNpStatus.Text = "Key registered; posting to dds-node..." }
-                    'enroll_posted' { $script:npUrn = [string]$obj.urn; Append-Log $el.TbPolicyLog "[enroll] enrolled: $($obj.urn)" }
-                    'error'         { Append-Log $el.TbPolicyLog "[enroll] error: $($obj.message)" }
-                }
+    param([switch]$Final)
+    $new = Read-NdjsonLog -Path $script:npLog -Position $script:npPos -Final:$Final
+    $script:npPos = $new.Position
+    foreach ($obj in $new.Events) {
+        switch (Get-DdsProp $obj 'phase' '') {
+            'touch1_prompt' { $el.TbEnrollNpStatus.Text = "Touch the security key now..." }
+            'key_made'      { $el.TbEnrollNpStatus.Text = "Key registered; sending it to DDS..." }
+            'enroll_posted' { $script:npUrn = [string](Get-DdsProp $obj 'urn' ''); Append-Log $el.TbPolicyLog "[enroll] enrolled: $script:npUrn" }
+            'error'         {
+                $script:npReason = ConvertTo-FriendlyDdsError (Get-DdsProp $obj 'message' '')
+                Append-Log $el.TbPolicyLog "[enroll] error: $script:npReason"
             }
-        } finally { $fs.Close() }
-    } catch { }
+        }
+    }
 }
 
 function Tick-EnrollNewPerson {
@@ -2600,7 +3019,7 @@ function Tick-EnrollNewPerson {
         # registration misreported as "did not complete". HasExited guarantees
         # stdout is flushed and closed, so one final drain captures the last line
         # before we judge the outcome.
-        Read-NpLog
+        Read-NpLog -Final
         $script:npTimer.Stop(); $script:npTimer = $null
         $el.BtnEnrollNewPerson.IsEnabled = $true
         # Success is signalled by the terminal 'enroll_posted' line captured
@@ -2617,9 +3036,7 @@ function Tick-EnrollNewPerson {
             Load-EnrolledUsers | Out-Null
             Update-AccountSteps
         } else {
-            $code = $script:npProc.ExitCode
-            $suffix = if ($null -ne $code) { " (exit $code)" } else { "" }
-            $el.TbEnrollNpStatus.Text = "Registration did not complete$suffix. See the Output box."
+            $el.TbEnrollNpStatus.Text = Get-HelperFailureText -What 'The registration was not completed.' -ExitCode $script:npProc.ExitCode -Reason $script:npReason
         }
         Update-AccountSteps   # re-enable the combo/Register/steps now that the ceremony finished
         if ($script:npLog -and (Test-Path $script:npLog)) { Remove-Item -Force -ErrorAction SilentlyContinue $script:npLog }
@@ -2632,6 +3049,7 @@ $script:authTimer = $null
 $script:authLog   = ''
 $script:authPos   = 0
 $script:authOk    = $false
+$script:authReason = ''
 
 function Start-AuthorizeMachine {
     if ($script:authProc -and -not $script:authProc.HasExited) { return }
@@ -2644,15 +3062,17 @@ function Start-AuthorizeMachine {
         if (-not $script:pubNodeUrn) { $el.TbPubStatus.Text = "Machine ID not known yet -- click Re-check, then try again."; return }
     }
     $urn = $script:pubNodeUrn
+    if (-not (Test-DdsIdSafe $urn)) { $el.TbPubStatus.Text = Get-UnsafeIdText; return }
     $purpose = 'dds:policy-publisher-windows'
     $script:authLog = Join-Path $env:TEMP ("dds-authorize-{0:yyyyMMdd-HHmmss-fff}.log" -f (Get-Date))
     $script:authPos = 0
     $script:authOk  = $false
+    $script:authReason = ''
     $el.TbPubStatus.Text = "Touch your admin security key when the Windows prompt appears to authorize this machine..."
     Append-Log $el.TbPolicyLog "[authorize] vouching this machine for $purpose -- waiting for admin key touch..."
-    $argLine = "--vouch --subject-urn `"$urn`" --purpose `"$purpose`""
     try {
-        $script:authProc = Start-Process -FilePath $EnrollUserBin -ArgumentList $argLine `
+        $script:authProc = Start-Process -FilePath $EnrollUserBin `
+            -ArgumentList (Join-ProcessArguments @('--vouch', '--subject-urn', $urn, '--purpose', $purpose)) `
             -RedirectStandardOutput $script:authLog -NoNewWindow -PassThru
         # Retain the process handle while the child is alive so $authProc.ExitCode
         # is readable after exit -- a redirected Start-Process -PassThru object
@@ -2673,25 +3093,20 @@ function Start-AuthorizeMachine {
 # into UI/status state. Factored out so the exit branch can drain ONE more
 # time after the process has exited (see the race note in Tick-AuthorizeMachine).
 function Read-AuthLog {
-    if (-not ($script:authLog -and (Test-Path $script:authLog))) { return }
-    try {
-        $fs = [IO.File]::Open($script:authLog, 'Open', 'Read', 'ReadWrite')
-        try {
-            $fs.Seek($script:authPos, 'Begin') | Out-Null
-            $sr = New-Object IO.StreamReader($fs)
-            while ($null -ne ($line = $sr.ReadLine())) {
-                $script:authPos = $fs.Position
-                if (-not $line.Trim()) { continue }
-                try { $obj = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-                switch ($obj.phase) {
-                    'touch_prompt' { $el.TbPubStatus.Text = "Touch your admin security key now..." }
-                    'asserted'     { $el.TbPubStatus.Text = "Admin key verified; submitting authorization..." }
-                    'vouched'      { $script:authOk = $true; Append-Log $el.TbPolicyLog "[authorize] vouched by $($obj.admin_urn)" }
-                    'error'        { Append-Log $el.TbPolicyLog "[authorize] error: $($obj.message)"; $el.TbPubStatus.Text = "Authorization failed: $($obj.message)" }
-                }
+    param([switch]$Final)
+    $new = Read-NdjsonLog -Path $script:authLog -Position $script:authPos -Final:$Final
+    $script:authPos = $new.Position
+    foreach ($obj in $new.Events) {
+        switch (Get-DdsProp $obj 'phase' '') {
+            'touch_prompt' { $el.TbPubStatus.Text = "Touch your admin security key now..." }
+            'asserted'     { $el.TbPubStatus.Text = "Admin key verified; submitting authorization..." }
+            'vouched'      { $script:authOk = $true; Append-Log $el.TbPolicyLog "[authorize] vouched by $(Get-DdsProp $obj 'admin_urn' '')" }
+            'error'        {
+                $script:authReason = ConvertTo-FriendlyDdsError (Get-DdsProp $obj 'message' '')
+                Append-Log $el.TbPolicyLog "[authorize] error: $script:authReason"
             }
-        } finally { $fs.Close() }
-    } catch { }
+        }
+    }
 }
 
 function Tick-AuthorizeMachine {
@@ -2704,7 +3119,7 @@ function Tick-AuthorizeMachine {
         # vouch misreported as "did not complete". HasExited guarantees stdout is
         # flushed and closed, so one final drain captures the last line before we
         # judge the outcome.
-        Read-AuthLog
+        Read-AuthLog -Final
         $script:authTimer.Stop(); $script:authTimer = $null
         $el.BtnPubAuthorize.IsEnabled = $true
         # Success is signalled by the terminal 'vouched' line captured above
@@ -2713,10 +3128,8 @@ function Tick-AuthorizeMachine {
         if ($script:authOk) {
             Append-Log $el.TbPolicyLog "[authorize] DONE -- this machine can now publish policy."
             Refresh-PublisherStatus
-        } elseif (-not ($el.TbPubStatus.Text -match 'failed')) {
-            $code = $script:authProc.ExitCode
-            $suffix = if ($null -ne $code) { " (exit $code)" } else { "" }
-            $el.TbPubStatus.Text = "Authorization did not complete$suffix. See the Output box."
+        } else {
+            $el.TbPubStatus.Text = Get-HelperFailureText -What 'The authorization was not completed.' -ExitCode $script:authProc.ExitCode -Reason $script:authReason
         }
         if ($script:authLog -and (Test-Path $script:authLog)) { Remove-Item -Force -ErrorAction SilentlyContinue $script:authLog }
     }
@@ -2732,6 +3145,7 @@ $script:apTimer     = $null
 $script:apLog       = ''
 $script:apPos       = 0
 $script:apOk        = $false
+$script:apReason    = ''
 $script:apVouchJti  = ''   # jti of the approval vouch (for peer replication-confirm)
 $script:apSubject   = ''   # subject URN captured at approve LAUNCH (bind success to this)
 $script:approvedUrn = ''   # URN approved (or known-approved) for the current subject
@@ -2756,25 +3170,24 @@ function Update-AccountSteps {
 }
 
 function Read-ApLog {
-    if (-not ($script:apLog -and (Test-Path $script:apLog))) { return }
-    try {
-        $fs = [IO.File]::Open($script:apLog, 'Open', 'Read', 'ReadWrite')
-        try {
-            $fs.Seek($script:apPos, 'Begin') | Out-Null
-            $sr = New-Object IO.StreamReader($fs)
-            while ($null -ne ($line = $sr.ReadLine())) {
-                $script:apPos = $fs.Position
-                if (-not $line.Trim()) { continue }
-                try { $obj = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-                switch ($obj.phase) {
-                    'touch_prompt' { $el.TbApproveNpStatus.Text = "Touch the ADMIN security key now..." }
-                    'asserted'     { $el.TbApproveNpStatus.Text = "Admin key verified; submitting approval..." }
-                    'vouched'      { $script:apOk = $true; $script:apVouchJti = [string]$obj.jti; Append-Log $el.TbPolicyLog "[approve] approved by $($obj.admin_urn)" }
-                    'error'        { Append-Log $el.TbPolicyLog "[approve] error: $($obj.message)"; $el.TbApproveNpStatus.Text = "Approval failed: $($obj.message)" }
-                }
+    param([switch]$Final)
+    $new = Read-NdjsonLog -Path $script:apLog -Position $script:apPos -Final:$Final
+    $script:apPos = $new.Position
+    foreach ($obj in $new.Events) {
+        switch (Get-DdsProp $obj 'phase' '') {
+            'touch_prompt' { $el.TbApproveNpStatus.Text = "Touch the ADMIN security key now..." }
+            'asserted'     { $el.TbApproveNpStatus.Text = "Admin key verified; submitting approval..." }
+            'vouched'      {
+                $script:apOk = $true
+                $script:apVouchJti = [string](Get-DdsProp $obj 'jti' '')
+                Append-Log $el.TbPolicyLog "[approve] approved by $(Get-DdsProp $obj 'admin_urn' '')"
             }
-        } finally { $fs.Close() }
-    } catch { }
+            'error'        {
+                $script:apReason = ConvertTo-FriendlyDdsError (Get-DdsProp $obj 'message' '')
+                Append-Log $el.TbPolicyLog "[approve] error: $script:apReason"
+            }
+        }
+    }
 }
 
 function Start-ApproveNewPerson {
@@ -2788,16 +3201,18 @@ function Start-ApproveNewPerson {
         $el.TbApproveNpStatus.Text = "Register the person's key first (step 2), or pick an enrolled person, so there is someone to approve."
         return
     }
+    if (-not (Test-DdsIdSafe $subj)) { $el.TbApproveNpStatus.Text = Get-UnsafeIdText; return }
     $script:apSubject = $subj   # bind the eventual approval to THIS subject, not the live box
     $purpose = 'dds:session'
     $script:apLog = Join-Path $env:TEMP ("dds-approve-{0:yyyyMMdd-HHmmss-fff}.log" -f (Get-Date))
     $script:apPos = 0
     $script:apOk  = $false
+    $script:apReason = ''
     $el.TbApproveNpStatus.Text = "Touch the ADMIN security key when the Windows prompt appears to approve this person..."
     Append-Log $el.TbPolicyLog "[approve] admin-vouching $subj ($purpose) -- waiting for admin key touch..."
-    $argLine = "--vouch --subject-urn `"$subj`" --purpose `"$purpose`""
     try {
-        $script:apProc = Start-Process -FilePath $EnrollUserBin -ArgumentList $argLine `
+        $script:apProc = Start-Process -FilePath $EnrollUserBin `
+            -ArgumentList (Join-ProcessArguments @('--vouch', '--subject-urn', $subj, '--purpose', $purpose)) `
             -RedirectStandardOutput $script:apLog -NoNewWindow -PassThru
         # Retain the process handle while the child is alive so $apProc.ExitCode
         # is readable after exit (redirected Start-Process -PassThru drops it on
@@ -2819,7 +3234,7 @@ function Tick-ApproveNewPerson {
     if ($script:apTimer -and $script:apProc -and $script:apProc.HasExited) {
         # Final drain after exit: the helper flushes the terminal 'vouched' line
         # then exits back-to-back. Gate on the drained flag, not ExitCode.
-        Read-ApLog
+        Read-ApLog -Final
         $script:apTimer.Stop(); $script:apTimer = $null
         if ($script:apOk) {
             # Bind to the subject captured at LAUNCH (inputs were locked against
@@ -2831,18 +3246,16 @@ function Tick-ApproveNewPerson {
             # before telling the operator it's done (bulletproofing: the
             # approval must reach the machine the person will sign in on).
             if ($script:apVouchJti) {
-                $el.TbApproveNpStatus.Text = "Approved. Confirming replication to peers..."
+                $el.TbApproveNpStatus.Text = "Approved. Checking that other nodes have it..."
                 $conf = Confirm-Replication -Jtis @($script:apVouchJti)
                 Append-Log $el.TbPolicyLog "[approve] $($conf.Message)"
-                $el.TbApproveNpStatus.Text = if ($u) { "Approved ($($conf.Message)). Now do step 5: 'Publish -- create this account'." } else { "Approved ($($conf.Message)). Enter a Windows username in step 1, then do step 5 (Create)." }
+                $el.TbApproveNpStatus.Text = if ($u) { "Approved. $($conf.Message) Now do step 5: 'Publish -- create this account'." } else { "Approved. $($conf.Message) Enter a Windows username in step 1, then do step 5 (Create)." }
             } else {
                 $el.TbApproveNpStatus.Text = if ($u) { "Approved. Now do step 5: 'Publish -- create this account'." } else { "Approved. Enter a Windows username in step 1, then do step 5 (Create)." }
             }
             Load-EnrolledUsers | Out-Null
-        } elseif (-not ($el.TbApproveNpStatus.Text -match 'failed')) {
-            $code = $script:apProc.ExitCode
-            $suffix = if ($null -ne $code) { " (exit $code)" } else { "" }
-            $el.TbApproveNpStatus.Text = "Approval did not complete$suffix. See the Output box."
+        } else {
+            $el.TbApproveNpStatus.Text = Get-HelperFailureText -What 'The approval was not completed.' -ExitCode $script:apProc.ExitCode -Reason $script:apReason
         }
         Update-AccountSteps
         if ($script:apLog -and (Test-Path $script:apLog)) { Remove-Item -Force -ErrorAction SilentlyContinue $script:apLog }
@@ -2862,7 +3275,27 @@ $script:mgTimer   = $null
 $script:mgLog     = ''
 $script:mgPos     = 0
 $script:mgResult  = $null # parsed 'revoked'/'vouched' body from the ceremony
+$script:mgReason  = ''    # why the ceremony failed, as shown to the person
 $script:mgFlow    = ''    # journal flow name of the in-flight ceremony
+$script:mgLabel   = ''    # the name the in-flight ceremony is about
+$script:mgSentinelMade = $false  # this window opened admin setup for a request
+
+# The node asks for this file before it registers an administrator, so that
+# only somebody who may write its data folder can start that.
+function Open-AdminRequest {
+    $sentinel = Join-Path $NodeData '.bootstrap'
+    $script:mgSentinelMade = $false
+    if (Test-Path $sentinel) { return }
+    New-Item -ItemType File -Path $sentinel -ErrorAction Stop | Out-Null
+    $script:mgSentinelMade = $true
+}
+
+# After a request that did not happen: leave admin setup as it was found.
+function Close-AdminRequest {
+    if (-not $script:mgSentinelMade) { return }
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $NodeData '.bootstrap')
+    $script:mgSentinelMade = $false
+}
 
 function Enter-ManagePage {
     Resume-PendingLifecycleJournals
@@ -2878,7 +3311,7 @@ function Enter-ManagePage {
 # have completed so they can verify (re-running it is safe — offboard is
 # idempotent, re-approve is a no-op).
 function Resume-PendingLifecycleJournals {
-    foreach ($flow in @('offboard','make-admin','remove-admin')) {
+    foreach ($flow in @('offboard','make-admin','remove-admin','request-admin','renew-admin')) {
         $j = Read-Journal -Flow $flow
         if (-not $j) { continue }
         if ($j.status -eq 'published' -and $j.jtis) {
@@ -2888,6 +3321,9 @@ function Resume-PendingLifecycleJournals {
             $conf = Confirm-Replication -Jtis @($j.jtis) -Retries 1
             $el.TbMgReplStatus.Text = "Recovered '$flow': $($conf.Message)"
             Append-Log $el.TbMgLog "[resume] $($conf.Message)"
+            Clear-Journal -Flow $flow
+        } elseif ($j.status -eq 'started' -and $flow -eq 'renew-admin') {
+            Append-Log $el.TbMgLog "[resume] a renewal of administrator rights was interrupted. Click 'Renew my admin rights' again (it's safe to repeat)."
             Clear-Journal -Flow $flow
         } elseif ($j.status -eq 'started') {
             Append-Log $el.TbMgLog "[resume] a previous '$flow' for '$($j.label)' was interrupted before it finished. Verify the person's status below and re-run if needed (it's safe to repeat)."
@@ -2904,41 +3340,42 @@ function Get-SelectedMgAdmin { if ($el.LbMgAdmins.SelectedIndex -ge 0 -and $el.L
 function Load-ManageUsers {
     try {
         $inc = if ($el.CbMgShowRevoked.IsChecked) { '1' } else { '0' }
-        $body = Invoke-DdsNodeGet -Path ("/v1/enrolled-users?device_urn=&include_revoked={0}" -f $inc)
-        $data = $body | ConvertFrom-Json
+        $list = ConvertFrom-DdsList -Name 'users' -IdField 'subject_urn' -Json (Invoke-DdsNodeGet -Path ("/v1/enrolled-users?device_urn=&include_revoked={0}" -f $inc))
         $script:mgUsers = @()
         $el.LbMgUsers.Items.Clear()
-        if ($data -and $data.users) {
-            foreach ($u in $data.users) {
-                $status = if ($u.revoked) { 'REMOVED' } elseif ($u.vouched) { 'active' } else { 'pending approval' }
-                $script:mgUsers += $u
-                [void]$el.LbMgUsers.Items.Add(("[{0,-16}] {1}  {2}" -f $status, $u.display_name, $u.subject_urn))
-            }
+        foreach ($u in $list.Items) {
+            $status = if ($u.revoked) { 'REMOVED' } elseif ($u.vouched) { 'active' } else { 'pending approval' }
+            $script:mgUsers += $u
+            [void]$el.LbMgUsers.Items.Add(("[{0,-16}] {1}  {2}" -f $status, $u.display_name, $u.subject_urn))
         }
-        Append-Log $el.TbMgLog ("[people] loaded {0} user(s)" -f $script:mgUsers.Count)
+        if ($list.Problem) { Append-Log $el.TbMgLog "[people] The list of people could not be loaded. $($list.Problem)" }
+        else               { Append-Log $el.TbMgLog ("[people] loaded {0} user(s)" -f $script:mgUsers.Count) }
+        if ($list.LeftOut) { Append-Log $el.TbMgLog "[people] $($list.LeftOut)" }
     } catch {
-        Append-Log $el.TbMgLog "[people] load failed: $($_.Exception.Message)"
+        Append-Log $el.TbMgLog "[people] The list of people could not be loaded. Is the DdsNode service running? ($($_.Exception.Message))"
     }
     Update-ManageButtons
 }
 
 function Load-ManageAdmins {
     try {
-        $body = Invoke-DdsNodeGet -Path '/v1/admin/roots'
-        $data = $body | ConvertFrom-Json
+        $list = ConvertFrom-DdsList -Name 'roots' -IdField 'urn' -Json (Invoke-DdsNodeGet -Path '/v1/admin/roots')
         $script:mgAdmins = @()
         $el.LbMgAdmins.Items.Clear()
-        if ($data -and $data.roots) {
-            foreach ($r in $data.roots) {
-                $tag = if ($r.is_bootstrap) { 'founding admin' } else { 'admin' }
-                $nm  = if ($r.display_name) { $r.display_name } else { '(unnamed)' }
-                $script:mgAdmins += $r
-                [void]$el.LbMgAdmins.Items.Add(("[{0,-14}] {1}  {2}" -f $tag, $nm, $r.urn))
-            }
+        foreach ($r in $list.Items) {
+            $tag = if ($r.is_bootstrap) { 'founding admin' } else { 'admin' }
+            $nm  = if ($r.display_name) { $r.display_name } else { '(unnamed)' }
+            $script:mgAdmins += $r
+            [void]$el.LbMgAdmins.Items.Add(("[{0,-14}] {1}  {2}" -f $tag, $nm, $r.urn))
         }
-        Append-Log $el.TbMgLog ("[admins] loaded {0} administrator(s)" -f $script:mgAdmins.Count)
+        $note = Get-AdminsText -Roots $script:mgAdmins
+        $el.TbMgAdminNote.Text = $note.Text
+        $el.TbMgAdminNote.Foreground = ConvertTo-Brush $(if ($note.Soon) { '#B33A00' } else { '#555555' })
+        if ($list.Problem) { Append-Log $el.TbMgLog "[admins] The list of administrators could not be loaded. $($list.Problem)" }
+        else               { Append-Log $el.TbMgLog ("[admins] loaded {0} administrator(s)" -f $script:mgAdmins.Count) }
+        if ($list.LeftOut) { Append-Log $el.TbMgLog "[admins] $($list.LeftOut)" }
     } catch {
-        Append-Log $el.TbMgLog "[admins] load failed: $($_.Exception.Message)"
+        Append-Log $el.TbMgLog "[admins] The list of administrators could not be loaded. Is the DdsNode service running? ($($_.Exception.Message))"
     }
     Update-ManageButtons
 }
@@ -2948,12 +3385,10 @@ function Update-ManageButtons {
     $u = Get-SelectedMgUser
     $a = Get-SelectedMgAdmin
     if ($el.BtnMgOffboard)    { $el.BtnMgOffboard.IsEnabled    = (-not $busy) -and ($null -ne $u) -and (-not $u.revoked) }
-    # Promote is only meaningful for an approved (vouched) person who is
-    # not already an admin.
-    $uIsAdmin = $false
-    if ($u) { $uIsAdmin = @($script:mgAdmins | Where-Object { $_.urn -eq $u.subject_urn }).Count -gt 0 }
-    if ($el.BtnMgMakeAdmin)   { $el.BtnMgMakeAdmin.IsEnabled   = (-not $busy) -and ($null -ne $u) -and ($u.vouched) -and (-not $u.revoked) -and (-not $uIsAdmin) }
+    if ($el.BtnMgMakeAdmin)   { $el.BtnMgMakeAdmin.IsEnabled   = (-not $busy) -and (Test-CanMakeAdmin -Person $u -Admins $script:mgAdmins) }
     if ($el.BtnMgRemoveAdmin) { $el.BtnMgRemoveAdmin.IsEnabled = (-not $busy) -and ($null -ne $a) -and (-not $a.is_bootstrap) }
+    if ($el.BtnMgRequestAdmin)  { $el.BtnMgRequestAdmin.IsEnabled  = (-not $busy) }
+    if ($el.BtnMgRenewAdmin)    { $el.BtnMgRenewAdmin.IsEnabled    = (-not $busy) }
     if ($el.BtnMgRefreshUsers)  { $el.BtnMgRefreshUsers.IsEnabled  = (-not $busy) }
     if ($el.BtnMgRefreshAdmins) { $el.BtnMgRefreshAdmins.IsEnabled = (-not $busy) }
     if ($el.LbMgUsers)  { $el.LbMgUsers.IsEnabled  = (-not $busy) }
@@ -2963,15 +3398,22 @@ function Update-ManageButtons {
 # Run an admin ceremony (offboard = revoke-vouch, promote/remove admin =
 # vouch/revoke-vouch with purpose dds:admin) via dds-enroll-user.exe,
 # tail its NDJSON, then confirm replication of the resulting token(s).
-# $Kind: 'offboard' | 'make-admin' | 'remove-admin'
+# $Kind: 'offboard' | 'make-admin' | 'remove-admin' | 'request-admin' | 'renew-admin'
+# 'request-admin' has no subject: this PC makes a new ID, for $Label.
+# 'renew-admin' has none either: it is about the administrator of this PC.
 function Start-ManageCeremony {
     param([string]$Kind, [string]$SubjectUrn, [string]$Label)
     if ($script:mgProc -and -not $script:mgProc.HasExited) { return }
     if (-not (Test-Path $EnrollUserBin)) { Append-Log $el.TbMgLog "dds-enroll-user.exe not found -- reinstall the MSI."; return }
-    if (-not $SubjectUrn) { Append-Log $el.TbMgLog "no subject selected."; return }
+    if ($Kind -ne 'request-admin' -and $Kind -ne 'renew-admin') {
+        if (-not $SubjectUrn) { Append-Log $el.TbMgLog "no subject selected."; return }
+        if (-not (Test-DdsIdSafe $SubjectUrn)) { $el.TbMgReplStatus.Text = Get-UnsafeIdText; return }
+    }
 
     $script:mgFlow   = "$Kind"
+    $script:mgLabel  = $Label
     $script:mgResult = $null
+    $script:mgReason = ''
     $script:mgLog = Join-Path $env:TEMP ("dds-manage-{0:yyyyMMdd-HHmmss-fff}.log" -f (Get-Date))
     $script:mgPos = 0
 
@@ -2980,20 +3422,25 @@ function Start-ManageCeremony {
     Write-Journal -Flow $Kind -State @{ status='started'; kind=$Kind; subject_urn=$SubjectUrn; label=$Label }
 
     switch ($Kind) {
-        'offboard'     { $argLine = "--revoke-vouch --subject-urn `"$SubjectUrn`"" ; $verb = 'Removing access for' }
-        'make-admin'   { $argLine = "--vouch --subject-urn `"$SubjectUrn`" --purpose `"dds:admin`"" ; $verb = 'Granting admin to' }
-        'remove-admin' { $argLine = "--revoke-vouch --subject-urn `"$SubjectUrn`" --purpose `"dds:admin`"" ; $verb = 'Removing admin from' }
+        'offboard'     { $ceremony = @('--revoke-vouch', '--subject-urn', $SubjectUrn); $verb = 'Removing access for' }
+        'make-admin'   { $ceremony = @('--vouch', '--subject-urn', $SubjectUrn, '--purpose', 'dds:admin'); $verb = 'Granting admin to' }
+        'remove-admin' { $ceremony = @('--revoke-vouch', '--subject-urn', $SubjectUrn, '--purpose', 'dds:admin'); $verb = 'Removing admin from' }
+        'request-admin' { $ceremony = @('--admin-request', '--label', $Label); $verb = 'Registering' }
+        'renew-admin'  { $ceremony = @('--admin-renew'); $verb = 'Renewing the administrator of this PC' }
         default        { Append-Log $el.TbMgLog "unknown ceremony '$Kind'"; return }
     }
-    $el.TbMgReplStatus.Text = "$verb $Label -- touch the ADMIN security key when the Windows prompt appears..."
-    Append-Log $el.TbMgLog "[$Kind] $verb $Label ($SubjectUrn) -- waiting for admin key touch..."
+    $whose = if ($Kind -eq 'request-admin') { "the new admin's" } else { 'the ADMIN' }
+    if ($Kind -eq 'renew-admin') { $whose = 'your own admin' }
+    $el.TbMgReplStatus.Text = "$verb $Label -- touch $whose security key when the Windows prompt appears..."
+    Append-Log $el.TbMgLog "[$Kind] $verb $Label $SubjectUrn -- waiting for a key touch..."
     try {
-        $script:mgProc = Start-Process -FilePath $EnrollUserBin -ArgumentList $argLine `
+        $script:mgProc = Start-Process -FilePath $EnrollUserBin -ArgumentList (Join-ProcessArguments $ceremony) `
             -RedirectStandardOutput $script:mgLog -NoNewWindow -PassThru
         try { $null = $script:mgProc.Handle } catch { }  # PS 5.1 ExitCode quirk
     } catch {
         Append-Log $el.TbMgLog "[$Kind] could not start: $($_.Exception.Message)"
         Clear-Journal -Flow $Kind
+        if ($Kind -eq 'request-admin') { Close-AdminRequest }
         return
     }
     Update-ManageButtons
@@ -3004,36 +3451,34 @@ function Start-ManageCeremony {
 }
 
 function Read-MgLog {
-    if (-not ($script:mgLog -and (Test-Path $script:mgLog))) { return }
-    try {
-        $fs = [IO.File]::Open($script:mgLog, 'Open', 'Read', 'ReadWrite')
-        try {
-            $fs.Seek($script:mgPos, 'Begin') | Out-Null
-            $sr = New-Object IO.StreamReader($fs)
-            while ($null -ne ($line = $sr.ReadLine())) {
-                $script:mgPos = $fs.Position
-                if (-not $line.Trim()) { continue }
-                try { $obj = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-                switch ($obj.phase) {
-                    'touch_prompt' { $el.TbMgReplStatus.Text = "Touch the ADMIN security key now..." }
-                    'asserted'     { $el.TbMgReplStatus.Text = "Admin key verified; submitting..." }
-                    'vouched'      { $script:mgResult = $obj; Append-Log $el.TbMgLog "[$($script:mgFlow)] server accepted (jti $($obj.jti))" }
-                    'revoked'      {
-                        # 'body' carries the raw server JSON (revoked[], foreign[], demoted, published).
-                        try { $script:mgResult = ($obj.body | ConvertFrom-Json) } catch { $script:mgResult = $null }
-                        Append-Log $el.TbMgLog "[$($script:mgFlow)] server accepted revocation"
-                    }
-                    'error'        { Append-Log $el.TbMgLog "[$($script:mgFlow)] error: $($obj.message)"; $el.TbMgReplStatus.Text = "Failed: $($obj.message)" }
-                }
+    param([switch]$Final)
+    $new = Read-NdjsonLog -Path $script:mgLog -Position $script:mgPos -Final:$Final
+    $script:mgPos = $new.Position
+    foreach ($obj in $new.Events) {
+        switch (Get-DdsProp $obj 'phase' '') {
+            'touch_prompt' { $el.TbMgReplStatus.Text = if ($script:mgFlow -eq 'request-admin') { "Touch the new admin's security key now..." } else { "Touch the ADMIN security key now..." } }
+            'asserted'     { $el.TbMgReplStatus.Text = "Admin key verified; submitting..." }
+            'vouched'      { $script:mgResult = $obj; Append-Log $el.TbMgLog "[$($script:mgFlow)] server accepted (jti $(Get-DdsProp $obj 'jti' ''))" }
+            'admin_created' { $script:mgResult = $obj; Append-Log $el.TbMgLog "[$($script:mgFlow)] this PC registered $(Get-DdsProp $obj 'urn' '')" }
+            'renewed'      { $script:mgResult = ConvertFrom-DdsJson (Get-DdsProp $obj 'body' ''); Append-Log $el.TbMgLog "[$($script:mgFlow)] server renewed the registration" }
+            'warning'      { Append-Log $el.TbMgLog "[$($script:mgFlow)] $(Get-DdsProp $obj 'message' '')" }
+            'revoked'      {
+                # 'body' carries the raw server JSON (revoked[], foreign[], demoted, published).
+                $script:mgResult = ConvertFrom-DdsJson (Get-DdsProp $obj 'body' '')
+                Append-Log $el.TbMgLog "[$($script:mgFlow)] server accepted revocation"
             }
-        } finally { $fs.Close() }
-    } catch { }
+            'error'        {
+                $script:mgReason = ConvertTo-FriendlyDdsError (Get-DdsProp $obj 'message' '')
+                Append-Log $el.TbMgLog "[$($script:mgFlow)] error: $script:mgReason"
+            }
+        }
+    }
 }
 
 function Tick-ManageCeremony {
     Read-MgLog
     if ($script:mgTimer -and $script:mgProc -and $script:mgProc.HasExited) {
-        Read-MgLog   # final drain (helper flushes terminal line then exits)
+        Read-MgLog -Final   # final drain (helper flushes terminal line then exits)
         $script:mgTimer.Stop(); $script:mgTimer = $null
         Complete-ManageCeremony
         Update-ManageButtons
@@ -3050,9 +3495,31 @@ function Complete-ManageCeremony {
     $res  = $script:mgResult
     if (-not $res) {
         $code = if ($script:mgProc) { $script:mgProc.ExitCode } else { $null }
-        $suffix = if ($null -ne $code) { " (exit $code)" } else { "" }
-        $el.TbMgReplStatus.Text = "Did not complete$suffix. See the Output box."
+        $el.TbMgReplStatus.Text = Get-HelperFailureText -What 'This was not completed.' -ExitCode $code -Reason $script:mgReason
         Write-Journal -Flow $flow -State @{ status='failed' }
+        if ($flow -eq 'request-admin') { Close-AdminRequest }
+        return
+    }
+
+    if ($flow -eq 'request-admin') {
+        # Nothing to confirm yet: the ID counts once an administrator approves it.
+        $script:mgSentinelMade = $false   # the node consumed it
+        $urn = [string](Get-DdsProp $res 'urn' '')
+        $el.TbMgRequestedId.Text = $urn
+        $el.TbMgRequestedId.Visibility = 'Visible'
+        $el.TbMgReplStatus.Text = Get-AdminRequestedText -Name $script:mgLabel
+        Clear-Journal -Flow $flow
+        Load-ManageUsers
+        Load-ManageAdmins
+        return
+    }
+
+    if ($flow -eq 'renew-admin') {
+        # The node says itself how far the change got.
+        $el.TbMgReplStatus.Text = Get-AdminRenewedText -Result $res
+        Clear-Journal -Flow $flow
+        Load-ManageUsers
+        Load-ManageAdmins
         return
     }
 
@@ -3070,13 +3537,13 @@ function Complete-ManageCeremony {
         }
     } elseif ($flow -eq 'make-admin') {
         if ($res.jti) { $jtis = @($res.jti) }
-        $summary = "Admin rights granted."
+        $summary = "Admin rights granted. They can approve people on the computer where their admin ID was made. An ID that was registered only for signing in cannot approve anybody."
     }
 
     Write-Journal -Flow $flow -State @{ status='published'; jtis=$jtis; summary=$summary }
 
     # Confirm replication against a peer.
-    $el.TbMgReplStatus.Text = "$summary  Confirming replication to peers..."
+    $el.TbMgReplStatus.Text = "$summary  Checking that other nodes have it..."
     $conf = Confirm-Replication -Jtis $jtis
     $el.TbMgReplStatus.Text = "$summary  $($conf.Message)"
     Append-Log $el.TbMgLog "[$flow] $($conf.Message)"
@@ -3123,11 +3590,38 @@ $el.BtnMgOffboard.add_Click({
 $el.BtnMgMakeAdmin.add_Click({
     $u = Get-SelectedMgUser
     if (-not $u) { return }
-    $r = [Windows.MessageBox]::Show(
-        "Make '$($u.display_name)' a domain administrator? They will be able to approve, offboard, and publish policy.",
-        "Confirm add admin", 'YesNo', 'Question')
+    # An administrator already is compared: nothing new is trusted.
+    $question, $title = if (Test-IsAdminAlready -Person $u -Admins $script:mgAdmins) {
+        (Get-AdminAgainQuestion -Name $u.display_name), 'Administrator for another year'
+    } else {
+        (Get-MakeAdminQuestion -Name $u.display_name -Urn $u.subject_urn), 'Compare the ID'
+    }
+    $r = [Windows.MessageBox]::Show($window, $question, $title, 'YesNo', 'Warning', 'No')
     if ($r -ne 'Yes') { return }
     Start-ManageCeremony -Kind 'make-admin' -SubjectUrn $u.subject_urn -Label $u.display_name
+})
+$el.BtnMgRequestAdmin.add_Click({
+    if ($script:mgProc -and -not $script:mgProc.HasExited) { return }
+    $name = ([string]$el.TbMgNewAdminName.Text).Trim()
+    if (-not $name) { $el.TbMgReplStatus.Text = "Type the new admin's name first."; return }
+    $r = [Windows.MessageBox]::Show($window,
+        (Get-AdminRequestQuestion -Name $name),
+        "Make this PC able to approve", 'YesNo', 'Question', 'No')
+    if ($r -ne 'Yes') { return }
+    $el.TbMgRequestedId.Visibility = 'Collapsed'
+    try { Open-AdminRequest } catch {
+        $el.TbMgReplStatus.Text = "This was not started: the DDS folder could not be written. Open DDS Console as administrator."
+        Append-Log $el.TbMgLog "[request-admin] $($_.Exception.Message)"
+        return
+    }
+    Start-ManageCeremony -Kind 'request-admin' -SubjectUrn '' -Label $name
+})
+$el.BtnMgRenewAdmin.add_Click({
+    if ($script:mgProc -and -not $script:mgProc.HasExited) { return }
+    $r = [Windows.MessageBox]::Show($window, (Get-RenewAdminQuestion),
+        'Renew my admin rights', 'YesNo', 'Question', 'No')
+    if ($r -ne 'Yes') { return }
+    Start-ManageCeremony -Kind 'renew-admin' -SubjectUrn '' -Label ''
 })
 $el.BtnMgRemoveAdmin.add_Click({
     $a = Get-SelectedMgAdmin
@@ -3142,80 +3636,210 @@ $el.BtnMgRemoveAdmin.add_Click({
 })
 
 # ── Decommission / leave domain page ──────────────────────────────
-function Update-DecomButton {
-    $el.BtnDecomRun.IsEnabled = [bool]$el.CbDecomConfirm.IsChecked
-}
-$el.CbDecomConfirm.add_Click({ Update-DecomButton })
-$el.BtnDecomRun.add_Click({
-    if (-not $el.CbDecomConfirm.IsChecked) { return }
-    $el.BtnDecomRun.IsEnabled = $false
-    $el.TbDecomLog.Clear()
+# Leaving runs in up to two steps, each in its own process so this window
+# stays usable: sign the revocation (needs the domain key: a key touch or the
+# passphrase, in a console window), then wipe with Reset-DdsBootstrap.ps1.
+$script:decomBusy      = $false
+$script:decomName      = ''     # domain name the person has to type
+$script:decomFile      = ''     # where the revocation is saved; '' = none
+$script:decomPeerId    = ''     # nothing on this PC knows it after the wipe
+$script:decomProcess   = $null
+$script:decomTimer     = $null
+$script:decomResult    = ''
+$script:decomCancelled = $false
 
-    # Optionally revoke this machine's admission first (best-effort;
-    # requires the domain key on THIS machine). We record the intent in a
-    # journal so a crash between revoke and wipe is visible on next launch.
-    Write-Journal -Flow 'decommission' -State @{ status='started'; revoke=[bool]$el.CbDecomRevoke.IsChecked }
-
-    if ($el.CbDecomRevoke.IsChecked) {
-        $el.TbDecomStatus.Text = "Revoking this machine's admission..."
-        Append-Log $el.TbDecomLog "[decom] attempting: dds-node revoke-admission (needs the domain key on this machine)"
+function Get-ThisPeerId {
+    if (Test-Path '\\.\pipe\dds-api') {
         try {
-            $peerId = ''
-            try {
-                $info = Invoke-DdsNodeGet -Path '/v1/node/info' | ConvertFrom-Json
-                $peerId = [string]$info.peer_id
-            } catch { }
-            $domainKey = Join-Path $NodeData 'domain_key.bin'
-            $domainToml = Join-Path $NodeData 'domain.toml'
-            if (-not ((Test-Path $domainKey) -and (Test-Path $domainToml) -and $peerId)) {
-                Append-Log $el.TbDecomLog "[decom] skipping revocation: domain key not on this machine or peer id unknown. Run 'dds-node revoke-admission' from the machine that holds the domain key."
-            } else {
-                # dds-node revoke-admission --domain-key <f> --domain <f> --peer-id <id> --out <f>
-                $args2 = @('revoke-admission','--domain-key',$domainKey,'--domain',$domainToml,'--peer-id',$peerId,'--out',(Join-Path $NodeData 'self-revocation.cbor'))
-                $p = Start-Process -FilePath $NodeBin -ArgumentList $args2 -NoNewWindow -PassThru -Wait
-                if ($p.ExitCode -eq 0) {
-                    Append-Log $el.TbDecomLog "[decom] admission revoked; importing so it fans out to peers before we stop..."
-                    $imp = @('import-revocation','--file',(Join-Path $NodeData 'self-revocation.cbor'))
-                    Start-Process -FilePath $NodeBin -ArgumentList $imp -NoNewWindow -PassThru -Wait | Out-Null
-                    # Give gossip a moment to fan the revocation out.
-                    Start-Sleep -Seconds 2
-                } else {
-                    Append-Log $el.TbDecomLog "[decom] revoke-admission exited $($p.ExitCode); continuing with local wipe."
-                }
-            }
-        } catch {
-            Append-Log $el.TbDecomLog "[decom] revocation step failed: $($_.Exception.Message). Continuing with local wipe."
-        }
+            $id = [string](Get-DdsProp (ConvertFrom-DdsJson (Invoke-DdsNodeGet -Path '/v1/node/info')) 'peer_id' '')
+            if ($id) { return $id }
+        } catch { Append-Log $el.TbDecomLog "[decom] The DdsNode service did not answer: $($_.Exception.Message)" }
     }
+    # The setup scripts wrote it down, for when the service is not running.
+    foreach ($name in @('bootstrap.env', 'join.env')) {
+        $file = Join-Path $DataRoot $name
+        if ((Test-Path $file) -and ([string](Get-Content $file -Raw)) -match '(?m)^PEER_ID=(\S+)') { return $Matches[1] }
+    }
+    return ''
+}
 
-    # Wipe local provisioning state via the existing Reset script (-Force).
-    if (-not (Test-Path $ResetScript)) {
-        Append-Log $el.TbDecomLog "[decom] Reset-DdsBootstrap.ps1 not found -- reinstall the MSI."
-        $el.TbDecomStatus.Text = "Reset script missing."
-        Clear-Journal -Flow 'decommission'
-        $el.BtnDecomRun.IsEnabled = $true
+function Enter-DecommissionPage {
+    if ($script:decomBusy) { return }
+    $hasKey = Test-Path $DomainKeyFile
+    $script:decomName = Get-TomlString -Path $DomainTomlFile -Key 'name'
+    $el.PanelDecomKey.Visibility  = if ($hasKey) { 'Visible' } else { 'Collapsed' }
+    $el.TbDecomKeyWarning.Text    = Get-DomainKeyWarning -DomainName $script:decomName
+    $el.TbDecomTypePrompt.Text    = if ($script:decomName) { "Type the domain name '$script:decomName' to confirm:" } else { "Type 'WIPE' to confirm:" }
+    $el.TbDecomTyped.Text         = ''
+    $el.CbDecomConfirm.IsChecked  = $false
+    $el.CbDecomRevoke.IsEnabled   = $hasKey
+    if (-not $hasKey) { $el.CbDecomRevoke.IsChecked = $false }
+    $el.TbDecomRevokeNote.Text = if ($hasKey) {
+        'You choose where to save the revocation file. It takes effect once another node has imported it.'
+    } elseif (Test-Path $AdmissionCert) { Get-RevokeElsewhereText -PeerId (Get-ThisPeerId) } else { '' }
+    Set-DecomStatus ''
+    Update-DecomButton
+}
+
+function Set-DecomStatus {
+    param([string]$Text, [string]$Color = '#555555')
+    $el.TbDecomStatus.Text = $Text
+    $el.TbDecomStatus.Foreground = ConvertTo-Brush $Color
+}
+
+function Update-DecomButton {
+    $el.BtnDecomRun.IsEnabled = Test-LeaveDomainReady -Confirmed ([bool]$el.CbDecomConfirm.IsChecked) `
+        -HasDomainKey (Test-Path $DomainKeyFile) -DomainName $script:decomName -Typed $el.TbDecomTyped.Text -Busy $script:decomBusy
+}
+
+function Set-DecomBusy {
+    # $CanCancel: only until the wipe starts; half a wipe helps nobody.
+    param([bool]$Busy, [bool]$CanCancel = $false)
+    $script:decomBusy = $Busy
+    $el.BtnDecomCancel.Visibility = if ($CanCancel) { 'Visible' } else { 'Collapsed' }
+    $el.BtnBack.IsEnabled = (-not $Busy) -and ($script:pageStack.Count -gt 0)
+    Update-DecomButton
+}
+
+function Save-DomainKeyCopy {
+    $name = if ($script:decomName) { $script:decomName -replace '[^A-Za-z0-9._-]', '_' } else { 'dds' }
+    $dlg = New-Object Microsoft.Win32.SaveFileDialog
+    $dlg.Title = "Back up the domain signing key"
+    $dlg.FileName = "$name-domain_key.bin"
+    $dlg.Filter = "Domain signing key (*.bin)|*.bin|All files (*.*)|*.*"
+    if (-not $dlg.ShowDialog($window)) { return }
+    if (Test-PathInside -Path $dlg.FileName -Folder $DataRoot) {
+        Set-DecomStatus "Choose a folder outside $DataRoot; that folder is wiped. Nothing was saved." '#D13438'
         return
     }
-    $el.TbDecomStatus.Text = "Wiping DDS state..."
-    Append-Log $el.TbDecomLog "[decom] running Reset-DdsBootstrap.ps1 -Force ..."
+    $folder = Split-Path -Parent $dlg.FileName
     try {
-        $p = Start-Process -FilePath "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" `
-            -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$ResetScript`"",'-Force') `
-            -NoNewWindow -PassThru -Wait
-        if ($p.ExitCode -eq 0) {
-            Append-Log $el.TbDecomLog "[decom] DONE. This machine has left the domain. You can now uninstall DDS or join a different domain."
-            $el.TbDecomStatus.Text = "Done -- machine left the domain."
-        } else {
-            Append-Log $el.TbDecomLog "[decom] Reset exited $($p.ExitCode)."
-            $el.TbDecomStatus.Text = "Reset failed (exit $($p.ExitCode))."
+        # The key is only usable together with domain.toml.
+        foreach ($pair in @(
+            @{ From = $DomainKeyFile;  To = $dlg.FileName }
+            @{ From = $DomainTomlFile; To = (Join-Path $folder "$name-domain.toml") }
+        )) {
+            Copy-Item -LiteralPath $pair.From -Destination $pair.To -Force
+            if ((Get-FileHash -LiteralPath $pair.From).Hash -ne (Get-FileHash -LiteralPath $pair.To).Hash) {
+                throw "The copy $($pair.To) is damaged."
+            }
         }
+        Set-DecomStatus "Saved the domain key and domain.toml to $folder. Keep both files offline, together with the security key or passphrase that protects them." '#107C10'
     } catch {
-        Append-Log $el.TbDecomLog "[decom] wipe failed: $($_.Exception.Message)"
-        $el.TbDecomStatus.Text = "Wipe failed."
+        Set-DecomStatus "The backup failed: $($_.Exception.Message)" '#D13438'
     }
-    Clear-Journal -Flow 'decommission'
-    $el.BtnDecomRun.IsEnabled = $true
-})
+}
+
+function Start-LeaveDomain {
+    if (-not $el.BtnDecomRun.IsEnabled) { return }
+    $el.TbDecomLog.Clear()
+    if (-not (Test-Path $ResetScript)) {
+        Set-DecomStatus "Reset-DdsBootstrap.ps1 is missing. Reinstall the DDS MSI. Nothing was changed." '#D13438'
+        return
+    }
+    $script:decomFile   = ''
+    $script:decomPeerId = Get-ThisPeerId
+    if (-not $el.CbDecomRevoke.IsChecked) { Start-DecomWipe; return }
+
+    if (-not $script:decomPeerId) {
+        Set-DecomStatus "The peer id of this PC is not known, so it cannot be revoked. Start the DdsNode service and try again. Nothing was changed." '#D13438'
+        return
+    }
+    $dlg = New-Object Microsoft.Win32.SaveFileDialog
+    $dlg.Title = "Save the revocation of this PC"
+    $dlg.InitialDirectory = [Environment]::GetFolderPath('Desktop')
+    $dlg.FileName = "dds-revocation-$env:COMPUTERNAME.cbor"
+    $dlg.Filter = "DDS revocation (*.cbor)|*.cbor|All files (*.*)|*.*"
+    if (-not $dlg.ShowDialog($window)) { Set-DecomStatus 'Cancelled. Nothing was changed.'; return }
+    if (Test-PathInside -Path $dlg.FileName -Folder $DataRoot) {
+        Set-DecomStatus "Choose a folder outside $DataRoot; that folder is wiped. Nothing was changed." '#D13438'
+        return
+    }
+    $script:decomFile      = $dlg.FileName
+    $script:decomCancelled = $false
+    $script:decomResult    = New-ChildResultPath
+    $script:decomProcess   = Start-PayloadWindow -Template @'
+. '__LOGIC__'
+$global:LASTEXITCODE = 1
+& '__NODEBIN__' revoke-admission --domain-key '__KEY__' --domain '__DOMAIN__' --peer-id '__PEER__' --out '__OUT__'
+$code = $LASTEXITCODE
+try { Save-ChildResult -Path '__RESULT__' -ExitCode $code } catch { Write-Host $_ }
+if ($code -ne 0) {
+    Write-Host ''
+    Write-Host '=== This PC was NOT revoked. The reason is above. ===' -ForegroundColor Red
+    Read-Host 'Press Enter to close'
+}
+exit $code
+'@ -Values @{
+        LOGIC   = $SetupLogicScript
+        NODEBIN = $NodeBin
+        KEY     = $DomainKeyFile
+        DOMAIN  = $DomainTomlFile
+        PEER    = $script:decomPeerId
+        OUT     = $script:decomFile
+        RESULT  = $script:decomResult
+    }
+    Set-DecomBusy -Busy $true -CanCancel $true
+    Set-DecomStatus "Touch the DOMAIN security key now (or type the domain passphrase in the new window) to revoke this PC..." '#0078d4'
+    $script:decomTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:decomTimer.Interval = [TimeSpan]::FromMilliseconds(500)
+    $script:decomTimer.Add_Tick({ Tick-DecomRevoke })
+    $script:decomTimer.Start()
+}
+
+function Tick-DecomRevoke {
+    if (-not $script:decomTimer -or -not $script:decomProcess.HasExited) { return }
+    $script:decomTimer.Stop(); $script:decomTimer = $null
+    Complete-DecomRevoke -Child (Get-ChildOutcome -Process $script:decomProcess -Path $script:decomResult)
+}
+
+function Complete-DecomRevoke {
+    # The wipe destroys what is needed to revoke this PC, so it only starts
+    # when the revocation is really there.
+    param($Child)
+    if (-not $script:decomCancelled -and $Child.Code -eq 0 -and (Test-Path -LiteralPath $script:decomFile)) {
+        Append-Log $el.TbDecomLog "[decom] $(Get-RevocationHandoffText -Path $script:decomFile)"
+        Start-DecomWipe
+        return
+    }
+    Set-DecomBusy -Busy $false
+    if ($script:decomCancelled) { Set-DecomStatus 'Cancelled. Nothing was wiped.'; return }
+    Set-DecomStatus (Get-ChildFailureText -What 'This PC was not revoked, so nothing was wiped.' -ExitCode $Child.Code -Reason $Child.Error `
+        -Advice 'Try again, or clear the revocation check box to leave without it.') '#D13438'
+}
+
+function Stop-DecomRevoke {
+    if (-not $script:decomTimer -or $script:decomProcess.HasExited) { return }
+    $script:decomCancelled = $true
+    Stop-ProcessTree $script:decomProcess
+}
+
+function Start-DecomWipe {
+    Set-DecomBusy -Busy $true
+    Set-DecomStatus 'Removing DDS data...' '#0078d4'
+    Start-ResetProcess -OnDone { param($code, $log) Complete-LeaveDomain -ExitCode $code -Log $log }
+}
+
+function Complete-LeaveDomain {
+    param($ExitCode, [string]$Log)
+    Append-Log $el.TbDecomLog $Log
+    if ($ExitCode -eq 0) { $script:pageStack = @('PageWelcome') }   # what "Back" leads to
+    Set-DecomBusy -Busy $false
+    $handoff = if ($script:decomFile) { ' ' + (Get-RevocationHandoffText -Path $script:decomFile) } else { '' }
+    if ($ExitCode -eq 0) {
+        if (-not $handoff -and $script:decomPeerId) { $handoff = ' ' + (Get-RevokeElsewhereText -PeerId $script:decomPeerId) }
+        Enter-DecommissionPage
+        Set-DecomStatus "This PC has left the domain. Click Back to join or create a domain, or uninstall DDS.$handoff" '#107C10'
+    } else {
+        Set-DecomStatus "$(Get-ResetFailureText $Log)$handoff" '#D13438'
+    }
+}
+
+$el.CbDecomConfirm.add_Click({ Update-DecomButton })
+$el.TbDecomTyped.add_TextChanged({ Update-DecomButton })
+$el.BtnDecomBackupKey.add_Click({ Save-DomainKeyCopy })
+$el.BtnDecomRun.add_Click({ Start-LeaveDomain })
+$el.BtnDecomCancel.add_Click({ Stop-DecomRevoke })
 
 $el.BtnUsersPolicy.add_Click({ Show-Page -Name 'PagePolicy' })
 $el.BtnManage.add_Click({ Show-Page -Name 'PageManage' })
@@ -3226,10 +3850,11 @@ $el.BtnPubAuthorize.add_Click({ Start-AuthorizeMachine })
 $el.BtnPubCheck.add_Click({ Refresh-PublisherStatus })
 $el.BtnPubCopyGrant.add_Click({
     if ($script:pubNodeUrn) {
-        try { [Windows.Clipboard]::SetText($script:pubNodeUrn); Append-Log $el.TbPolicyLog "[authorize] machine ID copied to clipboard" } catch { }
+        try { [Windows.Clipboard]::SetText($script:pubNodeUrn); Append-Log $el.TbPolicyLog "[authorize] machine ID copied to clipboard" }
+        catch { Append-Log $el.TbPolicyLog "[authorize] The clipboard is in use. This machine's ID is: $script:pubNodeUrn" }
     }
 })
-$el.BtnLoadUsers.add_Click({ Load-EnrolledUsers })
+$el.BtnLoadUsers.add_Click({ Load-EnrolledUsers | Out-Null; Load-Devices })
 # Create (step 5) is gated on a Windows username being present, so re-evaluate
 # the step buttons whenever the username field changes.
 $el.TbAcctUser.add_TextChanged({ Update-AccountSteps })
@@ -3254,17 +3879,14 @@ $el.CbClaimSubject.add_SelectionChanged({
 })
 $el.BtnFillTemplate.add_Click({ Set-PolicyTemplate (Get-ComboText $el.CbTemplate) })
 $el.BtnPublishJson.add_Click({
-    $platform = Get-ComboText $el.CbPlatform
-    $json = [string]$el.TbPolicyJson.Text
-    if (-not $json.Trim()) { Append-Log $el.TbPolicyLog "[publish] nothing to publish (JSON is empty)"; return }
-    try { $null = $json | ConvertFrom-Json } catch { Append-Log $el.TbPolicyLog "[publish] invalid JSON: $($_.Exception.Message)"; return }
-    Publish-Policy -Platform $platform -Json $json
+    Publish-PastedPolicy -Platform (Get-ComboText $el.CbPlatform) -Json ([string]$el.TbPolicyJson.Text)
 })
 $el.BtnCreateAccount.add_Click({
     $user    = ([string]$el.TbAcctUser.Text).Trim()
     $subject = ([string]$el.TbClaimSubject.Text).Trim()
     if (-not $user)    { Append-Log $el.TbPolicyLog "[account] Windows username is required"; return }
     if (-not $subject) { Append-Log $el.TbPolicyLog "[account] a DDS user (subject URN) is required — pick one or paste a URN"; return }
+    if (-not (Test-DdsIdSafe $subject)) { Append-Log $el.TbPolicyLog "[account] $(Get-UnsafeIdText)"; return }
     if ($user.Length -gt 20 -or ($user -notmatch '^[A-Za-z0-9._-]+$') -or $user.EndsWith('.')) {
         Append-Log $el.TbPolicyLog "[account] invalid username: 1-20 chars, letters/digits/._- only, not ending in a dot"
         return
@@ -3286,13 +3908,11 @@ $el.BtnCreateAccount.add_Click({
     }
     $deviceUrn = ''
     if ($el.RbAcctDevice.IsChecked) {
-        $deviceUrn = ([string]$el.TbAcctDeviceUrn.Text).Trim()
-        if (-not $deviceUrn) { Append-Log $el.TbPolicyLog "[account] enter a device URN or choose 'All devices'"; return }
+        if ($el.CbAcctDevice.SelectedItem) { $deviceUrn = [string]$el.CbAcctDevice.SelectedItem.Tag }
+        if (-not $deviceUrn) { Append-Log $el.TbPolicyLog "[account] That computer is not known to DDS. Pick one from the list."; return }
     }
     $pwNever = [bool]$el.CbAcctPwNever.IsChecked
-    $json = New-ClaimPolicyJson -Username $user -Subject $subject -FullName $full -Groups $groups -DeviceUrn $deviceUrn -PwNeverExpires $pwNever
-    Append-Log $el.TbPolicyLog "[account] publishing first-logon claim: '$user' -> $subject"
-    Publish-Policy -Platform 'windows' -Json $json
+    Publish-ClaimAccount -User $user -Subject $subject -FullName $full -Groups $groups -DeviceUrn $deviceUrn -PwNeverExpires $pwNever
 })
 
 # ── Wizard nav buttons ────────────────────────────────────────────
@@ -3315,24 +3935,29 @@ $el.BtnNext.add_Click({
 })
 
 $window.add_Closed({
-    foreach ($t in @($script:bootstrapTimer, $script:adminSetupTimer, $script:saveBundleTimer, $script:joinTimer, $script:deviceEnrollTimer, $script:enrollTimer, $script:enrollPollTimer, $script:npTimer, $script:authTimer, $script:apTimer, $script:mgTimer, $healthTimer)) {
+    foreach ($t in @($script:bootstrapTimer, $script:adminSetupTimer, $script:saveBundleTimer, $script:joinTimer, $script:deviceEnrollTimer, $script:enrollTimer, $script:enrollPollTimer, $script:npTimer, $script:authTimer, $script:apTimer, $script:mgTimer, $script:decomTimer, $script:resetTimer, $healthTimer)) {
         try { if ($t) { $t.Stop() } } catch { }
     }
     # Don't orphan an in-flight FIDO2 ceremony helper (and its WebAuthn
     # prompt) if the operator closes the window mid-ceremony.
-    foreach ($p in @($script:mgProc, $script:apProc, $script:npProc, $script:authProc, $script:adminSetupProc, $script:saveBundleProcess)) {
-        try { if ($p -and -not $p.HasExited) { $p.Kill() } } catch { }
-    }
-    # Defensive: scrub any leftover password temp file.
-    if ($script:enrollPwTempPath -and (Test-Path $script:enrollPwTempPath)) {
-        try { Remove-Item -Force -ErrorAction SilentlyContinue $script:enrollPwTempPath } catch { }
+    # Setup steps that would be left half done (bootstrap, join, device
+    # enrollment, reset) run on to their end instead.
+    foreach ($p in @($script:mgProc, $script:apProc, $script:npProc, $script:authProc, $script:adminSetupProc, $script:saveBundleProcess, $script:decomProcess, $script:enrollProcess)) {
+        try { Stop-ProcessTree $p } catch { }
     }
 })
 
 # ── Initial page ──────────────────────────────────────────────────
 $initialPage = Resolve-InitialPage -Mode $Mode -State $state
 $script:currentPage = $null
-Show-Page -Name $initialPage -NoStack
+if ($initialPage -eq 'PageJoinDomain_Bundle') {
+    $script:pageStack = @('PageWelcome')   # what "Back" leads to
+    Enter-JoinDomain
+}
+else { Show-Page -Name $initialPage -NoStack }
+# Up to 1.8.4 the console could leave the Windows password in such a file.
+Get-ChildItem -Path $env:TEMP -Filter 'dds-enroll-pw-*.tmp' -File -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 $healthTimer.Start()
 
 $window.ShowDialog() | Out-Null

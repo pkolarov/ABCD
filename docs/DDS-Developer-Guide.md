@@ -54,7 +54,7 @@ Let's dive in.
 10. [Chapter 10: The Road to Active Directory](#chapter-10-the-road-to-active-directory) — Expanding DDS to cover AD and LDAP concepts
 11. [Chapter 11: Your First Day](#chapter-11-your-first-day) — Getting started with the code
 12. [Chapter 12: How We Know It's Fast Enough](#chapter-12-how-we-know-its-fast-enough) — KPIs, the chaos soak, and what each number means
-13. [Chapter 13: Linux Login Integration](#chapter-13-linux-login-integration--pam_dds-and-dds-pam-helper) — `pam_dds.so`, `dds-pam-helper`, and SSH `AuthorizedKeysCommand` wiring
+13. [Chapter 13: Linux Login Integration](#chapter-13-linux-login-integration--pam_dds-and-dds-pam-helper) — `pam_dds.so`, `dds-pam-helper`, and why SSH needs PAM
 
 ---
 
@@ -743,16 +743,16 @@ pub struct DdsSelfUpdateDocument {
 #### How documents flow through the system
 
 ```
-Admin types: dds group vouch --user alice --group engineering
+Admin types: dds policy publish-linux --from-file policy.json
     │
     ▼
-dds-cli creates a GroupMembershipDoc { user: alice, group: engineering }
+dds-node checks the file and builds a LinuxPolicyDocument
     │
     ▼
-dds-core wraps it in a Token(kind=Vouch, body_type="...group-membership")
+dds-core wraps it in a Token(kind=Attest, body_type="dds:linux-policy")
     │
     ▼
-dds-core signs the Token with the admin's private key
+dds-core signs the Token with the node's private key
     │
     ▼
 dds-store persists the Token locally
@@ -1180,7 +1180,7 @@ cargo build --workspace
 cargo run -p dds-cli -- identity create alice --hybrid
 
 # Check your node's status
-cargo run -p dds-cli -- status
+cargo run -p dds-cli -- status --node-url http://127.0.0.1:5551
 ```
 
 #### 2. Read the blueprints
@@ -1198,11 +1198,11 @@ We have over 800 tests in the Rust workspace (819 / 819 passing as of 2026-06-01
 
 #### 4. Follow the data
 
-Trace a single action through the entire stack. Look at what happens in the code when you type `dds group vouch` in the CLI.
+Trace a single action through the entire stack. Look at what happens in the code when an admin approves somebody with `dds-fido2 vouch`.
 
-1. **dds-cli** parses the command and calls into `dds-node`
-2. **dds-node** calls `dds-core` to build a `GroupMembershipDoc`
-3. **dds-core** wraps it in a `Token`, signs it with the admin's key
+1. **dds-fido2** gets a challenge from `dds-node`, has the security key sign it, and sends both to `POST /v1/admin/vouch`
+2. **dds-node** verifies the signature and unlocks the admin's signing key
+3. **dds-core** builds the vouch `Token` and signs it with the admin's key
 4. **dds-node** passes the token to `dds-store` for persistence
 5. **dds-node** passes the token to `dds-net` for gossip broadcast
 6. **Remote peers** receive it via Gossipsub, validate, merge, and store
@@ -1228,6 +1228,12 @@ Some good questions to investigate as you explore:
 - What does the CRDT state look like after merging two divergent timelines?
 - How does the DHT namespace isolation prevent cross-domain leaks?
 - What is the maximum token size and how does CBOR keep it compact?
+
+### Making a release
+
+The release workflows (`cli.yml`, `linux.yml`, `msi.yml`, `pkg.yml`) start for a version tag. Before they create a release they run `.github/scripts/require-green-ci.sh`: the CI workflow must have passed for exactly the tagged commit. They wait up to 60 minutes for it. A pull request run does not count, because it tests a merge.
+
+If CI never ran for that commit, start it by hand for the tag (Actions → CI → Run workflow), wait until it passes, and run the release job again. If CI failed, repair it and tag the repaired commit.
 
 ---
 
@@ -1317,7 +1323,7 @@ Same caveat as #4: we currently estimate this from RSS deltas, not from real net
 
 ### The chaos soak — how we actually test this stuff
 
-KPIs are just numbers in a doc until you measure them under realistic load. The tool that does that is **`dds-loadtest`**, which you can find in [`dds-loadtest/`](dds-loadtest/). It is a long-running multi-node harness that:
+KPIs are just numbers in a doc until you measure them under realistic load. The tool that does that is **`dds-loadtest`**, which you can find in [`dds-loadtest/`](../dds-loadtest/). It is a long-running multi-node harness that:
 
 1. Spawns N in-process `DdsNode` instances on ephemeral ports
 2. Wires them into a libp2p full-mesh
@@ -1347,11 +1353,11 @@ We added the chaos layer in April 2026, ran the first 30-minute soak, and **imme
 
 **Bug 1 — Trust graph queries were O(V) in vouch count.** Every call to `evaluate_policy` was iterating *every vouch in the graph* to find the ones that vouched for the subject. With 100 vouches that's fine. With 10,000 vouches the p99 of `evaluate_policy` climbed to **10.8 milliseconds** — over 10× the §10 budget.
 
-The fix was to add a secondary index `vouches_by_subject: BTreeMap<String, BTreeSet<String>>` on `TrustGraph` so the lookup becomes O(matches-for-this-subject) instead of O(total-vouches). The unit test `test_purposes_for_scales_to_10k_vouches` in [`dds-core/src/trust.rs`](dds-core/src/trust.rs) builds a 10,000-vouch graph and asserts the worst-case `purposes_for` call is under 500 µs. **It now measures 3.2 µs.**
+The fix was to add a secondary index `vouches_by_subject: BTreeMap<String, BTreeSet<String>>` on `TrustGraph` so the lookup becomes O(matches-for-this-subject) instead of O(total-vouches). The unit test `test_purposes_for_scales_to_10k_vouches` in [`dds-core/src/trust.rs`](../dds-core/src/trust.rs) builds a 10,000-vouch graph and asserts the worst-case `purposes_for` call is under 500 µs. **It now measures 3.2 µs.**
 
 **Bug 2 — Gossipsub-only delivery had no catch-up.** When a node went offline (because of chaos, or a real restart, or a flaky network), it permanently lost every op published during that window. Gossipsub doesn't replay history — it only delivers *live* messages. So a node that was offline for 60 seconds came back missing 60 seconds of operations forever. The chaos soak measured this as **16 of 29 chaos rejoins timing out** at the 5-minute deadline.
 
-The fix was to wire up the **anti-entropy sync protocol** that already existed (with passing tests!) in [`dds-net/src/sync.rs`](dds-net/src/sync.rs) but was never invoked from the swarm event loop. We added a `libp2p::request_response::cbor::Behaviour<SyncRequest, SyncResponse>` to `DdsBehaviour`, and on every `ConnectionEstablished` event the new node sends a `SyncRequest` carrying its known op IDs. The peer responds with the diff. Plus a 60-second backstop timer that periodically syncs against every connected peer to catch slow drift.
+The fix was to wire up the **anti-entropy sync protocol** that already existed (with passing tests!) in [`dds-net/src/sync.rs`](../dds-net/src/sync.rs) but was never invoked from the swarm event loop. We added a `libp2p::request_response::cbor::Behaviour<SyncRequest, SyncResponse>` to `DdsBehaviour`, and on every `ConnectionEstablished` event the new node sends a `SyncRequest` carrying its known op IDs. The peer responds with the diff. Plus a 60-second backstop timer that periodically syncs against every connected peer to catch slow drift.
 
 After both fixes, the same 30-minute chaos soak got **0 errors across 466K ops, all five hard §10 KPIs PASS, and 14 of 14 chaos rejoins succeeded with 0 timeouts.**
 
@@ -1421,7 +1427,6 @@ Together they let you replace (or layer on top of) password authentication for:
 - console and display-manager login (`login`, `gdm`, `sddm`, …)
 - `sudo` elevation
 - SSH when `UsePAM yes` is set in sshd
-- SSH without PAM via the `AuthorizedKeysCommand` hook
 
 Both artefacts live in `platform/linux/pam_dds/` and are compiled as part of the normal Cargo workspace:
 
@@ -1451,7 +1456,9 @@ PAM framework calls pam_sm_authenticate() in pam_dds.so
          │         ◄── { challenge_id, challenge_b64url }
          │
          ├── Collect FIDO2 assertion
-         │     • If fido2-assert(1) is on PATH: delegates to it
+         │     • asks every plugged-in key, without a touch, whether it
+         │       knows the person, then waits for a touch on the right one
+         │       (fido2-token and fido2-assert from libfido2-tools)
          │     • If --assertion-json FILE supplied: reads from file (CI mode)
          │
          ├── POST /v1/session/assert  ──► dds-node (Unix socket)
@@ -1462,6 +1469,8 @@ PAM framework calls pam_sm_authenticate() in pam_dds.so
          ▼
 pam_dds.so parses stdout → PAM_SUCCESS (ok == true) or PAM_AUTH_ERR
 ```
+
+`pam_dds.so` shows the touch prompt and, on failure, the reason through the PAM conversation; the detail is in the authpriv log.
 
 `pam_dds.so` is intentionally stateless.  It never parses trust-graph data, reads policy documents, or calls `dds-node` directly.  All authorization decisions stay inside `dds-node`.
 
@@ -1486,11 +1495,11 @@ Add `pam_dds` to the relevant service file under `/etc/pam.d/`.  The recommended
 
 ```
 # /etc/pam.d/sudo  (or login, sshd, gdm-password, …)
-auth   sufficient   pam_dds.so node_sock=/run/dds/api.sock
+auth   sufficient   pam_dds.so node_sock=/var/lib/dds/dds.sock
 auth   required     pam_unix.so
 ```
 
-Use `required` instead of `sufficient` to mandate DDS authentication (no password fallback).
+Use `required` instead of `sufficient` to mandate DDS authentication (no password fallback). Then nobody can log in while the DDS service is stopped, so keep a root shell open while you test.
 
 **Supported module arguments:**
 
@@ -1498,6 +1507,7 @@ Use `required` instead of `sufficient` to mandate DDS authentication (no passwor
 |---|---|---|
 | `node_sock=PATH` | `/var/lib/dds/dds.sock` | Unix socket path for `dds-node` |
 | `helper=PATH` | auto-detected | Explicit path to `dds-pam-helper` |
+| `device_urn=URN` | `DdsPolicyAgent.DeviceUrn` from `/etc/dds/policy-agent.json` | Device the node checks the account mapping against |
 | `debug` | off | Enable verbose syslog output |
 
 When `helper=` is not specified, the module searches these paths in order:
@@ -1507,87 +1517,23 @@ When `helper=` is not specified, the module searches these paths in order:
 3. `/usr/libexec/dds-pam-helper`
 4. `/usr/local/libexec/dds-pam-helper`
 
-### SSH `AuthorizedKeysCommand` wiring
+### SSH without PAM does not work
 
-For SSH deployments where you want DDS authentication **without** relying on PAM (for example, when sshd is built without PAM support, or when you need the assertion flow to happen before the session is established), pair `pam_dds.so` with an `AuthorizedKeysCommand` script.
+Earlier versions of this guide had a recipe that ran `dds-pam-helper` from the
+sshd option `AuthorizedKeysCommand` and printed a placeholder key. It cannot log
+anybody in: sshd accepts a printed key only when the client holds the matching
+private key, and nobody holds the one of the placeholder. With password
+authentication switched off, as the recipe asked, it locks everybody out.
 
-The `AuthorizedKeysCommand` hook in sshd is normally used to look up authorised public keys dynamically.  DDS repurposes it to run the FIDO2 challenge/response flow inline: if the assertion succeeds, the command emits a dummy placeholder key that sshd accepts.
-
-#### Step 1 — Create the wrapper script
-
-```bash
-cat > /usr/lib/dds/dds-ssh-auth <<'EOF'
-#!/bin/sh
-# DDS SSH AuthorizedKeysCommand wrapper.
-# Arguments forwarded by sshd: %u (username) %f (fingerprint) %k (key)
-# We ignore fingerprint and key; the assertion flow is the authority.
-
-USERNAME="$1"
-SOCK="${DDS_NODE_SOCK:-/run/dds/api.sock}"
-
-# Run the assertion flow.
-RESULT="$(/usr/lib/dds/dds-pam-helper \
-    --node-sock "$SOCK" \
-    --user      "$USERNAME" 2>/dev/null)"
-
-OK="$(printf '%s' "$RESULT" | /usr/bin/python3 -c \
-    'import sys,json; d=json.load(sys.stdin); print(d.get("ok","false"))' \
-    2>/dev/null)"
-
-if [ "$OK" = "True" ]; then
-    # Emit a placeholder key so sshd grants access.
-    # The key type and value are irrelevant; sshd checks that the client
-    # presents *a* key matching this line during key exchange.  Because DDS
-    # gates the assertion before this line is emitted, only a successfully
-    # authenticated DDS user ever sees it.
-    echo "no-pty,no-port-forwarding ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDDS-placeholder dds-auth"
-fi
-# Exit 0 in all cases; sshd treats an empty response as "no keys found".
-EOF
-chmod 0755 /usr/lib/dds/dds-ssh-auth
-chown root:root /usr/lib/dds/dds-ssh-auth
-```
-
-#### Step 2 — Configure sshd
-
-Add the following to `/etc/ssh/sshd_config` (or a drop-in under `/etc/ssh/sshd_config.d/`):
-
-```
-# DDS FIDO2 authentication via AuthorizedKeysCommand
-AuthorizedKeysCommand     /usr/lib/dds/dds-ssh-auth %u
-AuthorizedKeysCommandUser dds-auth
-
-# Disable password authentication when DDS is the only auth method.
-# Remove these lines if you want password fallback.
-PasswordAuthentication no
-ChallengeResponseAuthentication no
-```
-
-Create the unprivileged service account sshd uses to run the command:
-
-```bash
-useradd --system --no-create-home --shell /sbin/nologin dds-auth
-```
-
-#### Step 3 — Reload sshd
-
-```bash
-systemctl reload sshd
-```
-
-#### How the placeholder key works
-
-sshd evaluates `AuthorizedKeysCommand` after the client has completed the key-exchange handshake but before granting a shell.  When the wrapper emits the placeholder line, sshd checks that the connecting client has the matching private key.  Because the placeholder is a dummy value the client never possesses, it will never match — **that is intentional**.  The DDS assertion already proved identity; the placeholder is just the vehicle that tells sshd "a key was found" so it does not fall through to password authentication.
-
-> **Note:** If you want clients to complete a second proof-of-possession via an actual Ed25519 key *in addition* to the DDS assertion, replace the placeholder with a real per-user public key retrieved from the DDS trust graph.  That more advanced pattern is out of scope for this chapter.
+Use `pam_dds` with `UsePAM yes`, or ordinary SSH keys. A working version would
+have to print a real public key of the person; DDS has no such record today.
 
 ### Testing without a FIDO2 key
 
 The `--assertion-json` flag lets you inject a pre-computed assertion for CI and development:
 
 ```bash
-# 1. Generate a test assertion (using the dds-cli test-assertion command or
-#    by replaying a captured assertion from a dev FIDO2 key).
+# 1. Write a test assertion (a captured assertion from a dev FIDO2 key).
 cat > /tmp/test-assertion.json <<'EOF'
 {
   "credential_id":      "<base64url credential ID>",
@@ -1599,13 +1545,13 @@ EOF
 
 # 2. Run the helper directly.
 dds-pam-helper \
-    --node-sock  /run/dds/api.sock \
+    --node-sock  /var/lib/dds/dds.sock \
     --user       alice \
     --assertion-json /tmp/test-assertion.json
 # Expected stdout: {"ok":true,"session_id":"…"}
 ```
 
-The end-to-end flow is covered by `platform/linux/pam_dds/src/bin/dds_pam_helper.rs` unit tests and the `pam_dds` lib tests in `src/lib.rs`.
+The end-to-end flow is covered by `platform/linux/pam_dds/src/bin/dds_pam_helper.rs` unit tests, the `pam_dds` tests in `src/lib.rs`, `src/login.rs` and `src/conversation.rs`, and `tests/helper.rs`.
 
 ### Security properties
 
@@ -1615,7 +1561,7 @@ The end-to-end flow is covered by `platform/linux/pam_dds/src/bin/dds_pam_helper
 | Helper fails closed | If `dds-pam-helper` is not found, `pam_sm_authenticate` returns `PAM_SYSTEM_ERR` (not `PAM_SUCCESS`) |
 | No dds-node dependency for `setcred` / `acct_mgmt` | Both stubs return `PAM_SUCCESS` unconditionally — policy is evaluated inside `dds-node` at assertion time |
 | Atomic drop-in writes | `WriteDropinAsync` writes to a `.dds-tmp` file then renames — sshd never reads a partially-written config |
-| Privilege separation | `pam_dds.so` runs in the caller's process; `dds-pam-helper` runs as the PAM user; `dds-node` owns all trust decisions |
+| Privilege separation | `pam_dds.so` runs in the caller's process; `dds-pam-helper` runs with the rights of the login program (normally root), with an empty environment and a fixed PATH; `dds-node` owns all trust decisions |
 
 ### Relevant source files
 

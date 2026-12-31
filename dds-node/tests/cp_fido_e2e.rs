@@ -223,6 +223,7 @@ fn write_node_fixture(
         },
         trusted_roots,
         bootstrap_admin_urn: None,
+        promoted_roots: Vec::new(),
         identity_path: None,
         expiry_scan_interval_secs: 1,
         unanchored_identity_ttl_days: 0,
@@ -692,6 +693,7 @@ async fn cp_fido2_enroll_then_assert() {
             authenticator_type: "platform".to_string(),
             client_data_json_b64: None,
             challenge_id: None,
+            allow_duplicate: false,
         })
         .send()
         .await

@@ -15,9 +15,10 @@ public sealed class AgentConfig
     public string DeviceUrn { get; set; } = string.Empty;
 
     /// <summary>
-    /// Base URL for the local dds-node HTTP API.
+    /// Address of the local dds-node API. The default is where the
+    /// installed node listens.
     /// </summary>
-    public string NodeBaseUrl { get; set; } = "http://127.0.0.1:5551";
+    public string NodeBaseUrl { get; set; } = "unix:/Library/Application Support/DDS/dds.sock";
 
     /// <summary>
     /// Poll interval in seconds.
@@ -130,6 +131,12 @@ public sealed class AgentConfig
     /// stream completes. Default: 1 GiB.
     /// </summary>
     public long MaxPackageBytes { get; set; } = 1L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    /// The file these settings were read from, for messages. Set at
+    /// startup; it cannot be set in the file itself.
+    /// </summary>
+    public string ConfigPath { get; internal set; } = "appsettings.json";
 
     public string ResolveStateDir()
         => string.IsNullOrWhiteSpace(StateDir)

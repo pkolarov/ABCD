@@ -198,10 +198,11 @@ public sealed class AccountEnforcerIntegrationTests : IDisposable
         Assert.Equal(EnforcementStatus.Ok, r1.Status);
         Assert.False(_ops.IsEnabled(user));
 
-        // Delete
+        // Delete: only an account that DDS created may be deleted
+        var createdByDds = new TrackingAppliedStateStore(new() { ["accounts"] = [user] });
         var deleteJson = $$"""[{"username":"{{user}}","action":"Delete"}]""";
         var r2 = await enforcer.ApplyAsync(
-            JsonDocument.Parse(deleteJson).RootElement, EnforcementMode.Enforce);
+            JsonDocument.Parse(deleteJson).RootElement, EnforcementMode.Enforce, createdByDds);
         Assert.Equal(EnforcementStatus.Ok, r2.Status);
         Assert.False(_ops.UserExists(user));
         _createdUsers.Remove(user); // already deleted

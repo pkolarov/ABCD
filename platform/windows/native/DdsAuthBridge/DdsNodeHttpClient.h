@@ -12,10 +12,15 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include "../DdsCommon/UserMessages.h"
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "crypt32.lib")
+
+// Every result below: on failure errorMessage is a sentence that can be shown to
+// the person (UTF-8); httpStatus (0 = no answer) and errorCode are for decisions
+// and logs.
 
 // Result of a POST /v1/session/assert call
 struct DdsAssertResult
@@ -25,6 +30,8 @@ struct DdsAssertResult
     std::string tokenCborB64;      // Base64-encoded signed session token (CBOR)
     uint64_t    expiresAt;         // Unix epoch seconds (UTC)
     std::string errorMessage;      // Non-empty on failure
+    uint32_t    httpStatus;
+    std::string errorCode;
 };
 
 // One enrolled user as returned by GET /v1/enrolled-users
@@ -42,6 +49,8 @@ struct DdsEnrolledUsersResult
     bool        success;
     std::vector<DdsEnrolledUser> users;
     std::string errorMessage;
+    uint32_t    httpStatus;
+    std::string errorCode;
 };
 
 // Result of POST /v1/enroll/user
@@ -51,6 +60,8 @@ struct DdsEnrollResult
     std::string urn;
     std::string jti;
     std::string errorMessage;
+    uint32_t    httpStatus;
+    std::string errorCode;
 };
 
 // Result of POST /v1/admin/setup
@@ -59,6 +70,8 @@ struct DdsAdminSetupResult
     bool        success;
     std::string adminUrn;
     std::string errorMessage;
+    uint32_t    httpStatus;
+    std::string errorCode;
 };
 
 // Result of GET /v1/node/info
@@ -74,7 +87,10 @@ struct DdsNodeInfoResult
     std::string nodePubkeyB64;
     std::string peerId;
     bool        adminSetupAvailable;   // C-2 gate open AND .bootstrap sentinel present
+    dds::NodeLink link;                // why there was no answer
     std::string errorMessage;
+    uint32_t    httpStatus;
+    std::string errorCode;
 };
 
 // Result of POST /v1/admin/vouch
@@ -85,6 +101,8 @@ struct DdsAdminVouchResult
     std::string subjectUrn;
     std::string adminUrn;
     std::string errorMessage;
+    uint32_t    httpStatus;
+    std::string errorCode;
 };
 
 // Result of POST /v1/admin/revoke-vouch (user/admin offboarding). The
@@ -95,6 +113,17 @@ struct DdsAdminRevokeVouchResult
     bool        success;
     std::string responseBody;   // raw JSON, forwarded to the console
     std::string errorMessage;
+    uint32_t    httpStatus;
+    std::string errorCode;
+};
+
+struct DdsAdminRenewResult
+{
+    bool        success;
+    std::string responseBody;   // raw JSON, forwarded to the console
+    std::string errorMessage;
+    uint32_t    httpStatus;
+    std::string errorCode;
 };
 
 // Result of GET /v1/session/challenge or /v1/admin/challenge
@@ -105,6 +134,8 @@ struct DdsChallengeResult
     std::string challengeB64url;  // Base64url-encoded 32-byte nonce for clientDataJSON
     uint64_t    expiresAt;        // Unix epoch seconds when the challenge expires
     std::string errorMessage;
+    uint32_t    httpStatus;
+    std::string errorCode;
 };
 
 // Result of POST /v1/windows/claim-account
@@ -119,6 +150,8 @@ struct DdsWindowsClaimResult
     bool                     hasPasswordNeverExpires{ false };
     bool                     passwordNeverExpires{ false };
     std::string              errorMessage;
+    uint32_t                 httpStatus{ 0 };
+    std::string              errorCode;
 };
 
 class CDdsNodeHttpClient
@@ -173,6 +206,10 @@ public:
     // Used by AdminSetup pre-flight in the tray agent.
     DdsNodeInfoResult GetNodeInfo();
 
+    // GET /v1/status: how many administrators this node trusts, -1 when it
+    // did not say.
+    int GetTrustedRootCount();
+
     // POST /v1/enroll/user
     //
     // Enrolls a user with FIDO2 attestation. enrollJson must contain:
@@ -183,13 +220,16 @@ public:
     // POST /v1/admin/setup
     //
     // Registers an admin identity. Same JSON format as PostEnrollUser.
-    DdsAdminSetupResult PostAdminSetup(const std::string& setupJson);
+    // `anotherAdmin`: POST /v1/admin/request instead, for a domain that has
+    // an administrator; the new one counts once that one approved it.
+    DdsAdminSetupResult PostAdminSetup(const std::string& setupJson, bool anotherAdmin = false);
 
     // POST /v1/admin/vouch
     //
     // Admin vouches for an enrolled user via FIDO2 assertion proof.
     DdsAdminVouchResult PostAdminVouch(const std::string& vouchJson);
     DdsAdminRevokeVouchResult PostAdminRevokeVouch(const std::string& json);
+    DdsAdminRenewResult PostAdminRenew(const std::string& json);
 
     // GET /v1/session/challenge
     //
@@ -240,7 +280,8 @@ private:
         const wchar_t* verb,
         const wchar_t* path,
         const std::string* requestBody,     // nullptr for GET
-        std::string& responseBody
+        std::string& responseBody,
+        dds::NodeLink& link                 // why there was no answer
     );
 
     // WinHTTP implementation (TCP loopback).
@@ -248,7 +289,8 @@ private:
         const wchar_t* verb,
         const wchar_t* path,
         const std::string* requestBody,
-        std::string& responseBody
+        std::string& responseBody,
+        dds::NodeLink& link
     );
 
     // Named-pipe implementation. Opens \\.\pipe\<m_pipeName>, writes a
@@ -260,7 +302,8 @@ private:
         const wchar_t* verb,
         const wchar_t* path,
         const std::string* requestBody,
-        std::string& responseBody
+        std::string& responseBody,
+        dds::NodeLink& link
     );
 
     // H-6 step-2: verify `X-DDS-Body-MAC` against a freshly-computed
@@ -283,8 +326,8 @@ private:
 
     // ---- Minimal JSON helpers (no external dependencies) ----
 
-    // Shared helper: parse the JSON body returned by challenge endpoints.
-    DdsChallengeResult ParseChallengeResponse(DWORD httpStatus, const std::string& responseBody);
+    // Shared helper: fetch and parse a challenge.
+    DdsChallengeResult GetChallenge(const wchar_t* path, dds::NodeCall call);
 
     // Extract a string value for a given key from a flat JSON object.
     // Only handles simple cases (no nested objects for the extracted key).

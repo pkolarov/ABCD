@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Plain-PowerShell (no external module) regression test for the FIX 2
     provision-bundle reseed wiring in DdsConsole.ps1.
@@ -72,7 +72,7 @@ if ($reseed) {
         "reseed payload passes --config '__CFG__' (item 18)"
     Assert-True ($reseed -notmatch '--bootstrap-admin-urn') `
         "reseed payload no longer passes --bootstrap-admin-urn (item 18)"
-    Assert-True ($reseed -match "-replace\s+'__CFG__',.*\`$NodeConfigFile") `
+    Assert-True ($reseed -match '\bCFG\s+=\s+\$NodeConfigFile') `
         "__CFG__ is substituted from `$NodeConfigFile"
     Assert-True ($reseed -match 'param\(\[scriptblock\]\$OnDone\)') `
         "reseed takes an [scriptblock]`$OnDone completion callback"

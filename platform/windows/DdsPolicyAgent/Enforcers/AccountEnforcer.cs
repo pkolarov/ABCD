@@ -2,6 +2,7 @@
 
 using System.Text.Json;
 using DDS.PolicyAgent.HostState;
+using DDS.PolicyAgent.State;
 using Microsoft.Extensions.Logging;
 
 namespace DDS.PolicyAgent.Enforcers;
@@ -58,7 +59,8 @@ public sealed class AccountEnforcer : IEnforcer
         };
 
     public Task<EnforcementOutcome> ApplyAsync(
-        JsonElement directive, EnforcementMode mode, CancellationToken ct = default)
+        JsonElement directive, EnforcementMode mode, IManagedInventory inventory,
+        CancellationToken ct = default)
     {
         if (directive.ValueKind != JsonValueKind.Array)
             return Task.FromResult(new EnforcementOutcome(EnforcementStatus.Skipped));
@@ -71,31 +73,48 @@ public sealed class AccountEnforcer : IEnforcer
                 EnforcementStatus.Skipped, refusal));
         }
 
-        var changes = new List<string>();
-        string? firstError = null;
-        var overallStatus = EnforcementStatus.Ok;
+        var section = new SectionResult();
+        var switched = AccountsSwitchedOnOrOff(directive);
 
         foreach (var item in directive.EnumerateArray())
         {
             try
             {
-                var result = ApplyOne(item, mode);
-                changes.Add(result);
+                section.Applied(ApplyOne(item, mode, inventory, switched));
+            }
+            catch (DirectiveRefusedException ex)
+            {
+                var desc = DescribeDirective(item);
+                _log.LogWarning("Account: {Directive} not carried out: {Reason}", desc, ex.Message);
+                section.Refused(desc, ex.Message);
             }
             catch (Exception ex)
             {
                 var desc = DescribeDirective(item);
                 _log.LogError(ex, "Account enforcer failed on {Directive}", desc);
-                changes.Add($"FAILED: {desc} — {ex.Message}");
-                firstError ??= ex.Message;
-                overallStatus = EnforcementStatus.Failed;
+                section.Failed(desc, ex.Message);
             }
         }
 
-        return Task.FromResult(new EnforcementOutcome(overallStatus, firstError, changes));
+        return Task.FromResult(section.ToOutcome());
     }
 
-    private string ApplyOne(JsonElement item, EnforcementMode mode)
+    /// <summary>
+    /// The accounts this policy enables or disables with an entry of their
+    /// own, for example "Create, then Enable".
+    /// </summary>
+    private static HashSet<string> AccountsSwitchedOnOrOff(JsonElement directive)
+        => directive.EnumerateArray()
+            .Where(item => item.ValueKind == JsonValueKind.Object
+                && item.TryGetProperty("action", out var action)
+                && (action.ValueEquals("Enable") || action.ValueEquals("Disable"))
+                && item.TryGetProperty("username", out var name)
+                && name.ValueKind == JsonValueKind.String)
+            .Select(item => item.GetProperty("username").GetString()!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    private string ApplyOne(
+        JsonElement item, EnforcementMode mode, IManagedInventory inventory, HashSet<string> switched)
     {
         var username = item.GetProperty("username").GetString()!;
         var action = item.GetProperty("action").GetString()!;
@@ -115,19 +134,20 @@ public sealed class AccountEnforcer : IEnforcer
         switch (action)
         {
             case "Create":
-                return ApplyCreate(item, username);
+                return ApplyCreate(item, username, inventory, switched);
             case "Delete":
-                return ApplyDelete(username);
+                return ApplyDelete(username, inventory);
             case "Disable":
-                return ApplyDisable(username);
+                return ApplyDisable(username, inventory);
             case "Enable":
-                return ApplyEnable(username);
+                return ApplyEnable(username, inventory);
             default:
                 throw new InvalidOperationException($"Unknown account action: {action}");
         }
     }
 
-    private string ApplyCreate(JsonElement item, string username)
+    private string ApplyCreate(
+        JsonElement item, string username, IManagedInventory inventory, HashSet<string> switched)
     {
         var fullName = item.TryGetProperty("full_name", out var fn)
             && fn.ValueKind != JsonValueKind.Null
@@ -136,32 +156,21 @@ public sealed class AccountEnforcer : IEnforcer
             && d.ValueKind != JsonValueKind.Null
             ? d.GetString() : null;
 
+        var note = string.Empty;
         if (_ops.UserExists(username))
         {
             _log.LogDebug("Account: '{User}' already exists — ensuring groups/flags", username);
+            note = AdoptOrLeave(username, inventory, switched);
         }
         else
         {
             _ops.CreateUser(username, fullName, description);
+            ForgetAccount(username, inventory);
+            inventory.AddManagedItem(ManagedCategory.Accounts, username);
             _log.LogInformation("Account: created '{User}'", username);
         }
 
-        // Ensure group memberships (additive — never removes existing)
-        if (item.TryGetProperty("groups", out var groups)
-            && groups.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var g in groups.EnumerateArray())
-            {
-                var groupName = g.GetString();
-                if (groupName is not null)
-                {
-                    if (!IsValidGroupName(groupName))
-                        throw new InvalidOperationException(
-                            $"Refused: group name '{groupName}' contains invalid characters");
-                    _ops.AddToGroup(username, groupName);
-                }
-            }
-        }
+        ApplyGroups(item, username, inventory);
 
         // PASSWORD_NEVER_EXPIRES flag
         if (item.TryGetProperty("password_never_expires", out var pne)
@@ -170,25 +179,122 @@ public sealed class AccountEnforcer : IEnforcer
             _ops.SetPasswordNeverExpires(username, pne.GetBoolean());
         }
 
-        return $"Create '{username}'";
+        return $"Create '{username}'{note}";
     }
 
-    private string ApplyDelete(string username)
+    /// <summary>
+    /// A Create for an account that is already there. Returns what the
+    /// admin should know about it, or an empty string.
+    /// </summary>
+    private string AdoptOrLeave(string username, IManagedInventory inventory, HashSet<string> switched)
+    {
+        var note = string.Empty;
+        if (inventory.IsManaged(ManagedCategory.AccountsDisabled, username))
+        {
+            _ops.EnableUser(username);
+            _log.LogInformation("Account: enabled '{User}' again", username);
+            note = $". Enabled {username} again: the account was disabled when its policy was withdrawn";
+        }
+
+        if (!KeepManaged(username, inventory))
+        {
+            note += $". {username} already exists on this machine; DDS applied the settings "
+                + "but will not disable or delete this account";
+        }
+
+        // The settings are in place, but the person still cannot sign in.
+        if (!switched.Contains(username) && !_ops.IsEnabled(username))
+            note += $". {username} exists but is disabled. Publish an Enable directive to turn it back on";
+        return note;
+    }
+
+    // Ensure group memberships (additive — never removes existing)
+    private void ApplyGroups(JsonElement item, string username, IManagedInventory inventory)
+    {
+        if (!item.TryGetProperty("groups", out var groups)
+            || groups.ValueKind != JsonValueKind.Array)
+            return;
+
+        foreach (var g in groups.EnumerateArray())
+        {
+            var groupName = g.GetString();
+            if (groupName is null)
+                continue;
+            if (!IsValidGroupName(groupName))
+                throw new InvalidOperationException(
+                    $"Refused: group name '{groupName}' contains invalid characters");
+
+            var wasMember = _ops.GetGroups(username).Contains(groupName, StringComparer.OrdinalIgnoreCase);
+            _ops.AddToGroup(username, groupName);
+            // Only memberships DDS added are taken away again later.
+            if (!wasMember)
+                inventory.AddManagedItem(ManagedCategory.AccountGroups, $"{username}:{groupName}");
+        }
+    }
+
+    private static bool WasCreatedByDds(string username, IManagedInventory inventory)
+        => inventory.IsManaged(ManagedCategory.Accounts, username)
+            || inventory.IsManaged(ManagedCategory.AccountsDisabled, username)
+            || inventory.IsManaged(ManagedCategory.AccountsWithdrawn, username);
+
+    /// <summary>
+    /// Every directive except Delete wants the account to stay. When DDS
+    /// created it, its policy no longer counts as withdrawn. Returns false
+    /// for an account that was there before DDS.
+    /// </summary>
+    private static bool KeepManaged(string username, IManagedInventory inventory)
+    {
+        if (!WasCreatedByDds(username, inventory))
+            return false;
+        inventory.AddManagedItem(ManagedCategory.Accounts, username);
+        inventory.RemoveManagedItem(ManagedCategory.AccountsDisabled, username);
+        inventory.RemoveManagedItem(ManagedCategory.AccountsWithdrawn, username);
+        return true;
+    }
+
+    private static void ForgetAccount(string username, IManagedInventory inventory)
+    {
+        inventory.RemoveManagedItem(ManagedCategory.Accounts, username);
+        inventory.RemoveManagedItem(ManagedCategory.AccountsDisabled, username);
+        inventory.RemoveManagedItem(ManagedCategory.AccountsWithdrawn, username);
+    }
+
+    private string ApplyDelete(string username, IManagedInventory inventory)
     {
         if (!_ops.UserExists(username))
         {
+            ForgetAccount(username, inventory);
             _log.LogDebug("Account: '{User}' does not exist — nothing to delete", username);
             return $"[NO-OP] Delete '{username}' (not found)";
         }
+
+        if (!WasCreatedByDds(username, inventory))
+        {
+            throw new DirectiveRefusedException(
+                $"{username} was not created by DDS on this machine, so it was not deleted. "
+                + "To block sign-in, publish a Disable directive; to remove the account, delete it by hand.");
+        }
+
         _ops.DeleteUser(username);
+        ForgetAccount(username, inventory);
         _log.LogInformation("Account: deleted '{User}'", username);
         return $"Delete '{username}'";
     }
 
-    private string ApplyDisable(string username)
+    private string ApplyDisable(string username, IManagedInventory inventory)
     {
         if (!_ops.UserExists(username))
-            return $"[NO-OP] Disable '{username}' (not found)";
+        {
+            // Somebody deleted it. An account made by hand later under this
+            // name is not one that DDS created.
+            ForgetAccount(username, inventory);
+            throw new DirectiveRefusedException(
+                $"There is no account {username} on this machine, so there was nothing to disable.");
+        }
+
+        // From now on the account is disabled because the policy says so,
+        // so a later Create does not turn it back on.
+        KeepManaged(username, inventory);
         if (!_ops.IsEnabled(username))
             return $"[NO-OP] Disable '{username}' (already disabled)";
         _ops.DisableUser(username);
@@ -196,25 +302,38 @@ public sealed class AccountEnforcer : IEnforcer
         return $"Disable '{username}'";
     }
 
-    private string ApplyEnable(string username)
+    // Not a success: the admin would believe the person can work now. It is
+    // tried again until the account is there.
+    private static InvalidOperationException NoSuchAccount(string verb, string username)
+        => new($"Could not {verb} the account {username}: there is no such account on this machine. "
+            + "Use the action Create if DDS should make it.");
+
+    private string ApplyEnable(string username, IManagedInventory inventory)
     {
         if (!_ops.UserExists(username))
-            return $"[NO-OP] Enable '{username}' (not found)";
-        if (_ops.IsEnabled(username))
+            throw NoSuchAccount("enable", username);
+
+        var enabled = _ops.IsEnabled(username);
+        if (!enabled)
+            _ops.EnableUser(username);
+
+        KeepManaged(username, inventory);
+
+        if (enabled)
             return $"[NO-OP] Enable '{username}' (already enabled)";
-        _ops.EnableUser(username);
         _log.LogInformation("Account: enabled '{User}'", username);
         return $"Enable '{username}'";
     }
 
     /// <summary>
-    /// Extract the managed-item key for a Create directive.
-    /// Returns the username, or null for non-Create actions.
+    /// The username this directive still wants on the machine, or null.
+    /// Every action except Delete wants the account to stay, so replacing
+    /// Create by Enable must not make reconciliation disable it.
     /// </summary>
-    public static string? ExtractManagedKey(JsonElement item)
+    public static string? ExtractDesiredKey(JsonElement item)
     {
         var action = item.TryGetProperty("action", out var a) ? a.GetString() : null;
-        if (action != "Create") return null;
+        if (action is not ("Create" or "Modify" or "Enable" or "Disable")) return null;
         return item.TryGetProperty("username", out var u) ? u.GetString() : null;
     }
 
@@ -243,10 +362,20 @@ public sealed class AccountEnforcer : IEnforcer
     /// managed by DDS but are no longer in the current policy.
     /// Stale accounts are disabled rather than deleted to avoid data loss.
     /// </summary>
+    /// <param name="failedKeys">
+    /// Receives the accounts that could not be disabled; the caller keeps
+    /// them in the inventory so the next poll tries again.
+    /// </param>
+    /// <param name="inventory">Remembers which accounts were disabled here.</param>
     public List<string> ReconcileStaleAccounts(
-        IReadOnlySet<string> staleUsernames, EnforcementMode mode)
+        IReadOnlySet<string> staleUsernames, EnforcementMode mode,
+        ICollection<string>? failedKeys = null, IManagedInventory? inventory = null)
     {
-        if (HostStateRefusalReason() is not null) return [];
+        if (HostStateRefusalReason() is not null)
+        {
+            KeepAll(staleUsernames, failedKeys);
+            return [];
+        }
 
         var changes = new List<string>();
         foreach (var username in staleUsernames)
@@ -271,20 +400,33 @@ public sealed class AccountEnforcer : IEnforcer
                     continue;
                 }
 
-                if (_ops.IsEnabled(username))
+                if (!_ops.IsEnabled(username))
                 {
-                    _ops.DisableUser(username);
-                    _log.LogInformation("Account reconcile: disabled stale user '{User}'", username);
-                    changes.Add(desc);
+                    if (inventory?.IsManaged(ManagedCategory.AccountsDisabled, username) == false)
+                        inventory.AddManagedItem(ManagedCategory.AccountsWithdrawn, username);
+                    continue;
                 }
+
+                _ops.DisableUser(username);
+                inventory?.AddManagedItem(ManagedCategory.AccountsDisabled, username);
+                _log.LogInformation("Account reconcile: disabled stale user '{User}'", username);
+                changes.Add(desc);
             }
             catch (Exception ex)
             {
                 _log.LogError(ex, "Account reconcile failed for '{User}'", username);
                 changes.Add($"FAILED: Reconcile-Disable '{username}' — {ex.Message}");
+                failedKeys?.Add(username);
             }
         }
         return changes;
+    }
+
+    // Nothing was cleaned up, so nothing may leave the inventory.
+    private static void KeepAll(IEnumerable<string> staleKeys, ICollection<string>? failedKeys)
+    {
+        foreach (var key in staleKeys)
+            failedKeys?.Add(key);
     }
 
     /// <summary>
@@ -292,9 +434,13 @@ public sealed class AccountEnforcer : IEnforcer
     /// that DDS previously added but are no longer in the policy.
     /// </summary>
     public List<string> ReconcileStaleGroups(
-        IReadOnlySet<string> staleGroupKeys, EnforcementMode mode)
+        IReadOnlySet<string> staleGroupKeys, EnforcementMode mode, ICollection<string>? failedKeys = null)
     {
-        if (HostStateRefusalReason() is not null) return [];
+        if (HostStateRefusalReason() is not null)
+        {
+            KeepAll(staleGroupKeys, failedKeys);
+            return [];
+        }
 
         var changes = new List<string>();
         foreach (var key in staleGroupKeys)
@@ -331,7 +477,7 @@ public sealed class AccountEnforcer : IEnforcer
                 }
 
                 var currentGroups = _ops.GetGroups(username);
-                if (currentGroups.Contains(group))
+                if (currentGroups.Contains(group, StringComparer.OrdinalIgnoreCase))
                 {
                     _ops.RemoveFromGroup(username, group);
                     _log.LogInformation("Account reconcile: removed '{User}' from '{Group}'", username, group);
@@ -341,7 +487,8 @@ public sealed class AccountEnforcer : IEnforcer
             catch (Exception ex)
             {
                 _log.LogError(ex, "Account reconcile: failed to remove '{User}' from '{Group}'", username, group);
-                changes.Add($"FAILED: {key} — {ex.Message}");
+                changes.Add($"FAILED: Reconcile-RemoveFromGroup {key} — {ex.Message}");
+                failedKeys?.Add(key);
             }
         }
         return changes;

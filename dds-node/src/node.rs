@@ -105,6 +105,37 @@ const SYNC_PAYLOAD_CACHE_CAP: usize = 10_000;
 const SYNC_MAX_TOKEN_BYTES: usize = 64 * 1024;
 const SYNC_MAX_OP_BYTES: usize = 4 * 1024;
 
+/// How the error of [`DdsNode::init`] starts when the store cannot be
+/// opened; `run_checks::start_error` turns it into a sentence.
+pub(crate) const STORE_OPEN_ERROR: &str = "failed to open the store: ";
+
+/// How many bytes of op ids [`RefusedOps`] keeps for one peer. They ride in
+/// every sync request to it, next to the ids of all known operations.
+const SYNC_REFUSED_IDS_MAX_BYTES: usize = 256 * 1024;
+
+/// Op ids one peer serves although this build never accepts their tokens:
+/// it cannot decode them, or their IDs are refused
+/// (`TokenPayload::check_ids`). A peer with an older or newer version holds
+/// them in good faith and offers them again in every round. Naming them as
+/// known in the requests to that peer keeps them from filling its capped,
+/// oldest-first responses. Per peer, because the claim "op X is a token to
+/// refuse" is only true for what this very peer holds as X: shared with
+/// other peers it would let one machine hide a genuine token of another.
+#[derive(Default)]
+struct RefusedOps {
+    ids: BTreeSet<String>,
+    bytes: usize,
+}
+
+impl RefusedOps {
+    fn insert(&mut self, op_id: String) {
+        if self.bytes + op_id.len() <= SYNC_REFUSED_IDS_MAX_BYTES && !self.ids.contains(&op_id) {
+            self.bytes += op_id.len();
+            self.ids.insert(op_id);
+        }
+    }
+}
+
 /// **R1 (single-node review 2026-10-13)** — how long a gossip publisher
 /// stays quarantined after an identity flood: the rest of the budget
 /// window. Operators revoke its admission for anything longer.
@@ -351,13 +382,13 @@ const REVOCATION_ROTATION_JITTER_SECS: u64 = 30;
 /// request-response backpressure mechanism.
 const EPOCH_KEY_FANOUT_CONCURRENCY: usize = 10;
 
-/// **NET-REDIAL-1**: how often to re-attempt `bootstrap_peers` dials when
-/// the node has no connected peers. Kademlia only dials bootstrap addrs at
-/// startup; if the anchor restarts while a member is running the member sits
-/// orphaned until it also restarts or mDNS re-discovers the anchor. This
-/// timer fires every 30 s and re-dials all configured bootstrap addrs
-/// whenever `connected_peers == 0`, so WAN-anchor members recover without
-/// needing mDNS (which is disabled by default in the member config template).
+/// **NET-REDIAL-1**: how often to re-attempt the `bootstrap_peers` that are
+/// not connected. Kademlia only dials bootstrap addrs at startup; if the
+/// anchor restarts while a member is running, the member is without it until
+/// it also restarts or mDNS re-discovers the anchor. The anchor cannot dial
+/// back: it does not know the members, and their firewalls need not let it
+/// in. So each configured address is dialed again every 30 s until it is
+/// connected, also while other machines are.
 const BOOTSTRAP_REDIAL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// **M-1 (pre-prod review 2026-07-24)** — cadence of the fast guard tick
@@ -537,6 +568,8 @@ pub struct DdsNode {
     pub dag: CausalDag,
     pub trust_graph: Arc<RwLock<TrustGraph>>,
     pub trusted_roots: BTreeSet<String>,
+    /// Which of `trusted_roots` an administrator promoted.
+    promoted_roots: BTreeSet<String>,
     pub topics: DdsTopicSet,
     pub config: NodeConfig,
     /// **M-6 (security review)**: retained admission cert + domain
@@ -557,6 +590,11 @@ pub struct DdsNode {
     sync_payloads: SyncPayloadCache,
     /// Per-peer "last outbound sync" timestamp for the cooldown throttle.
     sync_last_outbound: BTreeMap<PeerId, Instant>,
+    /// What each peer keeps offering and this build never accepts.
+    sync_refused: BTreeMap<PeerId, RefusedOps>,
+    /// Stored tokens that could not be read at the start; see
+    /// [`Self::set_unreadable_records`].
+    unreadable_records: BTreeSet<String>,
     /// **Watchdog plan Step 6 + FIX 1**: per-peer admission-retry state,
     /// `(attempts, last_send)`. `.0` counts the `AdmissionRequest`s sent to
     /// this peer in the current connection lifecycle (bumped in
@@ -789,7 +827,7 @@ pub struct DdsNode {
     /// timer can call `swarm.dial()` without re-parsing the config
     /// strings on every tick. Empty when `config.network.bootstrap_peers`
     /// is empty (e.g. on the anchor itself or on mDNS-only members).
-    bootstrap_addrs: Vec<Multiaddr>,
+    bootstrap_addrs: Vec<(PeerId, Multiaddr)>,
     /// **Z-1 Phase B — EpochKeyRelease signing**: the Ed25519 signing key
     /// extracted from the libp2p keypair at [`Self::init`]. Used by
     /// [`mint_epoch_key_release_for_recipient`] to sign every minted
@@ -938,7 +976,8 @@ impl DdsNode {
             .map_err(|e| format!("domain config: {e}"))?;
 
         // Open storage
-        let store = RedbBackend::open(config.db_path())?;
+        let store =
+            RedbBackend::open(config.db_path()).map_err(|e| format!("{STORE_OPEN_ERROR}{e}"))?;
 
         // Extract the Ed25519 signing key before the keypair is moved into
         // build_swarm. Used to sign `EpochKeyRelease` blobs so receivers can
@@ -1151,7 +1190,7 @@ impl DdsNode {
         // SecureEnclave backend (macOS, Phase A4): ECDSA-P256 key in the
         //   system keychain; requires `provision-admission-key --backend
         //   secure-enclave` to have run first.
-        // Tpm2 backend (Phase A3 — pending): returns a startup error.
+        // Tpm2 backend: not available yet, so the node does not start.
         let admission_key_provider: Box<dyn dds_core::key_provider::KeyProvider> = {
             use crate::config::AdmissionKeyBackend;
             match config.network.admission_key_backend {
@@ -1187,8 +1226,9 @@ impl DdsNode {
                 }
                 AdmissionKeyBackend::Tpm2 => {
                     return Err(
-                        "admission_key_backend = \"tpm2\" is not yet implemented (Phase A3 pending). \
-                         See docs/hardware-bound-admission-plan.md §7.2."
+                        "admission_key_backend = \"tpm2\" is not available yet. Set it to \
+                         \"software\" in the [network] section of the config file and start the \
+                         node again."
                             .into(),
                     );
                 }
@@ -1213,6 +1253,8 @@ impl DdsNode {
             trusted_roots.insert(urn.clone());
         }
 
+        let promoted_roots = config.promoted_roots.iter().cloned().collect();
+
         // Local policy-publish command channel. Bounded so a runaway HTTP
         // caller can't grow an unbounded backlog; 64 comfortably absorbs
         // interactive console publishes. The node also keeps `publish_tx`
@@ -1230,13 +1272,13 @@ impl DdsNode {
         // the raw config strings on every 30-second tick. Warn-and-skip any
         // address that fails to parse — the same behaviour as the addr-book
         // registration in `start()`.
-        let bootstrap_addrs: Vec<Multiaddr> = config
+        let bootstrap_addrs: Vec<(PeerId, Multiaddr)> = config
             .network
             .bootstrap_peers
             .iter()
             .filter_map(
                 |addr_str| match dds_net::discovery::parse_peer_multiaddr(addr_str) {
-                    Ok((_pid, addr)) => Some(addr),
+                    Ok(peer) => Some(peer),
                     Err(e) => {
                         warn!(addr = %addr_str, "NET-REDIAL-1: invalid bootstrap peer addr: {e}");
                         None
@@ -1268,10 +1310,13 @@ impl DdsNode {
                 Arc::new(RwLock::new(g))
             },
             trusted_roots,
+            promoted_roots,
             topics,
             config,
             sync_payloads: SyncPayloadCache::new(),
             sync_last_outbound: BTreeMap::new(),
+            sync_refused: BTreeMap::new(),
+            unreadable_records: BTreeSet::new(),
             admission_retry_last_outbound: BTreeMap::new(),
             admission_denied_until: BTreeMap::new(),
             identity_ledger: IdentityLedger::new(identity_limits),
@@ -1576,9 +1621,8 @@ impl DdsNode {
                 } => {
                     self.expire_probes();
                 }
-                // **NET-REDIAL-1**: re-dial bootstrap peers when orphaned.
-                // Fires every BOOTSTRAP_REDIAL_INTERVAL; is a no-op when
-                // bootstrap_addrs is empty or when we already have peers.
+                // **NET-REDIAL-1**: re-dial the bootstrap peers that are not
+                // connected. Fires every BOOTSTRAP_REDIAL_INTERVAL.
                 _ = bootstrap_redial.tick() => {
                     self.try_bootstrap_redial();
                 }
@@ -1610,20 +1654,26 @@ impl DdsNode {
             .map_err(|e| format!("{e}"))
     }
 
-    /// **NET-REDIAL-1**: attempt to re-dial all configured bootstrap peers.
-    /// Called from the periodic `run()` timer arm when `connected_peers == 0`.
-    /// Exposed as `pub` so integration tests can call it directly without
-    /// running the full async timer loop.
+    /// **NET-REDIAL-1**: dial each configured bootstrap peer that is not
+    /// connected. Called from the periodic `run()` timer arm. Exposed as
+    /// `pub` so integration tests can call it directly without running the
+    /// full async timer loop.
     pub fn try_bootstrap_redial(&mut self) {
-        if self.bootstrap_addrs.is_empty() || self.swarm.connected_peers().count() != 0 {
-            return;
-        }
-        for addr in self.bootstrap_addrs.clone() {
+        for addr in self.bootstrap_addrs_to_dial() {
             debug!(%addr, "NET-REDIAL-1: re-dialing bootstrap peer");
             if let Err(e) = self.swarm.dial(addr.clone()) {
                 warn!(%addr, "NET-REDIAL-1: dial error: {e}");
             }
         }
+    }
+
+    /// The configured addresses of the bootstrap peers that are not connected.
+    pub fn bootstrap_addrs_to_dial(&self) -> Vec<Multiaddr> {
+        self.bootstrap_addrs
+            .iter()
+            .filter(|(peer, _)| *peer != self.peer_id && !self.swarm.is_connected(peer))
+            .map(|(_, addr)| addr.clone())
+            .collect()
     }
 
     /// **NET-REDIAL-1**: number of parsed bootstrap peer addresses retained
@@ -1781,6 +1831,8 @@ impl DdsNode {
                 // Drop the cooldown so a fresh reconnect immediately
                 // re-syncs without waiting out the throttle.
                 self.sync_last_outbound.remove(&peer_id);
+                // Learned again within a round or two after a reconnect.
+                self.sync_refused.remove(&peer_id);
                 // Watchdog plan Step 6: same reasoning — a fresh
                 // reconnect should get an immediate admission retry
                 // rather than waiting out a cooldown left over from
@@ -3193,6 +3245,12 @@ impl DdsNode {
         Ok(())
     }
 
+    /// When this node's membership certificate runs out (Unix seconds),
+    /// for the local API to report. `None` when it does not.
+    pub fn admission_expires_at(&self) -> Option<u64> {
+        self.admission_cert.body.expires_at
+    }
+
     /// Hand out a [`PublishCommand`] sender clone for the HTTP API task.
     /// Mirrors [`Self::manual_rotate`]'s `Arc::clone` sharing: `main.rs`
     /// clones this before spawning `http::serve` so the policy-publish
@@ -3389,6 +3447,7 @@ impl DdsNode {
         let changed = crate::service::reconcile_roots_against_graph(
             &g,
             &mut self.trusted_roots,
+            &mut self.promoted_roots,
             self.config.bootstrap_admin_urn.as_deref(),
         );
         drop(g);
@@ -3399,6 +3458,15 @@ impl DdsNode {
             );
         }
         changed
+    }
+
+    /// Take over the roots the local API arrived at when it loaded the
+    /// store. It saw approvals that had run out before they were removed.
+    pub fn adopt_roots(&mut self, roots: BTreeSet<String>, promoted: BTreeSet<String>) {
+        self.trusted_roots = roots;
+        self.trusted_roots
+            .extend(self.config.bootstrap_admin_urn.clone());
+        self.promoted_roots = promoted;
     }
 
     /// **M-5 test hook.** Drive the expiry-aware reconcile directly.
@@ -3480,6 +3548,7 @@ impl DdsNode {
             crate::service::reconcile_roots_against_graph(
                 &g,
                 &mut self.trusted_roots,
+                &mut self.promoted_roots,
                 self.config.bootstrap_admin_urn.as_deref(),
             )
         };
@@ -3672,7 +3741,16 @@ impl DdsNode {
         }
         let graph_err = {
             let mut g = self.trust_graph.write().expect("trust_graph poisoned");
-            g.add_token(token.clone()).err()
+            let refused = g.add_token(token.clone()).err();
+            if matches!(&refused, Some(dds_core::trust::TrustError::DuplicateJti(_)))
+                && g.holds_token(&token)
+            {
+                // It came by sync before. Nothing was refused, so there is
+                // nothing to warn about and nothing to audit.
+                debug!(jti = %token.payload.jti, "token is known already");
+                return IngestOutcome::Duplicate;
+            }
+            refused
         };
         if let Some(e) = graph_err {
             warn!("trust graph rejected token: {e}");
@@ -4005,15 +4083,16 @@ impl DdsNode {
         self.sync_payloads.remove(&op_id);
     }
 
-    /// Whether a stored token can no longer be merged by any peer: it is
-    /// expired, or it is a revocation whose target is no longer in the
+    /// Whether a stored token can no longer be merged by any peer: its IDs
+    /// are refused (an older version stored it), it is expired, or it is a
+    /// revocation whose target is no longer in the
     /// store (pruned or retired) or is itself expired. Such tokens are
     /// retired at startup instead of being seeded into the DAG and the
     /// sync cache (third review round, 2026-10-17). Store I/O errors
     /// other than "not found" never count as dead.
     fn stored_token_is_dead(&self, token: &Token, now: u64) -> bool {
         let expired = |t: &Token| t.payload.exp.is_some_and(|exp| now > exp);
-        if expired(token) {
+        if expired(token) || token.payload.check_ids().is_err() {
             return true;
         }
         if token.payload.kind != TokenKind::Revoke {
@@ -4077,8 +4156,9 @@ impl DdsNode {
                         }
                     }
                 }
+                // `LocalService` names it in the log.
                 Err(e) => {
-                    warn!("seed_dag_from_store: get_token for {id}: {e}");
+                    debug!("seed_dag_from_store: get_token for {id}: {e}");
                     continue;
                 }
             };
@@ -4152,6 +4232,29 @@ impl DdsNode {
         info!(seeded = self.dag.len(), "seeded DAG from operation store");
     }
 
+    /// Take note of the stored tokens [`LocalService`] could not read. Their
+    /// operations are forgotten, so that the next sync with a machine that
+    /// has them brings them again; the rows stay for a version that can
+    /// read them. Until they are readable no identity is pruned: a missing
+    /// approval would make people look like nobody ever approved them.
+    ///
+    /// [`LocalService`]: crate::service::LocalService
+    pub fn set_unreadable_records<'a>(&mut self, jtis: impl IntoIterator<Item = &'a str>) {
+        self.unreadable_records = jtis.into_iter().map(String::from).collect();
+        for jti in &self.unreadable_records {
+            let op_id = dds_net::sync::canonical_op_id(jti);
+            self.dag.remove(&op_id);
+            self.sync_payloads.remove(&op_id);
+        }
+    }
+
+    fn has_unreadable_records(&self) -> bool {
+        let g = self.trust_graph.read().expect("trust_graph poisoned");
+        self.unreadable_records
+            .iter()
+            .any(|jti| crate::service::is_unreadable(&self.store, &g, jti))
+    }
+
     /// Ensure every stored token has its canonical `op-<jti>` operation
     /// materialized in the DAG and persisted. See the call site in
     /// [`Self::seed_dag_from_store`] for the divergence this repairs.
@@ -4176,7 +4279,7 @@ impl DdsNode {
             let token = match self.store.get_token(&jti) {
                 Ok(t) => t,
                 Err(e) => {
-                    warn!("reconcile_missing_operations: get_token {jti}: {e}");
+                    debug!("reconcile_missing_operations: get_token {jti}: {e}");
                     continue;
                 }
             };
@@ -4699,6 +4802,10 @@ impl DdsNode {
             return crate::expiry::PruneStats::default();
         }
         self.last_unanchored_prune = Instant::now();
+        if self.has_unreadable_records() {
+            debug!("no unanchored-identity prune while stored records cannot be read");
+            return crate::expiry::PruneStats::default();
+        }
         let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
             Ok(d) => d.as_secs(),
             Err(e) => {
@@ -5047,10 +5154,14 @@ impl DdsNode {
         }
     }
 
-    /// Build a sync request from local DAG state.
-    fn build_sync_request(&self) -> SyncRequest {
+    /// Build a sync request to `peer` from local DAG state.
+    fn build_sync_request(&self, peer: &PeerId) -> SyncRequest {
+        let mut known_op_ids = self.dag.operation_ids();
+        if let Some(refused) = self.sync_refused.get(peer) {
+            known_op_ids.extend(refused.ids.iter().cloned());
+        }
         SyncRequest {
-            known_op_ids: self.dag.operation_ids(),
+            known_op_ids,
             heads: self.dag.heads().clone(),
         }
     }
@@ -5086,20 +5197,12 @@ impl DdsNode {
         // Advertise everything we have EXCEPT the probed ops. Do NOT
         // touch `sync_last_outbound` — probes must neither consume nor
         // reset the anti-entropy cooldown.
-        let known: BTreeSet<String> = self
-            .dag
-            .operation_ids()
-            .into_iter()
-            .filter(|id| !target_op_ids.contains(id))
-            .collect();
         let seq = self.probe_seq;
         self.probe_seq += 1;
         let mut outstanding = 0usize;
         for peer in peers.into_iter().take(PROBE_MAX_PEERS) {
-            let req = SyncRequest {
-                known_op_ids: known.clone(),
-                heads: self.dag.heads().clone(),
-            };
+            let mut req = self.build_sync_request(&peer);
+            req.known_op_ids.retain(|id| !target_op_ids.contains(id));
             let req_id = self.swarm.behaviour_mut().sync.send_request(&peer, req);
             self.probe_pending.insert(req_id, (seq, peer));
             outstanding += 1;
@@ -5293,7 +5396,7 @@ impl DdsNode {
                 return;
             }
         }
-        let req = self.build_sync_request();
+        let req = self.build_sync_request(&peer);
         let req_id = self.swarm.behaviour_mut().sync.send_request(&peer, req);
         self.sync_last_outbound.insert(peer, now);
         debug!(%peer, ?req_id, "sync: sent request");
@@ -5701,6 +5804,7 @@ impl DdsNode {
         // run the same gate — otherwise an attacker who hits a peer's
         // sync protocol (bypassing the gossip mesh) can still seed
         // rogue policy/software tokens into every node they sync with.
+        let mut never_accepted: Vec<String> = Vec::new();
         let payloads: Vec<SyncPayload> = resp
             .payloads
             .into_iter()
@@ -5719,17 +5823,31 @@ impl DdsNode {
                     crate::telemetry::record_sync_payloads_rejected("oversized");
                     return false;
                 }
+                // Bounded depth: peer-supplied (I-6).
+                let op = dds_core::cbor_bounded::from_reader::<Operation, _>(
+                    payload.op_bytes.as_slice(),
+                )
+                .ok();
                 let token = match Token::from_cbor(&payload.token_bytes) {
                     Ok(t) => t,
-                    Err(_) => return true, // let apply_sync_payloads surface the error
+                    Err(_) => {
+                        // Perhaps the format of a newer version.
+                        never_accepted.extend(op.map(|op| op.id));
+                        return true; // let apply_sync_payloads surface the error
+                    }
                 };
+                // Mirror of the gate gossip runs through `Token::validate`.
+                if let Err(e) = token.payload.check_ids() {
+                    warn!(%peer, jti = %token.payload.jti, "sync: dropping payload: {e}");
+                    crate::telemetry::record_sync_payloads_rejected("unprintable_id");
+                    never_accepted.extend(op.map(|op| op.id));
+                    return false;
+                }
                 // **Single-node review 2026-10-13 — op/token binding**: the
                 // same gate `ingest_operation` runs on gossip. An op that
                 // fails to decode is left for `apply_sync_payloads_with_graph`
-                // to report. Bounded depth: peer-supplied (I-6).
-                if let Ok(op) = dds_core::cbor_bounded::from_reader::<Operation, _>(
-                    payload.op_bytes.as_slice(),
-                ) {
+                // to report.
+                if let Some(op) = op {
                     if let Err(e) = dds_net::sync::validate_op_binding(&op, &token) {
                         warn!(
                             %peer,
@@ -5829,6 +5947,12 @@ impl DdsNode {
                 true
             })
             .collect();
+        if !never_accepted.is_empty() {
+            let refused = self.sync_refused.entry(peer).or_default();
+            for op_id in never_accepted {
+                refused.insert(op_id);
+            }
+        }
         // **R1** — stale-unanchored and fresh-identity-budget gates.
         let payloads = self.apply_identity_gates(peer, payloads);
         if payloads.is_empty() {
@@ -5991,6 +6115,7 @@ impl DdsNode {
             tokens_stored = result.tokens_stored,
             revocations_applied = result.revocations_applied,
             burns_applied = result.burns_applied,
+            already_held = result.already_held,
             err_count = result.errors.len(),
             "sync: applied response"
         );
@@ -7757,6 +7882,7 @@ mod publisher_identity_gate_tests {
     fn make_software_token(publisher_identity: Option<PublisherIdentity>) -> Token {
         let ident = Identity::generate("publisher", &mut OsRng);
         let pkg = SoftwareAssignment {
+            published_at: None,
             package_id: "com.example.app".to_string(),
             display_name: "Example".to_string(),
             version: "1.0.0".to_string(),
@@ -8438,6 +8564,7 @@ mod admission_cert_revocation_epoch_rotation_tests {
             },
             trusted_roots: Vec::new(),
             bootstrap_admin_urn: None,
+            promoted_roots: Vec::new(),
             identity_path: None,
             expiry_scan_interval_secs: 60,
             unanchored_identity_ttl_days: 0,
@@ -8694,6 +8821,7 @@ mod timing_config_validation_tests {
             },
             trusted_roots: Vec::new(),
             bootstrap_admin_urn: None,
+            promoted_roots: Vec::new(),
             identity_path: None,
             expiry_scan_interval_secs: 60,
             unanchored_identity_ttl_days: 0,
@@ -8841,6 +8969,7 @@ mod r5_sync_quorum_replay_tests {
             },
             trusted_roots,
             bootstrap_admin_urn: None,
+            promoted_roots: Vec::new(),
             identity_path: None,
             expiry_scan_interval_secs: 60,
             unanchored_identity_ttl_days: 0,
@@ -10487,6 +10616,219 @@ mod r5_sync_quorum_replay_tests {
         });
     }
 
+    /// A token as a hostile or older machine makes it: nothing checks its
+    /// IDs.
+    fn hostile_attest(label: &str, jti: &str) -> Token {
+        let ident = Identity::generate(label, &mut OsRng);
+        let mut payload = attest_at(&Identity::generate("x", &mut OsRng), now_unix()).payload;
+        payload.iss = ident.id.to_urn();
+        payload.iss_key = ident.public_key.clone();
+        payload.sub = ident.id.to_urn();
+        payload.jti = jti.into();
+        Token::sign_unchecked(payload, &ident.signing_key)
+    }
+
+    /// IDs are printed in lists, logs and questions to admins, so one that
+    /// can start a line or reverse the text is refused wherever it comes
+    /// from. One with a space keeps working: such identities exist.
+    #[test]
+    fn ids_that_forge_text_are_refused_on_every_path() {
+        run_with_time(|| {
+            let _g = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            unsafe { std::env::remove_var(REQUIRE_ENCRYPTED_KEYS_ENV) };
+            let root = Identity::generate("root", &mut OsRng);
+            let dkey = dds_domain::DomainKey::from_secret_bytes("ids.local", [35u8; 32]);
+            let (mut node, _dir) = make_node(&dkey, vec![root.id.to_urn()]);
+            let peer = PeerId::random();
+            let hostile = [
+                hostile_attest("jane", "attest-jane\n  urn:x  approved"),
+                hostile_attest("jane\u{202e}nimda", "attest-1"),
+                hostile_attest("jane\u{2028}", "attest-2"),
+            ];
+            let spaced = [
+                hostile_attest("front desk", "attest-front desk-1"),
+                hostile_attest("front desk", "attest-front desk-2"),
+            ];
+            let known = |node: &DdsNode| -> BTreeSet<String> {
+                let g = node.trust_graph.read().unwrap();
+                g.attestations_iter()
+                    .map(|t| t.payload.jti.clone())
+                    .collect()
+            };
+
+            // Gossip.
+            for t in hostile.iter().chain(&spaced[..1]) {
+                let p = canonical_payload(t);
+                node.ingest_operation(&p.op_bytes, &p.token_bytes, None);
+            }
+            let mut expected = BTreeSet::from(["attest-front desk-1".to_string()]);
+            assert_eq!(known(&node), expected);
+            // Sync.
+            let batch = hostile.iter().chain(&spaced[1..]).map(canonical_payload);
+            node.apply_decrypted_sync_response(peer, sync_response(batch.collect()));
+            expected.insert("attest-front desk-2".to_string());
+            assert_eq!(known(&node), expected);
+            // The two other topics.
+            for (kind, revokes) in [
+                (TokenKind::Revoke, Some("attest-1\nx".to_string())),
+                (TokenKind::Burn, None),
+            ] {
+                let burn = kind == TokenKind::Burn;
+                let mut p = hostile_attest("jane", "r\u{9b}1").payload;
+                p.kind = kind;
+                p.revokes = revokes;
+                let ident = Identity::generate("jane", &mut OsRng);
+                p.iss = ident.id.to_urn();
+                p.iss_key = ident.public_key.clone();
+                let bytes = Token::sign_unchecked(p, &ident.signing_key)
+                    .to_cbor()
+                    .unwrap();
+                if burn {
+                    node.ingest_burn(&bytes, None);
+                } else {
+                    node.ingest_revocation(&bytes, None);
+                }
+                assert!(!node.store.has_token("r\u{9b}1"));
+            }
+            assert_eq!(known(&node), expected);
+
+            // Load: what an older version stored is removed, so that it is
+            // not served to others either.
+            for t in &hostile {
+                node.store.put_token(t).unwrap();
+                node.store
+                    .put_operation(&synthetic_op_for_token(t))
+                    .unwrap();
+            }
+            node.seed_dag_from_store();
+            let stored = node.store.list_tokens(None).unwrap();
+            assert_eq!(stored.into_iter().collect::<BTreeSet<_>>(), expected);
+            assert_eq!(
+                served_op_ids(&node, BTreeSet::new()),
+                expected.iter().map(|jti| format!("op-{jti}")).collect()
+            );
+        });
+    }
+
+    /// An older machine keeps serving tokens this version refuses, oldest
+    /// first and in pages of limited size. They must not keep a newer
+    /// genuine token from ever arriving.
+    #[test]
+    fn refused_tokens_do_not_block_the_sync() {
+        run_with_time(|| {
+            let _g = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            unsafe { std::env::remove_var(REQUIRE_ENCRYPTED_KEYS_ENV) };
+            let root = Identity::generate("root", &mut OsRng);
+            let dkey = dds_domain::DomainKey::from_secret_bytes("paging.local", [36u8; 32]);
+            let (mut node, _dir) = make_node(&dkey, vec![root.id.to_urn()]);
+            let (mut old, _dir2) = make_node(&dkey, vec![root.id.to_urn()]);
+            let refused = SYNC_MAX_RESPONSE_ENTRIES + 5;
+            let ident = Identity::generate("jane", &mut OsRng);
+            let template = attest_at(&ident, now_unix()).payload;
+            for i in 0..refused {
+                let mut payload = template.clone();
+                payload.jti = format!("a{i}\n");
+                let t = Token::sign_unchecked(payload, &ident.signing_key);
+                // Every other one is of a format this version cannot decode.
+                let bytes = if i % 2 == 0 {
+                    t.to_cbor().unwrap()
+                } else {
+                    b"\xffnewer".to_vec()
+                };
+                let op = synthetic_op_for_token(&t);
+                old.cache_sync_payload(&op.id, &op, &bytes);
+            }
+            let genuine = attest_at(&Identity::generate("bob", &mut OsRng), now_unix());
+            let op = synthetic_op_for_token(&genuine);
+            old.cache_sync_payload(&op.id, &op, &genuine.to_cbor().unwrap());
+
+            let peer = PeerId::random();
+            for _ in 0..2 {
+                let request = node.build_sync_request(&peer);
+                let response = old.build_sync_response_for_tests(&request);
+                node.apply_decrypted_sync_response(peer, response);
+            }
+            assert!(knows(&node, &genuine.payload.iss));
+            // Nothing is sent again in the next round.
+            let request = node.build_sync_request(&peer);
+            assert!(served_op_ids(&old, request.known_op_ids).is_empty());
+            // What one machine says about an ID hides nothing at another.
+            let other = node.build_sync_request(&PeerId::random());
+            assert_eq!(other.known_op_ids, BTreeSet::from([op.id]));
+        });
+    }
+
+    /// A record that cannot be read arrives again from another machine, is
+    /// repaired in the store, and until then nobody is removed because
+    /// their approval seems to be missing.
+    #[test]
+    fn an_unreadable_record_is_repaired_by_the_next_sync() {
+        run_with_time(|| {
+            let _g = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            unsafe { std::env::remove_var(REQUIRE_ENCRYPTED_KEYS_ENV) };
+            let root = Identity::generate("root", &mut OsRng);
+            let dkey = dds_domain::DomainKey::from_secret_bytes("repair.local", [37u8; 32]);
+            let (mut node, _dir) = make_node(&dkey, vec![root.id.to_urn()]);
+            node.config.unanchored_identity_ttl_days = 30;
+            let old = now_unix() - 40 * 86_400;
+            let user = Identity::generate("user", &mut OsRng);
+            let user_tok = attest_at(&user, old);
+            let root_tok = attest_at(&root, old);
+            let vouch = make_vouch(&root, &user, &user_tok, "dds:session", "v-repair");
+            let mut broken = vouch.to_cbor().unwrap();
+            *broken.last_mut().unwrap() ^= 1;
+            for damaged in [b"\xff".to_vec(), broken] {
+                *node.trust_graph.write().unwrap() = TrustGraph::new();
+                for t in [&user_tok, &root_tok, &vouch] {
+                    node.store.put_token(t).unwrap();
+                    let _ = node.store.put_operation(&synthetic_op_for_token(t));
+                }
+                node.store.put_token_bytes("v-repair", &damaged).unwrap();
+                node.seed_dag_from_store();
+                let service = crate::service::LocalService::new(
+                    Identity::generate("node", &mut OsRng),
+                    Arc::clone(&node.trust_graph),
+                    BTreeSet::from([root.id.to_urn()]),
+                    node.store.clone(),
+                );
+                node.set_unreadable_records(service.unreadable_records());
+                assert_eq!(service.unreadable_records(), ["v-repair"]);
+                let device = "urn:vouchsafe:pc.x";
+                assert!(service.list_applicable_linux_policies(device).is_err());
+                assert_eq!(
+                    node.prune_unanchored_identities_for_tests()
+                        .identities_pruned,
+                    0,
+                    "the approval is there, it only cannot be read"
+                );
+
+                let peer = PeerId::random();
+                let request = node.build_sync_request(&peer);
+                assert!(!request.known_op_ids.contains("op-v-repair"));
+                node.apply_decrypted_sync_response(
+                    peer,
+                    sync_response(vec![canonical_payload(&vouch)]),
+                );
+                assert_eq!(service.unreadable_records(), Vec::<&str>::new());
+                assert!(service.list_applicable_linux_policies(device).is_ok());
+                let stored = node.store.get_token("v-repair").unwrap();
+                assert_eq!(stored.validate(), Ok(()));
+                assert_eq!(
+                    node.prune_unanchored_identities_for_tests()
+                        .identities_pruned,
+                    0
+                );
+                assert!(knows(&node, &user.id.to_urn()));
+            }
+        });
+    }
+
     /// A delegated admin cannot keep itself a root after its promotion is
     /// revoked, whether by a self-vouch or by a mutual vouch with another
     /// delegated admin, on the token path or the periodic pass; a sub-admin
@@ -10782,6 +11124,46 @@ mod r5_sync_quorum_replay_tests {
         });
     }
 
+    /// A token that sync delivered first and gossip after it is no
+    /// rejection, so it does not fill the audit chain with false alarms.
+    #[test]
+    fn a_token_known_from_sync_is_not_audited_as_rejected() {
+        run_with_time(|| {
+            let _g = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            unsafe { std::env::remove_var(REQUIRE_ENCRYPTED_KEYS_ENV) };
+            use dds_store::traits::AuditStore;
+            let root = Identity::generate("root", &mut OsRng);
+            let dkey = dds_domain::DomainKey::from_secret_bytes("twice.local", [41u8; 32]);
+            let (mut node, _dir) = make_node(&dkey, vec![root.id.to_urn()]);
+            node.set_node_identity(Identity::generate("node-self", &mut OsRng));
+            let user = Identity::generate("user", &mut OsRng);
+            let token = attest_at(&user, now_unix());
+            let p = canonical_payload(&token);
+            node.apply_decrypted_sync_response(PeerId::random(), sync_response(vec![p.clone()]));
+            let rejections = |node: &DdsNode| {
+                let entries = node.store.list_audit_entries().unwrap();
+                entries
+                    .iter()
+                    .filter(|e| e.action == "attest.rejected")
+                    .count()
+            };
+            assert_eq!(
+                node.ingest_operation(&p.op_bytes, &p.token_bytes, None),
+                IngestOutcome::Duplicate
+            );
+            assert_eq!(rejections(&node), 0);
+
+            // Another token under the same JTI is one.
+            let mut other = token.payload.clone();
+            other.sub = "urn:vouchsafe:somebody-else".into();
+            let p = canonical_payload(&Token::sign(other, &user.signing_key).unwrap());
+            node.ingest_operation(&p.op_bytes, &p.token_bytes, None);
+            assert_eq!(rejections(&node), 1);
+        });
+    }
+
     /// A rejection is recorded in the local audit chain as a digest, not
     /// the attacker's bytes, and only up to the per-window limit; a junk
     /// payload on the audit topic is not relayed.
@@ -11027,6 +11409,7 @@ mod publish_seed_roots_tests {
             },
             trusted_roots,
             bootstrap_admin_urn,
+            promoted_roots: Vec::new(),
             identity_path: None,
             expiry_scan_interval_secs: 60,
             unanchored_identity_ttl_days: 0,
@@ -11097,6 +11480,7 @@ mod publish_seed_roots_tests {
 
     fn make_windows_policy(publisher: &Identity, jti: &str) -> Token {
         let doc = WindowsPolicyDocument {
+            published_at: None,
             policy_id: "windows/claim/test".to_string(),
             display_name: "New account: test".to_string(),
             version: 1,

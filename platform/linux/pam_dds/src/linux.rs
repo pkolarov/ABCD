@@ -7,9 +7,11 @@
 //! process which already has `libpam` loaded.
 
 use libc::{c_char, c_int, c_void};
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 
-use crate::{HelperOutcome, parse_module_args};
+use crate::conversation::{self, PamConv};
+use crate::login::{self, LoginResult};
+use crate::parse_module_args;
 
 // ─── PAM constants (Linux-PAM / POSIX) ───────────────────────────────────────
 
@@ -19,6 +21,13 @@ const PAM_SYSTEM_ERR: c_int = 4;
 
 /// `pam_get_item(3)` item identifier for the username.
 const PAM_USER: c_int = 2;
+/// `pam_get_item(3)` item identifier for the machine the person is at. `sshd`
+/// sets it; it is missing for a login at this machine.
+const PAM_RHOST: c_int = 4;
+/// `pam_get_item(3)` item identifier for the conversation function.
+const PAM_CONV: c_int = 5;
+/// Flag: the program wants no messages on the screen.
+const PAM_SILENT: c_int = 0x8000;
 
 // ─── PAM runtime symbols provided by the calling framework ───────────────────
 //
@@ -40,19 +49,44 @@ pub struct PamHandle {
 
 // ─── internal helpers ─────────────────────────────────────────────────────────
 
-/// Extract the authenticated username from the PAM stack.
+/// Read `PAM_USER` or `PAM_RHOST` from the PAM stack.
 ///
-/// Returns `None` if `pam_get_item` fails or returns a null pointer.
-fn get_pam_user(pamh: *const PamHandle) -> Option<String> {
-    let mut user_ptr: *const c_void = std::ptr::null();
-    let ret = unsafe { pam_get_item(pamh, PAM_USER, &mut user_ptr) };
-    if ret != PAM_SUCCESS || user_ptr.is_null() {
+/// Returns `None` if it is not set or empty.
+fn get_pam_text(pamh: *const PamHandle, item: c_int) -> Option<String> {
+    let mut text_ptr: *const c_void = std::ptr::null();
+    let ret = unsafe { pam_get_item(pamh, item, &mut text_ptr) };
+    if ret != PAM_SUCCESS || text_ptr.is_null() {
         return None;
     }
     // SAFETY: PAM guarantees the pointer is a valid NUL-terminated C string
     // for the lifetime of the PAM transaction.
-    let c_str = unsafe { CStr::from_ptr(user_ptr as *const c_char) };
-    Some(c_str.to_string_lossy().into_owned())
+    let c_str = unsafe { CStr::from_ptr(text_ptr as *const c_char) };
+    Some(c_str.to_string_lossy().into_owned()).filter(|t| !t.is_empty())
+}
+
+/// How to talk to the person; null when the program has no conversation.
+fn get_conversation(pamh: *const PamHandle) -> *const PamConv {
+    let mut conv: *const c_void = std::ptr::null();
+    let ret = unsafe { pam_get_item(pamh, PAM_CONV, &mut conv) };
+    if ret == PAM_SUCCESS {
+        conv.cast()
+    } else {
+        std::ptr::null()
+    }
+}
+
+/// Write the detail for the administrator to the system log.
+fn log(line: &str) {
+    if let Ok(line) = CString::new(format!("pam_dds: {line}")) {
+        // SAFETY: fixed format and valid NUL-terminated strings.
+        unsafe {
+            libc::syslog(
+                libc::LOG_AUTHPRIV | libc::LOG_NOTICE,
+                c"%s".as_ptr(),
+                line.as_ptr(),
+            );
+        }
+    }
 }
 
 /// Convert the raw `argc`/`argv` arguments forwarded by the PAM framework
@@ -79,7 +113,7 @@ unsafe fn collect_pam_args(argc: c_int, argv: *const *const c_char) -> Vec<Strin
 /// 2. Resolve the `dds-pam-helper` binary (from the `helper=` arg or
 ///    a fixed search path list).
 /// 3. Invoke the helper with `--node-sock` and `--user` arguments.
-/// 4. Parse the helper's stdout as [`HelperOutcome`] JSON.
+/// 4. Parse the helper's stdout as [`crate::HelperOutcome`] JSON.
 /// 5. Return `PAM_SUCCESS` only when `ok == true` **and** the helper's
 ///    `authorized_user` equals `PAM_USER` (F4, 2026-09-07 review: the node
 ///    authorized this DDS subject for exactly this Unix account);
@@ -88,7 +122,7 @@ unsafe fn collect_pam_args(argc: c_int, argv: *const *const c_char) -> Vec<Strin
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // PAM ABI: extern "C" entry points cannot be unsafe fn
 pub extern "C" fn pam_sm_authenticate(
     pamh: *mut PamHandle,
-    _flags: c_int,
+    flags: c_int,
     argc: c_int,
     argv: *const *const c_char,
 ) -> c_int {
@@ -96,35 +130,28 @@ pub extern "C" fn pam_sm_authenticate(
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
     let module_args = parse_module_args(&arg_refs);
 
-    let username = match get_pam_user(pamh) {
-        Some(u) if !u.is_empty() => u,
-        _ => return PAM_AUTH_ERR,
+    let Some(username) = get_pam_text(pamh, PAM_USER) else {
+        return PAM_AUTH_ERR;
     };
 
-    let helper = match module_args.resolve_helper() {
-        Some(h) => h,
-        None => {
-            // dds-pam-helper not found — fail closed rather than open.
-            return PAM_SYSTEM_ERR;
-        }
+    let conv = if flags & PAM_SILENT == 0 {
+        get_conversation(pamh)
+    } else {
+        std::ptr::null()
     };
-
-    let mut cmd = std::process::Command::new(&helper);
-    cmd.arg("--node-sock")
-        .arg(module_args.resolved_node_sock())
-        .arg("--user")
-        .arg(&username);
-    if let Some(device_urn) = &module_args.device_urn {
-        cmd.arg("--device-urn").arg(device_urn);
-    }
-    let result = cmd.output();
-
+    let result = login::log_in(
+        &module_args,
+        &username,
+        get_pam_text(pamh, PAM_RHOST).is_some(),
+        login::HELPER_LIMIT,
+        // SAFETY: null or this transaction's PAM_CONV item.
+        &mut |notice| unsafe { conversation::show(conv, &notice) },
+        &mut log,
+    );
     match result {
-        Ok(out) if out.status.success() => match HelperOutcome::from_stdout(&out.stdout) {
-            Some(outcome) if outcome_authorizes(&outcome, &username) => PAM_SUCCESS,
-            _ => PAM_AUTH_ERR,
-        },
-        _ => PAM_AUTH_ERR,
+        LoginResult::Allowed => PAM_SUCCESS,
+        LoginResult::Denied => PAM_AUTH_ERR,
+        LoginResult::Broken => PAM_SYSTEM_ERR,
     }
 }
 
@@ -156,34 +183,4 @@ pub extern "C" fn pam_sm_acct_mgmt(
     _argv: *const *const c_char,
 ) -> c_int {
     PAM_SUCCESS
-}
-
-/// **F4 (2026-09-07 security review).** A helper outcome authenticates
-/// `pam_user` only when the helper succeeded *and* the node authorized the
-/// DDS subject for exactly that Unix account. A success without an
-/// `authorized_user`, or for a different account, is a failure.
-pub fn outcome_authorizes(outcome: &HelperOutcome, pam_user: &str) -> bool {
-    outcome.ok && outcome.authorized_user.as_deref() == Some(pam_user)
-}
-
-#[cfg(test)]
-mod authz_tests {
-    use super::*;
-
-    fn outcome(ok: bool, user: Option<&str>) -> HelperOutcome {
-        HelperOutcome {
-            ok,
-            session_id: Some("sess-1".into()),
-            error: None,
-            authorized_user: user.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn success_requires_the_requested_account() {
-        assert!(outcome_authorizes(&outcome(true, Some("alice")), "alice"));
-        assert!(!outcome_authorizes(&outcome(true, Some("alice")), "root"));
-        assert!(!outcome_authorizes(&outcome(true, None), "alice"));
-        assert!(!outcome_authorizes(&outcome(false, Some("alice")), "alice"));
-    }
 }

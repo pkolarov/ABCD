@@ -16,6 +16,7 @@ namespace EVENT_ID
     constexpr DWORD AUTH_TIMEOUT            = 3002;
     constexpr DWORD DDS_NODE_UNREACHABLE    = 4000;
     constexpr DWORD SERVICE_START_FAILED    = 4001;
+    constexpr DWORD USER_LIST_TOO_LONG      = 4002;
     constexpr DWORD USER_ENROLLED           = 5000;
     constexpr DWORD USER_UNENROLLED         = 5001;
 }

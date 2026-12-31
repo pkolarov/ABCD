@@ -13,6 +13,9 @@ namespace DDS.PolicyAgent.Linux.Enforcers;
 ///   - Unit name must be a safe single-component name with a recognised suffix.
 ///   - Drop-in filenames must pass the same single-component safety check as sudoers.
 ///   - After writing any drop-in the daemon is reloaded.
+///   - A drop-in that somebody else already put there with the same content is reported as
+///     `systemd:dropinexists`, so it is not recorded as written by DDS and stays when the
+///     policy is withdrawn.
 [SupportedOSPlatform("linux")]
 public sealed class SystemdEnforcer
 {
@@ -24,6 +27,7 @@ public sealed class SystemdEnforcer
         };
 
     private const string DefaultDropinBase = "/etc/systemd/system";
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly ICommandRunner _runner;
     private readonly bool _auditOnly;
@@ -39,200 +43,209 @@ public sealed class SystemdEnforcer
         _dropinBase = dropinBase ?? DefaultDropinBase;
     }
 
-    public async Task<List<string>> ApplyAsync(
-        IReadOnlyList<JsonElement> directives, CancellationToken ct)
+    /// <param name="memory">What earlier attempts at this policy version already restarted.</param>
+    /// <param name="unitFilesWritten">The files section of the policy wrote unit files.</param>
+    /// <param name="managedDropins">Drop-ins ("unit/stem") DDS wrote and still manages.</param>
+    public async Task<List<DirectiveResult>> ApplyAsync(
+        IReadOnlyList<JsonElement> directives, CancellationToken ct, RestartMemory? memory = null,
+        bool unitFilesWritten = false, IReadOnlySet<string>? managedDropins = null)
     {
-        var applied = new List<string>();
-        var needReload = false;
+        memory ??= new RestartMemory();
+        var needReload = unitFilesWritten && directives.Count > 0;
 
-        foreach (var d in directives)
+        // systemd keeps using the old unit configuration until it is told to reload, so
+        // this must happen before a unit is started or restarted, not only at the end.
+        async Task ReloadIfNeededAsync(List<DirectiveResult> results)
         {
-            var unit   = d.TryGetProperty("unit",   out var u) ? u.GetString() : null;
-            var action = d.TryGetProperty("action", out var a) ? a.GetString() : null;
-
-            if (string.IsNullOrWhiteSpace(unit) || string.IsNullOrWhiteSpace(action))
-            {
-                _log.LogWarning("SystemdEnforcer: directive missing unit or action; skipping");
-                continue;
-            }
-
-            if (!IsSafeUnitName(unit))
-            {
-                _log.LogWarning("SystemdEnforcer: unsafe unit name {U}; skipping", unit);
-                continue;
-            }
-
-            var pfx = _auditOnly ? "[AUDIT] " : "";
-            switch (action)
-            {
-                case "Enable":
-                    await RunCtlOrLogAsync("enable", unit, ct).ConfigureAwait(false);
-                    applied.Add($"{pfx}systemd:enable:{unit}");
-                    break;
-
-                case "Disable":
-                    await RunCtlOrLogAsync("disable", unit, ct).ConfigureAwait(false);
-                    applied.Add($"{pfx}systemd:disable:{unit}");
-                    break;
-
-                case "Start":
-                    await RunCtlOrLogAsync("start", unit, ct).ConfigureAwait(false);
-                    applied.Add($"{pfx}systemd:start:{unit}");
-                    break;
-
-                case "Stop":
-                    await RunCtlOrLogAsync("stop", unit, ct).ConfigureAwait(false);
-                    applied.Add($"{pfx}systemd:stop:{unit}");
-                    break;
-
-                case "Restart":
-                    await RunCtlOrLogAsync("restart", unit, ct).ConfigureAwait(false);
-                    applied.Add($"{pfx}systemd:restart:{unit}");
-                    break;
-
-                case "Mask":
-                    await RunCtlOrLogAsync("mask", unit, ct).ConfigureAwait(false);
-                    applied.Add($"{pfx}systemd:mask:{unit}");
-                    break;
-
-                case "Unmask":
-                    await RunCtlOrLogAsync("unmask", unit, ct).ConfigureAwait(false);
-                    applied.Add($"{pfx}systemd:unmask:{unit}");
-                    break;
-
-                case "ConfigureDropin":
-                {
-                    var stem = await WriteDropinAsync(unit, d, ct).ConfigureAwait(false);
-                    if (stem != null)
-                    {
-                        needReload = true;
-                        applied.Add($"{pfx}systemd:configuredropin:{unit}/{stem}");
-                    }
-                    break;
-                }
-
-                case "RemoveDropin":
-                {
-                    var stem = await RemoveDropinAsync(unit, d, ct).ConfigureAwait(false);
-                    if (stem != null)
-                    {
-                        needReload = true;
-                        applied.Add($"{pfx}systemd:removedropin:{unit}/{stem}");
-                    }
-                    break;
-                }
-
-                default:
-                    _log.LogWarning("SystemdEnforcer: unknown action {A} for {U}; skipping", action, unit);
-                    break;
-            }
+            if (!needReload) return;
+            needReload = false;
+            var reload = await RunCtlOrLogAsync("daemon-reload", string.Empty, ct).ConfigureAwait(false);
+            if (reload.Success)
+                memory.Observe(RestartMemory.DaemonReloadTag, DirectiveStatus.Applied);
+            else
+                results.Add(DirectiveResult.Failed(RestartMemory.DaemonReloadTag,
+                    $"The service settings were saved, but systemd could not load them: {PlainText.Describe("systemctl", reload)}."));
         }
 
-        if (needReload)
-            await RunCtlOrLogAsync("daemon-reload", string.Empty, ct).ConfigureAwait(false);
+        var all = await DirectiveLoop.RunAsync(
+            directives,
+            Identify,
+            async (d, results) =>
+            {
+                if (DirectiveJson.Str(d, "action") is "ConfigureDropin" or "RemoveDropin")
+                {
+                    var result = await ApplyDropinAsync(d, managedDropins, ct).ConfigureAwait(false);
+                    if (result.Status is DirectiveStatus.Applied or DirectiveStatus.Audited)
+                        needReload = true;
+                    memory.Observe(result.Tag, result.Status);
+                    results.Add(result);
+                    return;
+                }
 
-        return applied;
+                await ReloadIfNeededAsync(results).ConfigureAwait(false);
+                results.Add(await ApplyUnitActionAsync(d, memory, ct).ConfigureAwait(false));
+            },
+            ct).ConfigureAwait(false);
+
+        if (!ct.IsCancellationRequested)
+            await ReloadIfNeededAsync(all).ConfigureAwait(false);
+        return all;
+    }
+
+    private static (string Tag, string Problem) Identify(JsonElement d)
+    {
+        var unit   = PlainText.OneLine(DirectiveJson.Str(d, "unit"));
+        var action = PlainText.OneLine(DirectiveJson.Str(d, "action")).ToLowerInvariant();
+        var stem   = PlainText.OneLine(DirectiveJson.Str(d, "dropin_name"));
+        return action switch
+        {
+            "configuredropin" => ($"systemd:configuredropin:{unit}/{stem}", $"Could not save the settings {stem} for {unit}"),
+            "removedropin"    => ($"systemd:removedropin:{unit}/{stem}", $"Could not remove the settings {stem} for {unit}"),
+            _                 => ($"systemd:{action}:{unit}", $"Could not {action} {unit}"),
+        };
+    }
+
+    private DirectiveResult Done(string tag, string? note = null)
+        => _auditOnly ? DirectiveResult.Audited(tag) : DirectiveResult.Applied(tag, note);
+
+    private static string? CheckUnit(string? unit)
+        => string.IsNullOrWhiteSpace(unit)
+            ? "the entry has no unit name. Correct the policy"
+            : IsSafeUnitName(unit)
+                ? null
+                : "the unit name must end in .service, .timer or another systemd unit type and may not contain a path. Correct the policy";
+
+    private async Task<DirectiveResult> ApplyUnitActionAsync(
+        JsonElement d, RestartMemory memory, CancellationToken ct)
+    {
+        var unit   = DirectiveJson.Str(d, "unit");
+        var action = DirectiveJson.Str(d, "action");
+        var (tag, problem) = Identify(d);
+
+        var invalid = CheckUnit(unit);
+        if (invalid is not null)
+            return DirectiveResult.Failed(tag, $"{problem}: {invalid}.");
+
+        if (action is not ("Enable" or "Disable" or "Start" or "Stop" or "Restart" or "Mask" or "Unmask"))
+            return DirectiveResult.Failed(tag,
+                $"{problem}: this agent does not know that action. Update the agent or correct the policy.");
+
+        if (action == "Restart" && memory.IsDone(tag))
+        {
+            // Also saved when it was only assumed: the next attempt cannot know it any more.
+            memory.RecordRestart(tag);
+            return Done(tag, $"{unit} was already restarted for this policy version.");
+        }
+
+        var result = await RunCtlOrLogAsync(action.ToLowerInvariant(), unit!, ct).ConfigureAwait(false);
+        if (!result.Success)
+            return DirectiveResult.Failed(tag, $"{problem}: {PlainText.Describe("systemctl", result)}.");
+
+        if (action == "Restart" && !_auditOnly)
+            memory.RecordRestart(tag);
+        return Done(tag);
+    }
+
+    private async Task<DirectiveResult> ApplyDropinAsync(
+        JsonElement d, IReadOnlySet<string>? managedDropins, CancellationToken ct)
+    {
+        var unit = DirectiveJson.Str(d, "unit");
+        var stem = DirectiveJson.Str(d, "dropin_name");
+        var (tag, problem) = Identify(d);
+
+        var invalid = CheckUnit(unit);
+        if (invalid is not null)
+            return DirectiveResult.Failed(tag, $"{problem}: {invalid}.");
+        if (string.IsNullOrWhiteSpace(stem) || !IsSafeDropinStem(stem))
+            return DirectiveResult.Failed(tag,
+                $"{problem}: dropin_name is missing or contains characters other than letters, digits, - and _. Correct the policy.");
+
+        if (DirectiveJson.Str(d, "action") == "ConfigureDropin")
+        {
+            var content = DirectiveJson.Str(d, "dropin_content");
+            if (string.IsNullOrWhiteSpace(content))
+                return DirectiveResult.Failed(tag, $"{problem}: dropin_content is empty. Correct the policy.");
+            var managed = managedDropins?.Contains($"{unit}/{stem}") == true;
+            if (await WriteDropinAsync(unit!, stem, content, managed, ct).ConfigureAwait(false))
+                return Done($"systemd:dropinexists:{unit}/{stem}",
+                    $"The settings {stem} for {unit} were already on this machine. DDS will not remove them.");
+        }
+        else
+        {
+            RemoveDropin(unit!, stem);
+        }
+        return Done(tag);
     }
 
     /// Deletes drop-in files that were written by DDS but are no longer declared in any
     /// current policy. <paramref name="staleDropins"/> is a set of "unit/stem" keys
-    /// (managed set ∖ desired set). Returns a directive tag per processed entry.
-    public async Task<List<string>> ReconcileStaleDropinsAsync(
+    /// (managed set ∖ desired set).
+    public Task<List<DirectiveResult>> ReconcileStaleDropinsAsync(
         IReadOnlySet<string> staleDropins, CancellationToken ct)
-    {
-        var results = new List<string>();
-
-        foreach (var key in staleDropins)
-        {
-            var slash = key.IndexOf('/');
-            if (slash <= 0 || slash == key.Length - 1)
+        => DirectiveLoop.RunAsync(
+            staleDropins,
+            k => ($"systemd:removedropin:{k}", $"Could not remove the service settings {k}"),
+            async (key, results) =>
             {
-                _log.LogWarning("SystemdEnforcer: invalid dropin key {K}; skipping", key);
-                continue;
-            }
-            var unit = key[..slash];
-            var stem = key[(slash + 1)..];
+                var tag = $"systemd:removedropin:{key}";
+                var slash = key.IndexOf('/');
+                var unit = slash < 0 ? string.Empty : key[..slash];
+                var stem = slash < 0 ? string.Empty : key[(slash + 1)..];
 
-            if (!IsSafeUnitName(unit) || !IsSafeDropinStem(stem))
-            {
-                _log.LogWarning("SystemdEnforcer: unsafe dropin key {K}; skipping", key);
-                continue;
-            }
+                if (!IsSafeUnitName(unit) || !IsSafeDropinStem(stem))
+                {
+                    results.Add(DirectiveResult.Skipped(tag,
+                        $"Ignored the stored service settings name {PlainText.OneLine(key)}: it is not valid."));
+                    return;
+                }
 
-            var dropinPath = Path.Combine(_dropinBase, $"{unit}.d", $"{stem}.conf");
+                RemoveDropin(unit, stem);
+                // Also when the file was already gone: an earlier attempt may have deleted
+                // it and then failed to reload.
+                var reload = await RunCtlOrLogAsync("daemon-reload", string.Empty, ct).ConfigureAwait(false);
+                results.Add(reload.Success || reload.NotInstalled
+                    ? Done(tag)
+                    : DirectiveResult.Failed(tag,
+                        $"The settings {stem} for {unit} were removed, but systemd still uses them: {PlainText.Describe("systemctl", reload)}."));
+            },
+            ct);
 
-            if (_auditOnly)
-            {
-                _log.LogInformation("[AUDIT] would remove stale dropin {P}", dropinPath);
-                results.Add($"[AUDIT] systemd:removedropin:{key}");
-                continue;
-            }
-
-            if (File.Exists(dropinPath))
-            {
-                File.Delete(dropinPath);
-                _log.LogInformation("SystemdEnforcer: removed stale dropin {P}", dropinPath);
-                await RunCtlOrLogAsync("daemon-reload", string.Empty, ct).ConfigureAwait(false);
-            }
-            results.Add($"systemd:removedropin:{key}");
-        }
-
-        return results;
-    }
-
+    /// Returns true when DDS did not write this file and there was nothing to change.
     [SupportedOSPlatform("linux")]
-    private async Task<string?> WriteDropinAsync(string unit, JsonElement d, CancellationToken ct)
+    private async Task<bool> WriteDropinAsync(
+        string unit, string stem, string content, bool managed, CancellationToken ct)
     {
-        var stem    = d.TryGetProperty("dropin_name",    out var sn) ? sn.GetString() : null;
-        var content = d.TryGetProperty("dropin_content", out var dc) ? dc.GetString() : null;
-
-        if (string.IsNullOrWhiteSpace(stem) || string.IsNullOrWhiteSpace(content))
-        {
-            _log.LogWarning("SystemdEnforcer: ConfigureDropin for {U} missing dropin_name or content", unit);
-            return null;
-        }
-
-        if (!IsSafeDropinStem(stem))
-        {
-            _log.LogWarning("SystemdEnforcer: unsafe dropin_name {S}; skipping", stem);
-            return null;
-        }
-
         var dropinDir  = Path.Combine(_dropinBase, $"{unit}.d");
         var dropinPath = Path.Combine(dropinDir, $"{stem}.conf");
 
         if (_auditOnly)
         {
             _log.LogInformation("[AUDIT] would write dropin {P}", dropinPath);
-            return stem;
+            return false;
         }
 
         Directory.CreateDirectory(dropinDir);
+        var isSame = File.Exists(dropinPath)
+            && await File.ReadAllTextAsync(dropinPath, ct).ConfigureAwait(false) == content;
+        if (isSame && !managed)
+            return true;
         var tmp = dropinPath + ".dds-tmp";
-        await File.WriteAllTextAsync(tmp, content, Encoding.UTF8, ct).ConfigureAwait(false);
+        await File.WriteAllTextAsync(tmp, content, Utf8NoBom, ct).ConfigureAwait(false);
         File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite |
                                   UnixFileMode.GroupRead | UnixFileMode.OtherRead);
         File.Move(tmp, dropinPath, overwrite: true);
-        _log.LogInformation("SystemdEnforcer: wrote dropin {P}", dropinPath);
-        return stem;
+        _log.Log(isSame ? LogLevel.Debug : LogLevel.Information, "SystemdEnforcer: wrote dropin {P}", dropinPath);
+        return false;
     }
 
-    private Task<string?> RemoveDropinAsync(string unit, JsonElement d, CancellationToken ct)
+    private void RemoveDropin(string unit, string stem)
     {
-        var stem = d.TryGetProperty("dropin_name", out var sn) ? sn.GetString() : null;
-
-        if (string.IsNullOrWhiteSpace(stem) || !IsSafeDropinStem(stem))
-        {
-            _log.LogWarning("SystemdEnforcer: RemoveDropin for {U} has missing/unsafe dropin_name", unit);
-            return Task.FromResult<string?>(null);
-        }
-
         var dropinPath = Path.Combine(_dropinBase, $"{unit}.d", $"{stem}.conf");
 
         if (_auditOnly)
         {
             _log.LogInformation("[AUDIT] would remove dropin {P}", dropinPath);
-            return Task.FromResult<string?>(stem);
+            return;
         }
 
         if (File.Exists(dropinPath))
@@ -240,11 +253,9 @@ public sealed class SystemdEnforcer
             File.Delete(dropinPath);
             _log.LogInformation("SystemdEnforcer: removed dropin {P}", dropinPath);
         }
-
-        return Task.FromResult<string?>(stem);
     }
 
-    private async Task RunCtlOrLogAsync(string subcommand, string unit, CancellationToken ct)
+    private async Task<CommandResult> RunCtlOrLogAsync(string subcommand, string unit, CancellationToken ct)
     {
         // `unit` is a single validated argv element (or empty for daemon-reload).
         string[] argv = string.IsNullOrEmpty(unit) ? [subcommand] : [subcommand, unit];
@@ -252,18 +263,17 @@ public sealed class SystemdEnforcer
         if (_auditOnly)
         {
             _log.LogInformation("[AUDIT] would run: systemctl {Args}", string.Join(" ", argv));
-            return;
+            return default;
         }
 
-        var result = await _runner.RunAsync("systemctl", argv, ct).ConfigureAwait(false);
-        if (!result.Success)
-            _log.LogWarning("systemctl {Args} exited {Code}: {Err}",
-                string.Join(" ", argv), result.ExitCode, result.Stderr);
+        return await _runner.RunAsync("systemctl", argv, ct).ConfigureAwait(false);
     }
 
     internal static bool IsSafeUnitName(string name)
     {
-        if (name.Length == 0 || name.Length > 128) return false;
+        // systemctl takes "-x" for an option.
+        if (name.Length == 0 || name.Length > 128 || name[0] == '-') return false;
+        if (name.Any(c => char.IsWhiteSpace(c) || char.IsControl(c))) return false;
         if (name.Contains('/') || name.Contains('\\') || name.Contains("..")) return false;
         return AllowedSuffixes.Any(s => name.EndsWith(s, StringComparison.OrdinalIgnoreCase));
     }

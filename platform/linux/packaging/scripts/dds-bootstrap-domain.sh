@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DDS Domain Bootstrap — initialize the first node and enroll this machine.
+# DDS Domain Bootstrap — start a new domain with this machine as its first.
 #
 # Linux port of platform/macos/packaging/dds-bootstrap-domain.sh. Run
 # after installing the dds-linux package:
@@ -10,34 +10,97 @@
 #   2. Generates the node's P2P identity
 #   3. Self-admits this node into the domain
 #   4. Writes dds.toml configuration
-#   5. Starts the dds-node systemd unit
-#   6. Enrolls this machine as a device
-#   7. Creates the .bootstrap sentinel so `dds-fido2 admin-setup` /
-#      `dds admin setup` can bootstrap the first admin
+#   5. Starts the dds-node service (systemd or OpenRC)
+#   6. Enrolls this machine as a device and configures the policy agent
+#   7. Creates the .bootstrap sentinel so `dds-fido2 admin-setup` can
+#      create the first admin
+#
+# Safe to run again after it stopped part way: finished steps are kept and
+# it continues with the first one that is missing. DEVICE_URN in
+# bootstrap.env is written last and marks a complete setup.
 #
 # After this, run: sudo dds-enroll-admin
 set -euo pipefail
 
-DATA_DIR="/var/lib/dds"
-NODE_DATA="${DATA_DIR}/node"
-NODE_TOML="${DATA_DIR}/dds.toml"
-NODE_BIN="/usr/bin/dds-node"
-# **SC-2** — Local API talks UDS only.
-API_SOCK="${DATA_DIR}/dds.sock"
-API_URL="http://localhost"
+# shellcheck source=dds-common.sh
+. "/usr/share/dds/dds-common.sh" || { echo "Error: DDS is not completely installed. Reinstall the dds-linux package." >&2; exit 1; }
 
-# ---- Preflight ----
-if [[ $EUID -ne 0 ]]; then
-  echo "Error: run with sudo" >&2
+require_root
+require_tools node
+require_service_manager
+
+DOMAIN_TOML="${NODE_DATA}/domain.toml"
+DOMAIN_KEY="${NODE_DATA}/domain_key.bin"
+ADMISSION="${NODE_DATA}/admission.cbor"
+
+# setup_agent DEVICE-ID: give the policy agent this machine's IDs and start
+# it. Returns 1 when it is not running afterwards.
+setup_agent() {
+  local pubkey mode
+  pubkey="$(api_get /v1/node/info | helper field node_pubkey_b64 || true)"
+  [[ -n "${pubkey}" ]] || { echo "Error: the DDS service did not report its public key." >&2; exit 1; }
+  if ! svc_installed dds-policy-agent; then
+    echo "  The policy agent is not installed here, so account policies will not be applied on this machine."
+    return 0
+  fi
+  mode="$(DDS_DEVICE_URN="$1" DDS_NODE_PUBKEY="${pubkey}" \
+    helper stamp-agent "${AGENT_CFG}" "${AGENT_TEMPLATES[@]}")" || exit 1
+  echo "  Settings written to ${AGENT_CFG}"
+  svc_enable dds-policy-agent || true
+  svc_restart dds-policy-agent || true
+  # It stops within a second or two when its settings are wrong.
+  sleep 3
+  if ! svc_is_active dds-policy-agent; then
+    echo "  Policy agent: DID NOT START. Account policies are not applied on this machine."
+    echo "  See why: $(svc_logs_hint dds-policy-agent)"
+    return 1
+  fi
+  echo "  Policy agent: running"
+  if [[ "${mode}" == "audit" ]]; then
+    echo "  It only watches for now and changes nothing. To let it apply policies, write"
+    echo "  \"AuditOnly\": false in ${AGENT_CFG} and run: $(svc_restart_hint dds-policy-agent)"
+  fi
+}
+
+# ---- Where are we? ----
+[[ ! -f "${DOMAIN_KEY}" ]] || domain_toml_present || exit 1
+# A member of the domain that got the domain key from the backup has an admin
+# in its settings, but no notes in bootstrap.env.
+if [[ -f "${DOMAIN_KEY}" && -f "${DDS_TOML}" ]] \
+  && [[ -n "$(env_get DEVICE_URN)" || -n "$(toml_value bootstrap_admin_urn "${DDS_TOML}")" ]]; then
+  # Version 1.8.4 left the policy agent without its settings.
+  if svc_installed dds-policy-agent && [[ "$(helper agent-mode "${AGENT_CFG}")" == "unset" ]]; then
+    echo "This machine already runs the DDS domain '$(domain_name)', but its policy agent"
+    echo "is not set up yet. Setting it up..."
+    require_node_up
+    # The machine gets a new ID when its registration is renewed. The node
+    # knows it, bootstrap.env has the first one.
+    DEVICE_URN="$(api_get /v1/devices | helper self-device || true)"
+    setup_agent "${DEVICE_URN:-$(env_get DEVICE_URN)}" || exit 1
+    exit 0
+  fi
+  echo "This machine already runs the DDS domain '$(domain_name)'. Nothing was changed."
+  if [[ -z "$(toml_value bootstrap_admin_urn "${DDS_TOML}")" ]]; then
+    echo "Next: create the first admin with  sudo dds-enroll-admin"
+  else
+    echo "Check it with  sudo dds-status"
+  fi
+  exit 1
+fi
+if [[ ! -f "${DOMAIN_KEY}" && -f "${ADMISSION}" ]]; then
+  echo "This machine already belongs to the DDS domain '$(domain_name)', so it cannot start a new one." >&2
+  echo "Check it with  sudo dds-status . To leave that domain first:  sudo dds-domain  and choose Decommission." >&2
   exit 1
 fi
 
-[[ -x "${NODE_BIN}" ]] || { echo "Error: dds-node not found at ${NODE_BIN}" >&2; exit 1; }
-
-if [[ -f "${NODE_DATA}/domain.toml" ]]; then
-  echo "Domain already bootstrapped (${NODE_DATA}/domain.toml exists)."
-  echo "To re-bootstrap, remove ${NODE_DATA} and re-run."
-  exit 1
+RESUME=0
+if [[ -f "${DOMAIN_KEY}" ]]; then
+  RESUME=1
+elif [[ -f "${DOMAIN_TOML}" ]]; then
+  # Left by an earlier version when the key step failed. There is no
+  # domain without its key, so this file is worthless.
+  echo "An earlier setup stopped before the domain key was created. Starting again."
+  rm -f "${DOMAIN_TOML}"
 fi
 
 echo ""
@@ -45,211 +108,235 @@ echo "=== DDS Domain Bootstrap ==="
 echo ""
 
 # ---- Collect inputs ----
-printf "Domain name (e.g., acme.corp): "
-read -r DOMAIN_NAME
-[[ -n "${DOMAIN_NAME}" ]] || { echo "Domain name required" >&2; exit 1; }
+# Both names end up in configuration files and in the join file.
+NAME_RULE='^[A-Za-z0-9][A-Za-z0-9 ._-]*$'
+ORG_RULE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 
-printf "Organization hash (short ID, e.g., acme): "
-read -r ORG_HASH
-[[ -n "${ORG_HASH}" ]] || { echo "Org hash required" >&2; exit 1; }
+ask_name() { # VARIABLE "question" RULE "what is allowed"
+  while true; do
+    ask "$1" "$2" || exit 1
+    [[ "${!1}" =~ $3 ]] && return 0
+    echo "  $4"
+  done
+}
 
-printf "Protect domain key with FIDO2 hardware key? [Y/n]: "
-read -r USE_FIDO2
-USE_FIDO2="${USE_FIDO2:-Y}"
+ask_org() {
+  ask_name ORG_HASH "Organization hash (short ID, e.g., acme): " "${ORG_RULE}" \
+    "Use letters, digits, '.', '_' or '-', without spaces, for example acme."
+}
 
-DOMAIN_PASSPHRASE=""
+ORG_HASH="$(env_get ORG_HASH)"
 FIDO2_FLAG=""
-if [[ "${USE_FIDO2}" =~ ^[Yy] ]]; then
-  FIDO2_FLAG="--fido2"
-  echo "  Domain key will be protected by your FIDO2 hardware key."
-  echo "  You will need to touch the key twice during creation."
+if [[ ${RESUME} -eq 1 ]]; then
+  DOMAIN_NAME="$(domain_name)"
+  # The name is noted right after the domain was made here. Without it the two
+  # files came from a backup.
+  if [[ -n "$(env_get DOMAIN_NAME)" ]]; then
+    echo "Setup of the domain '${DOMAIN_NAME}' did not finish last time."
+    echo "The domain itself is fine. This continues where it stopped."
+    confirm "Continue?" Y || { echo "Nothing was changed."; exit 0; }
+  else
+    echo "This machine has the key of the domain '${DOMAIN_NAME}' from a backup. This makes it the"
+    echo "first machine of the domain again. Then you create an admin and approve the people again."
+    echo ""
+    echo "Do this only when NO other machine of the domain is left. If one still works, copy"
+    echo "domain_key.bin to that one instead: it knows the admins and the people. Then run there"
+    echo "sudo dds-domain  and choose 2 (Add another machine)."
+    confirm "Is no other machine of the domain left?" N || { echo "Nothing was changed."; exit 0; }
+  fi
+  # There is no dds.toml yet on a machine that has only the backup.
+  ORG_HASH="${ORG_HASH:-$(toml_value org_hash "${DDS_TOML}" || true)}"
+  [[ -n "${ORG_HASH}" ]] || ask_org
 else
-  printf "Domain key passphrase (protects the domain secret key): "
-  read -rs DOMAIN_PASSPHRASE
-  echo ""
-  [[ -n "${DOMAIN_PASSPHRASE}" ]] || { echo "Passphrase required" >&2; exit 1; }
+  ask_name DOMAIN_NAME "Domain name (e.g., acme.corp): " "${NAME_RULE}" \
+    "Use letters, digits, spaces, '.', '_' or '-', for example acme.corp."
+  ask_org
+
+  if [[ "$("${NODE_BIN}" --version 2>/dev/null || true)" == *"security keys: no"* ]]; then
+    echo "This build of dds-node cannot use security keys, so a passphrase will protect the domain key."
+    PROTECT_WITH_KEY=0
+  elif echo "The domain key is needed to add, renew and block machines. If a security key protects it"
+    echo "and that security key is lost, the domain cannot be managed any more. There is no spare key."
+    confirm "Protect domain key with FIDO2 hardware key?" Y; then
+    PROTECT_WITH_KEY=1
+  else
+    PROTECT_WITH_KEY=0
+  fi
+
+  if [[ ${PROTECT_WITH_KEY} -eq 1 ]]; then
+    FIDO2_FLAG="--fido2"
+    echo "  Plug in the security key. You will touch it 3 times: twice to create the"
+    echo "  domain and once to admit this machine. It blinks each time."
+  else
+    echo "  The passphrase needs at least 12 characters. It is needed again to add machines."
+    echo "  Store it somewhere safe: nobody can recover it."
+    while true; do
+      printf "Domain key passphrase: "
+      IFS= read -rs DOMAIN_PASSPHRASE || { echo ""; exit 1; }
+      echo ""
+      [[ "${DOMAIN_PASSPHRASE}" == *[![:space:]]* ]] || { echo "  The passphrase cannot be empty."; continue; }
+      if ((${#DOMAIN_PASSPHRASE} < 12)); then
+        echo "  The passphrase is too short. Use at least 12 characters."
+        continue
+      fi
+      printf "Repeat passphrase: "
+      IFS= read -rs REPEATED || { echo ""; exit 1; }
+      echo ""
+      [[ "${DOMAIN_PASSPHRASE}" == "${REPEATED}" ]] && break
+      echo "  The two passphrases do not match. Try again."
+    done
+    unset REPEATED
+    export DDS_DOMAIN_PASSPHRASE="${DOMAIN_PASSPHRASE}"
+  fi
 fi
+
+# From here on a failure must say where it stopped and what to do.
+STEP="creating the domain"
+on_exit() {
+  local rc=$?
+  [[ ${rc} -eq 0 ]] && return
+  echo "" >&2
+  if [[ -f "${DOMAIN_KEY}" ]]; then
+    echo "Setup stopped at: ${STEP}." >&2
+    echo "The domain is fine and nothing needs to be deleted. Correct the problem above, then run" >&2
+    echo "  sudo dds-bootstrap-domain" >&2
+    echo "again. It continues from here." >&2
+  else
+    rm -f "${DOMAIN_TOML}"
+    echo "The domain was not created and nothing was changed. Run sudo dds-bootstrap-domain to try again." >&2
+  fi
+  exit "${rc}"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 echo ""
-echo "[1/7] Creating domain '${DOMAIN_NAME}'..."
-mkdir -p "${NODE_DATA}"
-if [[ -n "${DOMAIN_PASSPHRASE}" ]]; then
-  export DDS_DOMAIN_PASSPHRASE="${DOMAIN_PASSPHRASE}"
+if [[ ${RESUME} -eq 1 ]]; then
+  echo "[1/7] Domain '${DOMAIN_NAME}' already created."
+else
+  echo "[1/7] Creating domain '${DOMAIN_NAME}'..."
+  mkdir -p "${NODE_DATA}"
+  chmod 700 "${DATA_DIR}" "${NODE_DATA}"
+  "${NODE_BIN}" init-domain --name "${DOMAIN_NAME}" --dir "${NODE_DATA}" ${FIDO2_FLAG} \
+    | tee "${NODE_DATA}/init-domain.out" \
+    | while IFS= read -r line; do
+        # Several thousand digits that nobody needs (domain.toml has them), and
+        # a note about a variable that this script sets by itself.
+        [[ "${line}" == *pq_pubkey:* || "${line}" == *DDS_DOMAIN_PASSPHRASE* ]] || printf '%s\n' "${line}"
+      done
 fi
-"${NODE_BIN}" init-domain --name "${DOMAIN_NAME}" --dir "${NODE_DATA}" ${FIDO2_FLAG} | tee "${NODE_DATA}/init-domain.out"
-
-# Create provision bundle for sibling nodes
-echo "  Creating provision bundle..."
-"${NODE_BIN}" create-provision-bundle \
-  --dir "${NODE_DATA}" \
-  --org "${ORG_HASH}" \
-  --out "${DATA_DIR}/provision.dds"
-echo "  Bundle: ${DATA_DIR}/provision.dds"
-
-# Parse domain info from domain.toml
-DOMAIN_ID="$(awk -F'= ' '/^id = / { gsub(/"/, "", $2); print $2 }' "${NODE_DATA}/domain.toml")"
-DOMAIN_PUBKEY="$(awk -F'= ' '/^pubkey = / { gsub(/"/, "", $2); print $2 }' "${NODE_DATA}/domain.toml")"
-# init-domain defaults to HYBRID (Ed25519 + ML-DSA-65), which writes a
-# pq_pubkey into domain.toml. It MUST be carried into node.toml's
-# [domain] block: dds-node treats a missing [domain].pq_pubkey as a
-# legacy Ed25519-only domain and silently skips ML-DSA verification of
-# admission certs / revocations (a PQ downgrade) even though the domain
-# is hybrid. Absent on --legacy / FIDO2-v3 domains, where it stays empty.
-DOMAIN_PQ_PUBKEY="$(awk -F'= ' '/^pq_pubkey = / { gsub(/"/, "", $2); print $2 }' "${NODE_DATA}/domain.toml")"
-echo "  domain_id: ${DOMAIN_ID}"
-# Rendered into node.toml below. Empty string on legacy/FIDO2-v3 domains
-# (no line emitted); a full `pq_pubkey = "..."` line on hybrid domains.
-DOMAIN_PQ_LINE=""
-if [[ -n "${DOMAIN_PQ_PUBKEY}" ]]; then
-  DOMAIN_PQ_LINE="pq_pubkey = \"${DOMAIN_PQ_PUBKEY}\""
-  echo "  domain is hybrid (pq_pubkey present) — carrying it into node config"
-fi
+DOMAIN_ID="$(toml_value id "${DOMAIN_TOML}")"
+DOMAIN_PUBKEY="$(toml_value pubkey "${DOMAIN_TOML}")"
+DOMAIN_PQ_PUBKEY="$(toml_value pq_pubkey "${DOMAIN_TOML}")"
+[[ -n "${DOMAIN_ID}" && -n "${DOMAIN_PUBKEY}" ]] || { echo "Error: ${DOMAIN_TOML} is not complete." >&2; exit 1; }
+env_set DOMAIN_NAME "${DOMAIN_NAME}"
+env_set DOMAIN_ID "${DOMAIN_ID}"
+env_set DOMAIN_PUBKEY "${DOMAIN_PUBKEY}"
+env_set ORG_HASH "${ORG_HASH}"
 
 echo ""
 echo "[2/7] Generating node P2P identity..."
-export DDS_NODE_PASSPHRASE=""  # node key unencrypted for systemd-service use
-"${NODE_BIN}" gen-node-key --data-dir "${NODE_DATA}" | tee "${NODE_DATA}/gen-node-key.out"
+STEP="creating this machine's identity"
+# Node key unencrypted for service use. Repeating this keeps the same identity.
+DDS_NODE_PASSPHRASE="" "${NODE_BIN}" gen-node-key --data-dir "${NODE_DATA}" >"${NODE_DATA}/gen-node-key.out"
 PEER_ID="$(awk '/peer_id:/ { print $2 }' "${NODE_DATA}/gen-node-key.out" | tail -n 1)"
-[[ -n "${PEER_ID}" ]] || { echo "Failed to determine peer_id" >&2; exit 1; }
+[[ -n "${PEER_ID}" ]] || { echo "Error: dds-node did not report a peer ID." >&2; exit 1; }
 echo "  peer_id: ${PEER_ID}"
 # PQ-DEFAULT-2: capture this node's hybrid KEM pubkey so the self-admit
 # cert lets peers encapsulate epoch-key releases to it. Without it,
 # encrypted-gossip (enc-v3) peers can never deliver their epoch keys
 # here and replication from this node's peers stays dark.
 KEM_HEX="$(awk '/kem_pubkey_hex:/ { print $2 }' "${NODE_DATA}/gen-node-key.out" | tail -n 1)"
-if [[ -n "${KEM_HEX}" ]]; then
-  echo "  kem_pubkey: captured ($((${#KEM_HEX} / 2)) bytes)"
-else
-  echo "  WARN: gen-node-key printed no kem_pubkey_hex; self-admit cert will lack the KEM pubkey (node self-repairs it at first start)" >&2
-fi
 
 echo ""
 echo "[3/7] Self-admitting this node..."
-ADMIT_ARGS=(
-  admit
-  --domain-key "${NODE_DATA}/domain_key.bin"
-  --domain "${NODE_DATA}/domain.toml"
-  --peer-id "${PEER_ID}"
-  --out "${NODE_DATA}/admission.cbor"
-  --ttl-days 3650
-)
-[[ -n "${KEM_HEX}" ]] && ADMIT_ARGS+=(--kem-pubkey "${KEM_HEX}")
-"${NODE_BIN}" "${ADMIT_ARGS[@]}"
+STEP="admitting this machine to the domain"
+if [[ -s "${ADMISSION}" ]]; then
+  echo "  Already done."
+else
+  ADMIT_ARGS=(
+    admit
+    --domain-key "${DOMAIN_KEY}"
+    --domain "${DOMAIN_TOML}"
+    --peer-id "${PEER_ID}"
+    --out "${ADMISSION}"
+    --ttl-days 3650
+  )
+  [[ -n "${KEM_HEX}" ]] && ADMIT_ARGS+=(--kem-pubkey "${KEM_HEX}")
+  "${NODE_BIN}" "${ADMIT_ARGS[@]}"
+fi
+unset DDS_DOMAIN_PASSPHRASE DOMAIN_PASSPHRASE
 
 echo ""
 echo "[4/7] Writing node configuration..."
-cat > "${NODE_TOML}" <<EOF
-# DDS Node Configuration — generated by dds-bootstrap-domain
-data_dir = "${NODE_DATA}"
-org_hash = "${ORG_HASH}"
-trusted_roots = []
-
-[network]
-listen_addr = "/ip4/0.0.0.0/tcp/4001"
-bootstrap_peers = []
-mdns_enabled = true
-heartbeat_secs = 5
-idle_timeout_secs = 60
-api_addr = "unix:${API_SOCK}"
-
-[network.api_auth]
-trust_loopback_tcp_admin = false
-strict_device_binding = true
-
-[domain]
-name = "${DOMAIN_NAME}"
-id = "${DOMAIN_ID}"
-pubkey = "${DOMAIN_PUBKEY}"
-${DOMAIN_PQ_LINE}
-admission_path = "${NODE_DATA}/admission.cbor"
-audit_log_enabled = false
-EOF
-echo "  Written: ${NODE_TOML}"
+STEP="writing ${DDS_TOML}"
+# Keep a configuration that already belongs to this domain: it may hold
+# trusted admins or the operator's own settings.
+if [[ -f "${DDS_TOML}" ]] && grep -qF "\"${DOMAIN_ID}\"" "${DDS_TOML}"; then
+  echo "  Already done."
+else
+  if [[ -f "${DDS_TOML}" ]]; then
+    cp -p "${DDS_TOML}" "${DDS_TOML}.old"
+    echo "  The previous ${DDS_TOML} was kept as ${DDS_TOML}.old"
+  fi
+  node_toml "${DOMAIN_NAME}" "${DOMAIN_ID}" "${DOMAIN_PUBKEY}" "${DOMAIN_PQ_PUBKEY}" "${ORG_HASH}" >"${DDS_TOML}.new"
+  mv -f "${DDS_TOML}.new" "${DDS_TOML}"
+  echo "  Written: ${DDS_TOML}"
+fi
 
 echo ""
 echo "[5/7] Starting dds-node..."
-systemctl daemon-reload
-# `enable` creates the WantedBy=multi-user.target boot symlink so the node
-# comes back after a reboot; the separate `restart` then loads the config
-# we just wrote (a running-but-not-enabled node would vanish on reboot —
-# the macOS bootstrap does the equivalent `launchctl enable`).
-systemctl enable dds-node.service 2>/dev/null || true
-systemctl restart dds-node.service
+STEP="starting the DDS service"
+if [[ "$(svc_manager)" == "systemd" ]]; then systemctl daemon-reload || true; fi
+# Enable for boot as well as start now: a running-but-not-enabled node
+# would vanish on reboot.
+svc_enable dds-node || echo "  Note: the service could not be set to start at boot."
+if ! svc_restart dds-node || ! wait_for_node 30; then
+  echo "Error: the DDS service did not start. See why: $(svc_logs_hint dds-node)" >&2
+  exit 1
+fi
 # Admission watchdog (0c41536 port) — external backstop that restarts
-# the node if peers stay connected-but-unadmitted for ~15 min. Enabled
-# alongside the node; 5-minute cadence via the systemd timer.
-systemctl enable --now dds-watchdog.timer 2>/dev/null || true
-
-printf "  Waiting for node..."
-for _ in $(seq 1 30); do
-  if curl -sf --unix-socket "${API_SOCK}" "${API_URL}/v1/status" > /dev/null 2>&1; then
-    echo " ready!"
-    break
-  fi
-  printf "."
-  sleep 1
-done
-curl -sf --unix-socket "${API_SOCK}" "${API_URL}/v1/status" > /dev/null 2>&1 || { echo " FAILED (node not responding)" >&2; exit 1; }
+# the node if peers stay connected-but-unadmitted for ~15 min.
+svc_enable dds-watchdog || echo "  Note: the watchdog could not be started."
 
 echo ""
 echo "[6/7] Enrolling this machine as a device..."
-HOSTNAME_VALUE="$(hostname)"
-OS_VERSION="$(source /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-unknown}" || echo unknown)"
-DEVICE_ID="DDS-LINUX-$(hostname -s | tr '[:lower:]' '[:upper:]')"
-
-ENROLL_RESP=$(curl -sf --unix-socket "${API_SOCK}" \
-  -X POST "${API_URL}/v1/enroll/device" \
-  -H 'Content-Type: application/json' \
-  -d "{
-    \"label\": \"$(hostname -s)\",
-    \"device_id\": \"${DEVICE_ID}\",
-    \"hostname\": \"${HOSTNAME_VALUE}\",
-    \"os\": \"Linux\",
-    \"os_version\": \"${OS_VERSION}\",
-    \"tpm_ek_hash\": null,
-    \"org_unit\": \"${ORG_HASH}\",
-    \"tags\": [\"bootstrap-node\"]
-  }")
-
-DEVICE_URN="$(echo "${ENROLL_RESP}" | python3 -c 'import sys,json; print(json.load(sys.stdin)["urn"])')"
+STEP="registering this machine"
+# A run that stopped right after registering must not register it twice.
+DEVICE_URN="$(api_get /v1/devices | helper self-device || true)"
+if [[ -z "${DEVICE_URN}" ]]; then
+  # shellcheck disable=SC1091
+  OS_VERSION="$( (. /etc/os-release && echo "${PRETTY_NAME:-}") 2>/dev/null || true)"
+  BODY="$(DDS_HOST="$(hostname)" DDS_OS_VERSION="${OS_VERSION}" DDS_UNIT="${ORG_HASH}" \
+    DDS_TAGS="bootstrap-node" helper device-body)"
+  ENROLL_RESP="$(api_post /v1/enroll/device "${BODY}")" || {
+    echo "Error: this machine could not be registered. Details: $(svc_logs_hint dds-node)" >&2
+    exit 1
+  }
+  DEVICE_URN="$(printf '%s' "${ENROLL_RESP}" | helper field urn)"
+fi
+[[ -n "${DEVICE_URN}" ]] || { echo "Error: the DDS service gave no device ID." >&2; exit 1; }
 echo "  device_urn: ${DEVICE_URN}"
 
-# Stamp the policy agent config with device URN + pinned node pubkey, if
-# present (mirrors macOS's appsettings.json stamp; Linux's is JSON too).
-NODE_PUBKEY_B64="$(curl -sf --unix-socket "${API_SOCK}" \
-  "${API_URL}/v1/node/info" \
-  | python3 -c 'import sys,json; print(json.load(sys.stdin)["node_pubkey_b64"])')"
-POLICY_AGENT_CFG="/etc/dds/policy-agent.json"
-if [[ -n "${NODE_PUBKEY_B64}" && -f "${POLICY_AGENT_CFG}" ]]; then
-  python3 -c "
-import json
-with open('${POLICY_AGENT_CFG}') as f: cfg = json.load(f)
-cfg['DeviceUrn'] = '${DEVICE_URN}'
-cfg['PinnedNodePubkeyB64'] = '${NODE_PUBKEY_B64}'
-with open('${POLICY_AGENT_CFG}', 'w') as f:
-    json.dump(cfg, f, indent=2)
-    f.write('\n')
-"
-  echo "  Updated ${POLICY_AGENT_CFG} with device URN + pinned node pubkey"
-  # enable for boot (parity with dds-node above), then restart to load config.
-  systemctl enable dds-policy-agent.service 2>/dev/null || true
-  systemctl restart dds-policy-agent.service 2>/dev/null || true
-else
-  echo "  ${POLICY_AGENT_CFG} not present — copy the example from"
-  echo "  /usr/share/doc/dds-linux/examples/policy-agent.json first if you want the policy agent."
-fi
+STEP="configuring the policy agent"
+setup_agent "${DEVICE_URN}" || true
 
 # dds-node's C-2 security gate refuses every POST /v1/admin/setup call
 # until this out-of-band sentinel exists (blocks a local unprivileged
 # process from self-enrolling as admin). It's checked live on each
-# request, not cached at node startup, so creating it here — after the
-# service is already running — is sufficient; no restart needed.
-# Consumed (deleted) automatically the moment admin_setup succeeds.
+# request, so no restart is needed. Consumed (deleted) automatically the
+# moment admin_setup succeeds, hence not recreated once there is an admin.
 echo ""
 echo "[7/7] Marking ready for first-admin bootstrap..."
-BOOTSTRAP_SENTINEL="${NODE_DATA}/.bootstrap"
-touch "${BOOTSTRAP_SENTINEL}"
-echo "  Bootstrap sentinel: ${BOOTSTRAP_SENTINEL}"
+STEP="opening the first-admin setup"
+if [[ -z "$(toml_value bootstrap_admin_urn "${DDS_TOML}")" ]]; then
+  touch "${NODE_DATA}/.bootstrap"
+fi
+env_set PEER_ID "${PEER_ID}"
+env_set DEVICE_URN "${DEVICE_URN}"
+trap - EXIT
 
 echo ""
 echo "============================================================"
@@ -260,33 +347,29 @@ echo "  Domain:     ${DOMAIN_NAME}"
 echo "  Domain ID:  ${DOMAIN_ID}"
 echo "  Device URN: ${DEVICE_URN}"
 echo "  Peer ID:    ${PEER_ID}"
+echo "              Write it down: it is needed to block this machine if it is lost."
+echo "  Config:     ${DDS_TOML}"
 echo ""
-echo "  Domain key: ${NODE_DATA}/domain_key.bin (KEEP SAFE)"
-echo "  Config:     ${NODE_TOML}"
-echo ""
-echo "  Provision bundle: ${DATA_DIR}/provision.dds"
-echo "  NOTE: this bundle was created before an admin exists, so nodes"
-echo "        provisioned from it would start with an empty trust anchor."
-echo "        'sudo dds-enroll-admin' re-creates it automatically with the"
-echo "        admin seeded once Admin Setup completes; only distribute the"
-echo "        bundle after that. (Manual equivalent, if ever needed:"
-echo "        dds-node create-provision-bundle --dir \"${NODE_DATA}\" --org \"${ORG_HASH}\" --out \"${DATA_DIR}/provision.dds\" --config \"${DATA_DIR}/dds.toml\")"
+echo "  Back up these two files now. Without them no machine can ever be added to"
+echo "  this domain, renewed or blocked, and they cannot be made again:"
+echo "    ${DOMAIN_KEY}"
+echo "    ${DOMAIN_TOML}"
+case "$(helper key-kind "${DOMAIN_KEY}")" in
+  security-key)
+    echo "  The backup is useless without the security key that you touched for the domain."
+    echo "  There is no spare. Keep that key safe too, but not together with the files." ;;
+  passphrase)
+    echo "  The backup is useless without the domain passphrase. Write the passphrase down and"
+    echo "  keep it safe too, but not together with the files." ;;
+esac
 echo ""
 echo "  Next steps:"
-echo "    1. Enroll an admin:  sudo dds-enroll-admin"
-echo "    2. Add another node: copy provision.dds, then on new machine:"
-echo "       sudo dds-node provision /path/to/provision.dds"
-echo "    3. Check health/mesh at any time:  sudo dds-status   (add --watch to follow live)"
+echo "    1. Create the first admin:   sudo dds-enroll-admin"
+echo "       (this also makes the file for adding other machines)"
+echo "    2. Add another machine:      sudo dds-domain   and choose Add another machine"
+echo "    3. Check at any time:        sudo dds-status"
 echo ""
-echo "  Nodes on the same LAN auto-discover each other via mDNS."
-echo ""
-
-# Save bootstrap info for other scripts
-cat > "${DATA_DIR}/bootstrap.env" <<EOF
-DOMAIN_NAME=${DOMAIN_NAME}
-DOMAIN_ID=${DOMAIN_ID}
-DOMAIN_PUBKEY=${DOMAIN_PUBKEY}
-ORG_HASH=${ORG_HASH}
-DEVICE_URN=${DEVICE_URN}
-PEER_ID=${PEER_ID}
-EOF
+if [[ -x "${FIDO2_CLI}" && -e "${NODE_DATA}/.bootstrap" ]] \
+  && confirm "Create the first admin now? You need a security key." Y; then
+  exec /usr/bin/dds-enroll-admin
+fi

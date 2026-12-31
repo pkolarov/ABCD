@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <string>
 #include <helpers.h>
 #include "common.h"
 #include "dll.h"
@@ -106,6 +107,9 @@ class CDdsCredential : public ICredentialProviderCredential
     virtual ~CDdsCredential();
 
   private:
+    void   CancelOwnSignIn();
+    PCWSTR NoUserText() const;
+
     LONG                                  _cRef;
     CREDENTIAL_PROVIDER_USAGE_SCENARIO    _cpus;
     bool                                  _noUser;
@@ -116,7 +120,9 @@ class CDdsCredential : public ICredentialProviderCredential
     ICredentialProviderCredentialEvents*   _pCredProvCredentialEvents;
 
     LONG auto_tries;
+    volatile LONG _signingIn;     // GetSerializationDds of this tile is running
 
     LPWSTR _pszSubjectUrn;    // DDS Vouchsafe URN for this user
     LPWSTR _pszCredentialId;  // FIDO2 credential ID (base64url) for this user
+    std::wstring _usedCredentialId; // key of the last sign-in, for ReportResult
 };

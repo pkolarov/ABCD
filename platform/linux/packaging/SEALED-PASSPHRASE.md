@@ -31,26 +31,31 @@ The helper scripts (`/usr/local/sbin/dds-tpm-seal` and
 ## One-time setup
 
 ```sh
-# 1. Seal a fresh random passphrase. Outputs the base64 plaintext
-#    passphrase on stdout — capture it, don't echo it.
-pass="$(sudo /usr/local/sbin/dds-tpm-seal /var/lib/dds/node)"
+sudo sh -c '
+  DDS_NODE_PASSPHRASE="$(/usr/local/sbin/dds-tpm-seal /var/lib/dds/node)" &&
+  export DDS_NODE_PASSPHRASE &&
+  exec /usr/bin/dds-node provision /path/to/provision.dds'
+```
 
-# 2. Provision with that passphrase set, so node_key.bin and
-#    p2p_key.bin are written encrypted from the start. (For existing
-#    already-provisioned hosts use rewrap-identity instead — see below.)
-sudo env DDS_NODE_PASSPHRASE="$pass" \
-    /usr/local/bin/dds-node provision /path/to/provision.dds \
-    --data-dir /var/lib/dds/node --no-start
+This seals a new random passphrase and joins the domain with it, so
+`node_key.bin` and `p2p_key.bin` are encrypted from the start. It also starts
+the services and registers this machine. When sealing fails, it stops there. (A
+machine that already joined uses `rewrap-identity` instead, see below.)
 
-# 3. Drop the plaintext passphrase from your shell.
-unset pass
+The passphrase stays inside the root shell. Do not give it to `sudo env NAME=...`:
+every user of the machine could read it in the list of processes, and sudo
+writes it into its log.
 
-# 4. Enable + start the service. The OpenRC conf.d block / systemd
-#    ExecStartPre= will unseal automatically at every start.
-sudo rc-update add dds-node default     # Alpine / OpenRC
-sudo rc-service dds-node start
-# or:
-sudo systemctl enable --now dds-node    # systemd
+If joining stops after the passphrase was sealed, for example because of a
+wrong domain passphrase, run the same command again with `dds-tpm-unseal` in
+place of `dds-tpm-seal`.
+
+From now on the service unlocks the keys by itself at every start. So do the
+commands that finish an interrupted setup and that renew the certificate:
+
+```sh
+sudo dds-node provision --resume
+sudo dds-node provision --renew /path/to/provision.dds
 ```
 
 After this, `/var/lib/dds/node/` contains:
@@ -59,6 +64,7 @@ After this, `/var/lib/dds/node/` contains:
 admission.cbor       # signed admission cert (plaintext, public)
 domain.toml          # joined-domain info (plaintext, public)
 epoch_keys.cbor      # epoch encryption keys
+local_identities.json  # which device and people were registered on this machine (IDs only)
 node_key.bin         # node identity, AES-GCM + Argon2id wrap
 p2p_key.bin          # libp2p keypair, ChaCha20-Poly1305 + Argon2id wrap
 primary.ctx          # TPM2 primary context (seal-time only; NOT used at unseal)
@@ -78,40 +84,61 @@ the sealed passphrase **without** rotating the PeerId or invalidating
 the admission cert.
 
 ```sh
-# 1. Seal a fresh passphrase into the TPM.
-pass="$(sudo /usr/local/sbin/dds-tpm-seal /var/lib/dds/node)"
-
-# 2. Stop the service so the node isn't holding the key files open.
+# 1. Stop the service so the node isn't holding the key files open.
 sudo rc-service dds-node stop     # OpenRC
 # or: sudo systemctl stop dds-node
 
-# 3. Rewrap the keys in place (PeerId unchanged).
-sudo env DDS_NODE_PASSPHRASE="$pass" \
-    /usr/local/bin/dds-node rewrap-identity \
-    --data-dir /var/lib/dds/node
-unset pass
+# 2. Seal a new passphrase into the TPM and encrypt the keys with it
+#    (PeerId unchanged).
+sudo sh -c '
+  DDS_NODE_PASSPHRASE="$(/usr/local/sbin/dds-tpm-seal /var/lib/dds/node)" &&
+  export DDS_NODE_PASSPHRASE &&
+  exec /usr/bin/dds-node rewrap-identity --data-dir /var/lib/dds/node'
 
-# 4. Start the service — the TPM unseal hook supplies DDS_NODE_PASSPHRASE.
+# 3. Start the service. It unlocks the keys by itself.
 sudo rc-service dds-node start
+# or: sudo systemctl start dds-node
 ```
 
-Backups (`node_key.bin.bak`, `p2p_key.bin.bak`) are written
-automatically before the overwrite unless `--no-backup` is passed.
+Backups (`<file>.bak`) of every file are written automatically before the
+overwrite unless `--no-backup` is passed. They still open without a
+passphrase, so delete them once the node has started.
 
-If the keys are already encrypted under a **different** old passphrase
-(e.g., rotating to a new TPM-bound secret after a PCR policy change),
-supply the old one via `DDS_NODE_PASSPHRASE_OLD`:
+If the keys are already encrypted under a passphrase that somebody typed, use
+this in step 2. It asks for that one:
 
 ```sh
-export DDS_NODE_PASSPHRASE_OLD=<old_passphrase>
-export DDS_NODE_PASSPHRASE=<new_passphrase>
-sudo -E /usr/local/bin/dds-node rewrap-identity \
-    --data-dir /var/lib/dds/node
-unset DDS_NODE_PASSPHRASE_OLD DDS_NODE_PASSPHRASE
+sudo bash -c '
+  IFS= read -rsp "Old passphrase: " DDS_NODE_PASSPHRASE_OLD && echo &&
+  DDS_NODE_PASSPHRASE="$(/usr/local/sbin/dds-tpm-seal /var/lib/dds/node)" &&
+  export DDS_NODE_PASSPHRASE DDS_NODE_PASSPHRASE_OLD &&
+  exec /usr/bin/dds-node rewrap-identity --data-dir /var/lib/dds/node'
 ```
 
 For brand-new hosts, do the seal step **before** `dds-node provision`
 so this isn't an issue.
+
+## Replacing the sealed passphrase
+
+`dds-tpm-seal` refuses to run when a sealed passphrase exists: it is the only
+copy, and the node keys cannot be opened without it. This opens the old one,
+keeps its seal as `seal.*.old`, and gives both to `rewrap-identity`:
+
+```sh
+sudo systemctl stop dds-node      # or: sudo rc-service dds-node stop
+sudo sh -c '
+  cd /var/lib/dds/node &&
+  DDS_NODE_PASSPHRASE_OLD="$(/usr/local/sbin/dds-tpm-unseal "$PWD")" &&
+  cp -p seal.pub seal.pub.old && cp -p seal.priv seal.priv.old &&
+  DDS_NODE_PASSPHRASE="$(FORCE=1 /usr/local/sbin/dds-tpm-seal "$PWD")" &&
+  export DDS_NODE_PASSPHRASE_OLD DDS_NODE_PASSPHRASE &&
+  exec /usr/bin/dds-node rewrap-identity --data-dir "$PWD"'
+sudo systemctl start dds-node     # or: sudo rc-service dds-node start
+```
+
+When the node has started, delete `seal.pub.old` and `seal.priv.old`. If
+`rewrap-identity` failed, move them back to `seal.pub` and `seal.priv`: the
+keys still need the old passphrase.
 
 ## Verifying the unseal works
 
@@ -130,12 +157,18 @@ informational line. The `dds-tpm-unseal --env-file` helper writes
 
 ## Troubleshooting
 
+**`the TPM could not unlock the node passphrase`** — the seal blobs are there
+but this TPM does not open them: it was cleared, or the disk came from another
+machine. No passphrase is passed on, so the node reports that its keys are
+encrypted. Restore the plaintext backup of the keys, or take the machine out of
+the domain (`sudo dds-purge-node-identity`) and join it again.
+
 **`refusing to overwrite encrypted identity at … with plaintext`** —
 the seal blobs are gone or unreadable, but a prior run encrypted the
 keys. Either restore the seal blobs, or for a one-shot drop-back:
 
 ```sh
-sudo env DDS_ALLOW_PLAINTEXT_DOWNGRADE=1 rc-service dds-node restart
+sudo env DDS_NODE_ALLOW_PLAINTEXT_DOWNGRADE=1 rc-service dds-node restart
 ```
 
 That re-saves the keys plaintext on the next save. Use only if you've

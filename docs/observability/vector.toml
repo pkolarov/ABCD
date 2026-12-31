@@ -2,42 +2,50 @@
 #
 # Phase B.3 of docs/observability-plan.md. Pairs with
 # audit-event-schema.md (the on-wire JSONL contract). Vector handles
-# restart, backpressure, batching, retry — dds-cli does not.
+# backpressure, batching and retry; `dds` remembers what it has already
+# printed in a state file, so a restart neither loses nor repeats events.
 #
 # Run with:
 #   vector --config /etc/vector/vector.toml
 #
-# Tested against Vector 0.36+. Requires `dds-cli` on $PATH and a
-# running `dds-node` reachable at $DDS_NODE_URL (defaults to the
-# common loopback-TCP address; switch to `unix:` / `pipe:` if the
-# node is not on loopback TCP).
+# Tested against Vector 0.36+. Requires `dds` on $PATH and a running
+# `dds-node` on the same machine. `dds` finds an installed node by
+# itself; for another address set $DDS_NODE_URL (see below). On Linux
+# and macOS the node answers only root and its admins, so run Vector
+# as root, or as a user the node accepts.
 
 # -----------------------------------------------------------------------------
 # Source: tail the local node's audit chain as JSONL.
 # -----------------------------------------------------------------------------
 #
 # Why `exec`: the JSONL stream is the operator-facing contract (see
-# audit-event-schema.md). `dds-cli` runs the local Ed25519 verify on
+# audit-event-schema.md). `dds` runs the local Ed25519 verify on
 # every line *before* emitting it, so a forwarder cannot be tricked
 # into shipping a line that the node did not actually sign. Reading
 # the redb backing file directly would skip that verification and
 # couple the forwarder to internal storage.
 #
-# `--follow-interval 5` keeps the dds-cli process resident; Vector's
-# `restart_on_exit = true` covers transient node restarts.
+# `--follow-interval 5` keeps `dds` running; it waits when the node
+# restarts. `--state-file` is where it continues after its own restart:
+# the folder must exist and be writable for the user Vector runs as.
+# If the file is deleted, the whole log is sent again.
 [sources.dds_audit]
 type = "exec"
 mode = "streaming"
 command = [
-    "dds-cli",
+    "dds",
     "audit",
     "tail",
     "--format",
     "jsonl",
     "--follow-interval",
     "5",
+    "--state-file",
+    "/var/lib/vector/dds-audit.state",
 ]
-# Default; set DDS_NODE_URL in the unit's environment if non-default.
+# Only for a node at an unusual address. The installed one is found at
+# unix:/var/lib/dds/dds.sock (Linux), "unix:/Library/Application
+# Support/DDS/dds.sock" (macOS) or pipe:dds-api (Windows).
 # environment = { DDS_NODE_URL = "http://127.0.0.1:5551" }
 streaming.respawn_on_exit = true
 streaming.respawn_interval_secs = 2
@@ -45,7 +53,7 @@ decoding.codec = "json"
 
 # -----------------------------------------------------------------------------
 # Transform: parse and tag each event so the sinks below get a stable
-# shape regardless of which fields the dds-cli build emits.
+# shape regardless of which fields the `dds` build emits.
 # -----------------------------------------------------------------------------
 [transforms.dds_audit_parsed]
 type = "remap"
@@ -64,10 +72,14 @@ if exists(.action) {
     if ends_with(string!(.action), ".rejected") {
         .severity = "warning"
     }
-    if .action == "apply.failed" { .severity = "warning" }
+    # apply.failed, policy.failed, software.failed
+    if ends_with(string!(.action), ".failed") { .severity = "warning" }
     if .action == "revoke" { .severity = "notice" }
     if .action == "burn" { .severity = "notice" }
     if .action == "admin.bootstrap" { .severity = "notice" }
+    if .action == "admin.renew" { .severity = "notice" }
+    if .action == "admin.request" { .severity = "notice" }
+    if .action == "admission.cert.revoked" { .severity = "notice" }
 }
 
 # Hard override: an unverified line is always high-severity. The

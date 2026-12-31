@@ -38,7 +38,7 @@
 //! | `dds_fido2_assertions_total` | counter | `result=ok\|signature\|rp_id\|up\|sign_count\|other` | bumped by [`record_fido2_assertion`] |
 //! | `dds_sync_pulls_total` | counter | `result=ok\|fail` | bumped by [`record_sync_pull`] |
 //! | `dds_sync_serves_total` | counter | `result=ok\|unadmitted\|channel_closed` | bumped by [`record_sync_serve`] |
-//! | `dds_sync_payloads_rejected_total` | counter | `reason=legacy_v1\|publisher_capability\|publisher_identity\|replay_window\|signature\|duplicate_jti\|graph` | bumped by [`record_sync_payloads_rejected`] |
+//! | `dds_sync_payloads_rejected_total` | counter | `reason=legacy_v1\|unprintable_id\|publisher_capability\|publisher_identity\|replay_window\|signature\|duplicate_jti\|graph` | bumped by [`record_sync_payloads_rejected`] |
 //! | `dds_pq_releases_installed_total` | counter | `result=ok\|schema\|recipient_mismatch\|replay_window\|bad_peer_id\|no_inline_pubkey\|bad_pubkey\|bad_sig\|kem_ct\|decap\|aead` | bumped by [`record_pq_release_installed`] at every exit branch of [`crate::node::DdsNode::install_epoch_key_release`] |
 //! | `dds_pq_releases_emitted_total` | counter | `result=ok\|no_kem_pk\|malformed_kem_pk\|not_for_self\|clock_error\|mint_fail\|cbor_fail` | bumped by [`record_pq_releases_emitted`] at every exit branch of [`crate::node::DdsNode::build_epoch_key_response`] |
 //! | `dds_pq_envelope_decrypt_total` | counter | `result=ok\|no_key\|aead_fail` | bumped by [`record_pq_envelope_decrypt`] at every exit branch of the gossip/sync envelope decrypt path in [`crate::node::DdsNode::handle_gossip_message`] and [`crate::node::DdsNode::handle_sync_response`] |
@@ -1917,7 +1917,7 @@ fn render_exposition(
     out.push_str("# TYPE dds_build_info gauge\n");
     out.push_str(&format!(
         "dds_build_info{{version=\"{}\",git_sha=\"{}\",rust_version=\"{}\"}} 1\n",
-        env!("CARGO_PKG_VERSION"),
+        env!("DDS_VERSION"),
         env!("DDS_GIT_SHA"),
         env!("DDS_RUST_VERSION"),
     ));
@@ -2956,7 +2956,13 @@ mod tests {
             None,
             StoreWriteCounts::default(),
         );
-        assert!(body.contains("dds_build_info{version=\""));
+        // The release, not the crate version, which never changes: else
+        // the DdsBuildSkew alert could not see two releases.
+        assert!(body.contains(concat!(
+            "dds_build_info{version=\"",
+            env!("DDS_VERSION"),
+            "\""
+        )));
         // `git_sha` and `rust_version` labels (captured by build.rs)
         // round-trip through the exposition. Their values are
         // build-environment dependent (literal `unknown` outside a git

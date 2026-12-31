@@ -3,67 +3,62 @@
 using DDS.PolicyAgent.Linux;
 using DDS.PolicyAgent.Linux.Client;
 using DDS.PolicyAgent.Linux.Config;
+using DDS.PolicyAgent.Linux.Enforcers;
 using DDS.PolicyAgent.Linux.Runtime;
 using DDS.PolicyAgent.Linux.State;
-using Microsoft.Extensions.Configuration;
 
 var builder = Host.CreateApplicationBuilder(args);
 
 var configPath = Environment.GetEnvironmentVariable("DDS_POLICY_AGENT_CONFIG");
 if (string.IsNullOrWhiteSpace(configPath) && OperatingSystem.IsLinux())
     configPath = "/etc/dds/policy-agent.json";
-if (!string.IsNullOrWhiteSpace(configPath))
-    builder.Configuration.AddJsonFile(configPath, optional: true, reloadOnChange: true);
 
-builder.Services.Configure<AgentConfig>(
-    builder.Configuration.GetSection(AgentConfig.SectionName));
+var problem = ConfigLoader.Load(builder.Configuration, configPath, out var config);
+if (problem is not null)
+{
+    Console.Error.WriteLine(problem);
+    return ConfigLoader.ExitCode;
+}
+
+// Several Information lines per request, every minute, say nothing useful.
+builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);
+
+builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(config));
 
 builder.Services.AddSingleton<IAppliedStateStore>(sp =>
-{
-    var cfg = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<AgentConfig>>().Value;
-    return new AppliedStateStore(cfg.ResolveStateDir());
-});
+    new AppliedStateStore(config.ResolveStateDir(), sp.GetRequiredService<ILogger<AppliedStateStore>>()));
 
-builder.Services.AddSingleton<EnvelopeVerifier>(sp =>
+builder.Services.AddSingleton(_ =>
 {
-    var cfg = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<AgentConfig>>().Value;
-    if (string.IsNullOrWhiteSpace(cfg.PinnedNodePubkeyB64))
-    {
-        throw new InvalidOperationException(
-            "DdsPolicyAgent:PinnedNodePubkeyB64 is not configured");
-    }
-    byte[] pubkey;
-    try { pubkey = Convert.FromBase64String(cfg.PinnedNodePubkeyB64); }
-    catch (FormatException e)
-    {
-        throw new InvalidOperationException(
-            "DdsPolicyAgent:PinnedNodePubkeyB64 is not valid base64", e);
-    }
-    if (pubkey.Length != 32)
-        throw new InvalidOperationException(
-            "DdsPolicyAgent:PinnedNodePubkeyB64 must decode to 32 bytes");
-    if (string.IsNullOrWhiteSpace(cfg.DeviceUrn))
-        throw new InvalidOperationException(
-            "DdsPolicyAgent:DeviceUrn is required for envelope verification");
+    if (!config.TryDecodeNodeKey(out var pubkey))
+        throw new InvalidOperationException("DdsPolicyAgent:PinnedNodePubkeyB64 is not a valid key");
     return new EnvelopeVerifier(
-        pubkey, cfg.DeviceUrn,
-        TimeSpan.FromSeconds(cfg.EnvelopeMaxClockSkewSeconds));
+        pubkey, config.DeviceUrn,
+        TimeSpan.FromSeconds(config.EnvelopeMaxClockSkewSeconds));
 });
 
-builder.Services.AddHttpClient<IDdsNodeClient, DdsNodeClient>((sp, http) =>
+builder.Services.AddHttpClient<IDdsNodeClient, DdsNodeClient>(http =>
 {
-    var cfg = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<AgentConfig>>().Value;
-    http.BaseAddress = DdsNodeHttpFactory.ResolveBaseAddress(cfg.NodeBaseUrl);
+    http.BaseAddress = DdsNodeHttpFactory.ResolveBaseAddress(config.NodeBaseUrl);
     http.Timeout = TimeSpan.FromSeconds(10);
 })
-.ConfigurePrimaryHttpMessageHandler(sp =>
-{
-    var cfg = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<AgentConfig>>().Value;
-    return DdsNodeHttpFactory.BuildHandler(cfg.NodeBaseUrl);
-});
+.ConfigurePrimaryHttpMessageHandler(() => DdsNodeHttpFactory.BuildHandler(config.NodeBaseUrl));
 
 builder.Services.AddSingleton<ICommandRunner, ProcessCommandRunner>();
 builder.Services.AddHostedService<Worker>();
 
 var host = builder.Build();
+try
+{
+    // Opened here so that an unusable folder is one line, not a stack trace.
+    host.Services.GetRequiredService<IAppliedStateStore>();
+}
+catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+{
+    Console.Error.WriteLine(
+        $"DDS policy agent cannot start: the state folder {config.ResolveStateDir()} cannot be used: {PlainText.Sentence(ex.Message)} The agent must run as root; check the folder and the free disk space.");
+    return 1;
+}
+
 host.Run();
+return 0;

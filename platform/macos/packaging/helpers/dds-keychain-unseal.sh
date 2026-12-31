@@ -13,13 +13,16 @@ set -eu
 
 KEYCHAIN="${1:-/Library/Keychains/System.keychain}"
 SERVICE="DDS Node Passphrase"
-ACCOUNT="$(hostname -s)"
 
 if ! command -v security >/dev/null 2>&1; then exit 1; fi
 if [ ! -f "$KEYCHAIN" ]; then exit 1; fi
 
 # `-w` outputs the password only (no metadata).
-security find-generic-password -w \
-    -s "$SERVICE" \
-    -a "$ACCOUNT" \
-    "$KEYCHAIN" 2>/dev/null
+unseal() {
+    security find-generic-password -w -s "$SERVICE" "$@" "$KEYCHAIN" 2>/dev/null
+}
+
+# "dds-node" is the name used now. Items from older versions carry the
+# short hostname of the day they were made; if the Mac was renamed since,
+# only the service name still matches.
+unseal -a "dds-node" || unseal -a "$(hostname -s)" || unseal

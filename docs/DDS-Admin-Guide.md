@@ -1,6 +1,13 @@
 # DDS Administrator and User Guide
 
-This guide covers day-to-day administration and use of a DDS (Decentralized Directory Service) deployment. It assumes you have built the project (`cargo build --workspace`) and have the `dds-node` and `dds-cli` binaries available.
+This guide is the reference for administering DDS (Decentralized Directory Service). For the everyday jobs, step by step, read [DDS Start Here](DDS-Start-Here.md) first. This guide assumes that DDS is installed from a release package or built from source.
+
+How to read the examples:
+
+- On macOS and Linux run `dds`, `dds-node` and `dds-fido2` with `sudo` on an installed machine. On Windows use a PowerShell window opened as administrator.
+- `dds` finds the installed node by itself. `--node-url` is needed only for another address.
+- Examples with `curl http://127.0.0.1:5551/…` need a node whose `api_addr` is `127.0.0.1:5551`. An installed node listens on a socket or a named pipe instead. On Linux write `sudo curl --unix-socket /var/lib/dds/dds.sock http://localhost/…`, on macOS `sudo curl --unix-socket "/Library/Application Support/DDS/dds.sock" http://localhost/…`.
+- `/opt/dds/data` stands for the data folder of the node. Installed nodes use `/var/lib/dds/node` (Linux), `/Library/Application Support/DDS/node-data` (macOS) and `C:\ProgramData\DDS\node-data` (Windows).
 
 For background on how DDS works internally, see the [Developer Guide](DDS-Developer-Guide.md). For the formal specification, see the [Design Document](DDS-Design-Document.md).
 
@@ -27,12 +34,13 @@ For background on how DDS works internally, see the [Developer Guide](DDS-Develo
 17. [Windows Deployment](#windows-deployment)
 18. [macOS Deployment](#macos-deployment)
 19. [Linux Deployment](#linux-deployment)
-20. [Monitoring and Diagnostics](#monitoring-and-diagnostics)
-21. [Audit Log](#audit-log)
-22. [Debugging](#debugging)
-23. [Air-Gapped Sync (USB Stick / Courier)](#air-gapped-sync-usb-stick--courier)
-24. [Security Reference](#security-reference)
-25. [Troubleshooting](#troubleshooting)
+20. [Upgrading from 1.8.4](#upgrading-from-184)
+21. [Monitoring and Diagnostics](#monitoring-and-diagnostics)
+22. [Audit Log](#audit-log)
+23. [Debugging](#debugging)
+24. [Air-Gapped Sync (USB Stick / Courier)](#air-gapped-sync-usb-stick--courier)
+25. [Security Reference](#security-reference)
+26. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -70,6 +78,8 @@ All communication is encrypted with the Noise protocol. Protocol strings include
 
 A DDS domain is created once, on the first node. This is called the **genesis ceremony**.
 
+On an installed machine `sudo dds-bootstrap-domain` (macOS, Linux) or the DDS Console (Windows) does all of this section, see [DDS Start Here](DDS-Start-Here.md). The commands below are for setting up a node by hand.
+
 ### Basic Genesis
 
 ```bash
@@ -90,12 +100,16 @@ For higher security, protect the domain key with a hardware FIDO2 authenticator 
 
 ```bash
 dds-node init-domain --name acme.com --dir ./acme --fido2
-# Touch your FIDO2 key when prompted
+# Touch your security key twice when prompted; it asks for the PIN if the key needs one
 ```
 
 With FIDO2 protection, every admission signing operation requires a physical touch of the authenticator. No passphrase is needed.
 
-> **Requires:** `dds-node` built with `--features fido2`
+> **There is no spare key.** A domain key is bound to one security key. If that security key is lost, no machine can be added, renewed or blocked any more, and the domain has to be made again.
+
+> **Requires:** `dds-node` built with `--features fido2`, as in every release package. `dds-node --version` then says `security keys: yes`.
+
+`init-domain` never replaces a domain: a directory that already holds `domain.toml` or `domain_key.bin` is refused.
 
 ### Hybrid (Post-Quantum) Genesis
 
@@ -113,10 +127,11 @@ Domain created:
   name:        acme.com
   id:          dds-dom:XXXXX
   pubkey:      aabb...
-  pq_pubkey:   ccdd... (1952 bytes ML-DSA-65)
+  pq_pubkey:   SHA-256 0123456789abcdef... (1952 bytes ML-DSA-65; the whole key is in domain.toml)
   domain.toml: acme/domain.toml (share with siblings)
   domain_key:  acme/domain_key.bin (keep secret)
-  scheme:      v2 hybrid (Ed25519 + ML-DSA-65) — Z-1 Phase A admission cert path (default)
+  scheme:      v2 hybrid (Ed25519 + ML-DSA-65), the default
+  protection:  passphrase (the value of DDS_DOMAIN_PASSPHRASE; without it the key is lost)
 ```
 
 A hybrid domain advertises a `pq_pubkey` (1,952 B ML-DSA-65 public) in `domain.toml` and every `AdmissionCert` / `AdmissionRevocation` minted under it carries a 3,309 B `pq_signature` alongside the Ed25519 one. Sibling nodes refuse any cert or revocation that lacks the PQ component once the domain is hybrid, and the on-disk `domain_key.bin` uses format **v4** (plain) or **v5** (encrypted — `DDS_DOMAIN_PASSPHRASE` set) so the PQ secret survives a save/load round-trip.
@@ -143,6 +158,15 @@ The on-disk format depends on the protection mode and passphrase:
 | **v5** | encrypted hybrid | default, `DDS_DOMAIN_PASSPHRASE` set |
 
 The domain ID is baked into all libp2p protocol strings, so every node in the domain must share this identity.
+
+### Back up the domain
+
+A complete backup has three parts: `domain_key.bin`, `domain.toml`, and what opens the key (the security key or the passphrase). Keep the last part in a different place than the two files.
+
+- `domain_key.bin` exists only on the first machine and cannot be made again.
+- `domain.toml` is the same file on every machine of the domain, in the data folder of the node. If it is lost on the first machine, copy it from another one.
+
+How to go on after the first machine is lost is in [DDS Start Here, job 8](DDS-Start-Here.md#job-8-back-up-the-domain-key).
 
 ### Completing Genesis on the Anchor Node
 
@@ -214,7 +238,7 @@ Node libp2p identity:
 
 Send the peer_id and kem_pubkey_hex to the domain admin to obtain an
 admission cert.  The admin should pass --kem-pubkey <HEX> to `admit`
-so that enc-v3 encrypted gossip is enabled immediately on first connect.
+so that messages to this node are encrypted from the first connection on.
 ```
 
 Record both `peer_id` **and** `kem_pubkey_hex`. Send both to whoever holds the domain key.
@@ -243,7 +267,7 @@ coverage at 0% until a new cert is re-issued with the key.
 Alternatively, `--kem-pubkey-path <FILE>` reads the hex from a file — useful
 when scripting admission for many nodes.
 
-The `--ttl-days` flag is optional. Without it, the certificate never expires.
+The `--ttl-days` flag is optional. Without it, the certificate never expires. Machines that join with a `provision.dds` file get 365 days.
 
 ### Step 3: Deploy to the New Node
 
@@ -264,14 +288,25 @@ trusted_roots = []
 listen_addr = "/ip4/0.0.0.0/tcp/4001"
 bootstrap_peers = []      # mDNS handles LAN; add peers for WAN
 mdns_enabled = true
-api_addr = "127.0.0.1:5551"
+api_addr = "unix:/home/admin/.dds/dds.sock"   # Windows: "pipe:dds-api"
 
 [domain]
 name = "acme.com"
 id = "dds-dom:XXXXX"       # from domain.toml
 pubkey = "XXXXX"            # from domain.toml
+pq_pubkey = "XXXXX"         # from domain.toml; required unless the domain was made with --legacy
 admission_path = "/home/admin/.dds/admission.cbor"
 ```
+
+Do not leave out `pq_pubkey`. Without it the node starts, but checks only the classical half of every certificate. Do not use `127.0.0.1:5551` as `api_addr` for a node you want to administer: over TCP the node cannot see who is calling and refuses admin commands.
+
+Check the file before you start the node:
+
+```bash
+dds debug config dds.toml
+```
+
+It also checks the admission certificate the way the node does at start: made for this machine and this domain, signed by the domain, and not over.
 
 ### Step 5: Start the Node
 
@@ -284,7 +319,7 @@ The node will:
 2. Start the libp2p swarm
 3. Discover peers via mDNS (and/or bootstrap peers)
 4. Begin syncing directory state via gossip
-5. Start the local HTTP API on port 5551
+5. Start the local HTTP API at `api_addr`
 
 ---
 
@@ -297,6 +332,12 @@ re-admit the same physical machine, generate a fresh libp2p keypair on
 it (`dds-node gen-node-key`) and issue a new admission cert for the new
 PeerId.
 
+You need the peer ID of the machine. `dds-node provision` and the setup of the
+first machine show it and ask you to write it down; later `sudo dds-status`
+(Windows: `dds status`) shows it on the machine itself. The list of devices
+(`dds platform devices`) has names and URNs but no peer IDs. So keep a note with
+the name and the peer ID of every machine.
+
 ### Step 1: Issue the revocation (admin machine)
 
 ```bash
@@ -308,27 +349,24 @@ dds-node revoke-admission \
   --out admission_revocation.cbor
 ```
 
-### Step 2: Distribute and import (every node)
+### Step 2: Import it on one machine that stays in the domain
 
 ```bash
 dds-node import-revocation \
   --data-dir /opt/dds/data \
   --in admission_revocation.cbor \
-  [--config /etc/dds/node.toml]   # optional; falls back to <data_dir>/dds.toml
+  [--config /etc/dds/node.toml]   # optional; without it: dds.toml in the data folder or the folder above
 ```
 
-The new entry takes effect at the next admission handshake — restart
-the node to force-renegotiate connections.
+Restart DDS on this machine after the import: the node reads the list when it
+starts. From then on it refuses the revoked machine. Do not import the file on
+the revoked machine.
 
-You don't have to import the file on every node manually. Once any one
-node has the revocation, the H-12 admission handshake piggy-backs the
-local revocation list onto every `AdmissionResponse` (capped at 1024
-entries per response). Receivers verify each entry against the domain
-pubkey and persist new ones atomically, so a `revoke-admission` issued
-against any one node propagates domain-wide on the order of a
-handshake round-trip. The manual `import-revocation` flow remains as a
-force-immediate path for emergency rollouts and for nodes that aren't
-currently on the network.
+The other machines get the revocation by themselves when they next connect to
+a machine that has it (up to 1024 entries at a time). They check every entry
+against the domain key and store it. Where that would take too long, for
+example on a machine that is rarely online, import the file there, too, and
+restart DDS.
 
 > **Phase B (`enc-v3`) side-effect:** On domains with `capabilities = ["enc-v3"]`,
 > every node that ingests a new revocation immediately schedules an epoch key
@@ -422,8 +460,8 @@ Before restarting the node, the admin must:
   2. (Recommended) Revoke the old peer id so a stolen copy of the old keypair cannot rejoin:
        dds-node revoke-admission --domain-key <FILE> --domain <FILE> \
          --peer-id 12D3KooWOldPeer… --reason "identity rotated" --out old_revocation.cbor
-     Distribute old_revocation.cbor to every peer node and import with `import-revocation`,
-     or rely on H-12 piggy-back gossip once at least one peer has it.
+     Import old_revocation.cbor with `import-revocation` on one machine and restart DDS there;
+     the other machines get it when they next connect to it.
 
   3. Restart the node so the new identity takes effect.
 ```
@@ -473,8 +511,7 @@ sudo cp admission.cbor /opt/dds/data/admission.cbor
 
 # Import the revocation locally so the rotated node refuses to start
 # under its old identity if the backup ever gets restored by mistake.
-# Other nodes will pick the revocation up via H-12 piggy-back gossip
-# the next time they handshake with any node that has it.
+# Connected nodes pass the revocation on to each other.
 sudo dds-node import-revocation \
   --data-dir /opt/dds/data \
   --in old_revocation.cbor
@@ -505,7 +542,7 @@ dds --data-dir /opt/dds/data pq status
 Sample output:
 
 ```
-DDS PQ Status (Z-1 Phase B)
+DDS PQ Status
   Data dir:                 /opt/dds/data
   KEM pubkey hash (sha256:8): 3f1a9b2c4d5e6f70
   KEM pubkey size:          1216 bytes
@@ -557,11 +594,8 @@ dds pq rotate
 # Epoch key rotation triggered.
 ```
 
-The CLI default matches the MSI-shipped transport (`pipe:dds-api` on
-Windows, `http://127.0.0.1:5551` elsewhere). Pass `--node-url` to
-override — e.g. `--node-url pipe:other-name` or `--node-url
-http://127.0.0.1:5551` against a hand-installed Windows node still on
-TCP.
+The command finds the installed node by itself. For a node at another
+address pass `--node-url`, for example `--node-url pipe:other-name`.
 
 Sends `POST /v1/pq/rotate` to the running node, which immediately rolls
 a new epoch key, persists it to `epoch_keys.cbor`, and fans out a fresh
@@ -580,8 +614,9 @@ Automatic triggers (no operator action needed):
 
 ## Re-encrypting Node Keys Under a New Passphrase
 
-Use `dds-node rewrap-identity` to re-encrypt `node_key.bin` and
-`p2p_key.bin` under a new (or first-time) `DDS_NODE_PASSPHRASE`
+Use `dds-node rewrap-identity` to re-encrypt all secret files of a node
+(`node_key.bin`, `p2p_key.bin`, and `admission_key.bin` and
+`epoch_keys.cbor` when present) under a new (or first-time) `DDS_NODE_PASSPHRASE`
 **without** generating a new Ed25519 keypair. The PeerId and admission
 cert are unchanged, so **no admin involvement is required**.
 
@@ -623,16 +658,22 @@ Sample output:
 rewrap-identity complete:
   data_dir:     /opt/dds/data
   peer_id:      12D3KooWXxx…  (unchanged)
+  files:        node_key.bin, p2p_key.bin, epoch_keys.cbor
   encryption:   encrypted (v=3 Argon2id)
-  backups:      node_key.bin.bak, p2p_key.bin.bak
+  backups:      node_key.bin.bak, p2p_key.bin.bak, epoch_keys.cbor.bak
 
 The node's PeerId and admission cert are unchanged.
-Restart dds-node for the service to pick up the new key wrapping.
+Restart dds-node now. Until then it may still write files with the old passphrase.
+The .bak files still open with the old passphrase (or no passphrase).
+Delete them once the node has started.
 ```
 
-Backups (`node_key.bin.bak`, `p2p_key.bin.bak`) are written before
-the overwrite unless `--no-backup` is passed. The per-platform
-sealed-passphrase runbooks
+A backup `<file>.bak` of every file is written first unless `--no-backup`
+is passed. If one file cannot be written, all of them are put back and
+nothing changes. The backups still open with the old passphrase, so delete
+them once the node has started. If the command was interrupted, or version
+1.8.4 or older left the node half-changed, run it again with the same two
+passphrases. The per-platform sealed-passphrase runbooks
 ([Linux](../platform/linux/packaging/SEALED-PASSPHRASE.md),
 [macOS](../platform/macos/packaging/SEALED-PASSPHRASE.md)) contain
 the complete seal-then-rewrap procedure for each OS.
@@ -812,15 +853,17 @@ respond.
 
 ## Single-File Provisioning
 
-For faster rollout, create a `.dds` provisioning bundle that contains everything a new node needs.
+For faster rollout, create a `.dds` provisioning bundle that contains everything a new node needs. On an installed machine `dds-enroll-admin` (macOS, Linux) and the DDS Console (Windows) make it for you.
 
 ### Create the Bundle
 
 On the admin machine, after genesis:
 
 ```bash
-dds-node create-provision-bundle --dir ./acme --org acme --out provision.dds
+dds-node create-provision-bundle --dir ./acme --org acme --out provision.dds --config ./dds.toml
 ```
+
+`--config` names the `dds.toml` of this machine, so that the bundle carries the first admin. Make the bundle after the first admin exists: machines that join with a bundle without an admin trust nobody. The command prints a fingerprint; compare it on the new machine. The bundle contains the locked domain key, so delete the copies when you are done.
 
 ### Provision a New Node
 
@@ -833,19 +876,59 @@ sudo dds-node provision /Volumes/USB/provision.dds
 
 **Windows (admin cmd):**
 ```cmd
-dds-node.exe provision E:\provision.dds
+dds-node.exe provision --no-start E:\provision.dds
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\DDS\bin\Enroll-DdsDevice.ps1"
 ```
+
+Or double-click the `.dds` file.
 
 **Linux:**
 ```bash
-dds-node provision ./provision.dds
+sudo dds-node provision ./provision.dds
 ```
 
-This single command:
-1. Extracts domain config and admission cert
-2. Generates a node key
-3. Writes `dds.toml`
-4. Starts the node
+On macOS and Linux this single command:
+1. Shows the fingerprint of the bundle and asks whether it matches
+2. Opens the domain key (touch the security key or type the passphrase)
+3. Generates a node key and signs its certificate, valid for 365 days
+4. Writes `dds.toml`
+5. Starts the node, registers the machine and starts the policy agent
+
+At the end it shows the peer ID of the machine. Write it down next to the name of the machine: it is needed to block the machine if it is lost.
+
+The bundle is checked before anything from it is shown. A changed or damaged file is refused.
+
+If it ends with "setup is NOT finished", do what the message says and then run `sudo dds-node provision --resume`.
+
+**Where the other machines are.** The bundle names the address of the machine
+that makes it, taken from `listen_addr` of `--config` (with the address it uses to
+reach the network when it listens on all of them) and the peer ID of its admission
+certificate, followed by that machine's own `bootstrap_peers`. `provision` writes
+them into the new machine's `bootstrap_peers`, so it connects outwards and only
+the machines named there have to accept TCP connections. The addresses are signed
+with the rest of the bundle (version 6); DDS 1.8.4 and older cannot read such a
+bundle.
+
+| Option of `create-provision-bundle` | What it does |
+|---|---|
+| `--peer-address <ADDRESSES>` | Name these instead, separated by commas, for example the public address of a router that forwards the port: `/ip4/203.0.113.7/tcp/4001/p2p/<peer ID>`. IP addresses only. |
+| `--no-address` | Name none, for new machines with 1.8.4 or older. |
+
+To have machines connect on another port, for example 443, set `listen_addr` to
+`/ip4/0.0.0.0/tcp/443` on the first machine, restart DDS, and make the bundle
+again. The traffic is not HTTPS: a proxy or a firewall that inspects it can still
+stop it.
+
+**Renewing.** Both the certificate and the registration of a machine end after 365 days. `dds status` warns 60 days before.
+
+| Command, on the machine itself | What it does |
+|---|---|
+| `sudo dds-node provision --renew <file>.dds` | New certificate, valid for 365 days. A longer end of the old certificate is kept; `--ttl-days <N>` sets another length. In the last 60 days of the registration it also registers the machine again. |
+| `sudo dds-node provision --resume` | Finishes an interrupted setup. In the last 60 days of the registration it registers the machine again. |
+
+A new registration gives the machine a new ID (URN). The old entry stays on the device list until its own date. If policies name the old ID, the command lists them and asks first; in a script add `--yes` to `--resume`. Change these policies to the new ID. The tags and the organization unit are kept when you renew before the end; afterwards they are not known any more and the machine gets the tag `auto-provisioned`. On Windows register the PC again with `Enroll-DdsDevice.ps1`.
+
+Both commands open sealed node keys by themselves (TPM, Keychain, DPAPI). See also [DDS Start Here, job 9](DDS-Start-Here.md#job-9-renew-before-the-365-days-end).
 
 > **Hybrid (Z-1 Phase A) domains:** when the source `domain.toml`
 > advertises `pq_pubkey`, `create-provision-bundle` emits a **v4**
@@ -859,10 +942,11 @@ This single command:
 > `domain_pq_pubkey` field — the version-distinct signing prefix
 > would let the field slip past the v3 signature check otherwise.
 
-The `--no-start` flag skips automatic startup if you want to review the config first:
+The `--no-start` flag stops after writing the files, so that you can review the configuration first. `sudo dds-node provision --resume` then does the rest:
 
 ```bash
-dds-node provision bundle.dds --no-start --data-dir /opt/dds
+sudo dds-node provision bundle.dds --no-start
+sudo dds-node provision --resume
 ```
 
 ---
@@ -893,7 +977,7 @@ The `dds.toml` file controls all node behavior.
 | `mdns_enabled` | bool | `true` | Enable mDNS for LAN auto-discovery |
 | `heartbeat_secs` | int | `5` | Gossipsub heartbeat interval |
 | `idle_timeout_secs` | int | `60` | Close idle peer connections after this duration |
-| `api_addr` | string | `127.0.0.1:5551` (Linux/macOS dev), `pipe:dds-api` (Windows MSI) | Local HTTP API bind. See **HTTP API transport** below. |
+| `api_addr` | string | `127.0.0.1:5551` when the line is missing. The packages write `unix:/var/lib/dds/dds.sock` (Linux), `unix:/Library/Application Support/DDS/dds.sock` (macOS) and `pipe:dds-api` (Windows) | Local HTTP API bind. See **HTTP API transport** below. |
 | `allow_legacy_v1_tokens` | bool | `false` | Accept legacy pre-canonical-CBOR token envelopes on ingest. Turn on briefly during a domain-wide v1 → v2 cutover. |
 | `allow_v1_certs` | bool | `true` | Accept inbound H-12 admission requests from peers that carry a v1 cert (no `admission_pubkey`). Keep `true` during the software→hardware admission key migration window; flip to `false` once every node in the domain has been re-admitted with a v2 cert. See `docs/hardware-bound-admission-plan.md §9`. |
 | `fresh_identity_budget_per_day` | int | `1000` | **R1 (2026-10-13) — identity-flood budget.** How many *fresh* identities (issuers this node has never seen a token from) one peer may introduce per 24 h that are still unanchored after `fresh_identity_grace_secs`. Real onboarding anchors its identities within minutes, so they stop counting; throw-away identities minted by a hostile node never do. Over budget: a gossip publisher is **quarantined for 24 h** (disconnected, refused admission, its messages dropped and not relayed; audit action `peer.identity-flood`, log line names the `dds-node revoke-admission` command to remove it for good) and a sync responder is **throttled** (further fresh identities from it dropped until its window resets — never disconnected, because an honest node may be relaying material it accepted before the flood was caught). `0` disables. |
@@ -910,7 +994,7 @@ The `dds.toml` file controls all node behavior.
 
 | Scheme | Transport | Peer auth |
 |---|---|---|
-| `127.0.0.1:<port>` | loopback TCP (legacy; still the Linux/macOS dev default) | none — caller is `Anonymous`; admission falls back to `trust_loopback_tcp_admin` |
+| `127.0.0.1:<port>` | loopback TCP (legacy; for hand-made test nodes) | none — the caller is `Anonymous` and is refused on admin endpoints unless `trust_loopback_tcp_admin = true` |
 | `unix:/path/to/dds.sock` | Unix domain socket | `getpeereid` / `SO_PEERCRED` → uid/gid/pid |
 | `pipe:<name>` | Windows named pipe (resolves to `\\.\pipe\<name>`); **Windows MSI default since A-2 (2026-04-25)** | `GetNamedPipeClientProcessId` + token-user SID |
 
@@ -933,22 +1017,21 @@ A hand-installed dev/test deployment that does not provision the
 registry value still falls back to TCP loopback via `DdsNodePort`
 (legacy behaviour preserved).
 
-**Linux / macOS deployments** stay on TCP by default for backward
-compat — switch `api_addr` to `unix:…` and then drop
-`trust_loopback_tcp_admin` once every client is on the new transport.
+**Linux / macOS deployments** listen on a Unix socket: the packages write
+`api_addr = "unix:…"` into `dds.toml`. Only a node set up by hand without an
+`api_addr` line listens on TCP `127.0.0.1:5551`, and it refuses admin
+commands there.
 
-**The `dds` CLI** picks its default `--node-url` to match the MSI
-shipped transport: `pipe:dds-api` on Windows, `http://127.0.0.1:5551`
-elsewhere. The CLI accepts all three schemes — `http://`, `https://`,
-`unix:` (Unix only), and `pipe:` (Windows only) — so `dds status
---remote` works against any deployment without an explicit
-`--node-url`.
+**The `dds` CLI** finds the installed node by itself: the socket on Linux and
+macOS, `pipe:dds-api` on Windows. For a node at another address pass
+`--node-url` or set `$DDS_NODE_URL`. It accepts `unix:<socket>`,
+`pipe:<name>` (Windows only) and `http(s)://…`.
 
 ### `[network.api_auth]` Section (H-6 / H-7 / M-8)
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `trust_loopback_tcp_admin` | bool | `true` (Rust default), `false` in the Windows MSI's shipped `node.toml` since A-2 | Admit `Anonymous` (TCP) callers to admin endpoints. Transition-only; flip to `false` once every client is on UDS / pipe. |
+| `trust_loopback_tcp_admin` | bool | `false` | Admit `Anonymous` (TCP) callers to admin endpoints. For test nodes only; prefer a `unix:` or `pipe:` address. |
 | `unix_admin_uids` | uint[] | `[]` | Additional UIDs admitted on admin endpoints over UDS (`0` and the service UID are always admitted). |
 | `windows_admin_sids` | string[] | `[]` | Primary user SIDs admitted on admin endpoints over the named pipe. `S-1-5-18` (LocalSystem) is always admitted. |
 | `node_hmac_secret_path` | path | _unset_ | Per-install HMAC secret used to sign every HTTP response body with `X-DDS-Body-MAC`. The Windows Auth Bridge verifies this to defeat the H-6 challenge-substitution attack. See **Provisioning the response-MAC secret** below. |
@@ -961,16 +1044,19 @@ device URN by an administrator before it can read device-scoped policy or
 post applied reports. Nothing binds a device automatically any more.
 
 ```bash
-# Linux / macOS (over the peer-cred socket, as root)
-curl -sf --unix-socket /var/lib/dds/dds.sock -H 'content-type: application/json' \
-  -d '{"device_urn":"urn:dds:device:...","uid":998}' \
-  http://localhost/v1/admin/device-binding
-# Windows: same body with {"sid":"S-1-5-21-..."} over the named pipe.
+# Linux / macOS
+sudo dds platform bind-device --device-urn urn:vouchsafe:... --uid 998
+# Windows, as administrator
+dds platform bind-device --device-urn urn:vouchsafe:... --sid S-1-5-21-...
+# --replace moves a device that belongs to another account
 ```
 
-`200` returns `{"outcome":"established"}` (or `"unchanged"` when the same
-principal was already bound); `409` means the URN is bound to a different
-principal, which is never replaced silently.
+The command is a wrapper around `POST /v1/admin/device-binding`. `200`
+returns `{"outcome":"established"}` (or `"unchanged"` when the same
+principal was already bound). `409` with `device_already_bound` means the
+URN is bound to a different principal, which is never replaced silently.
+To move it on purpose, use `--replace` (in the request `"replace": true`);
+the answer is then `{"outcome":"replaced"}`.
 
 **S4 (2026-09-08 follow-up review):** upgrading a node from a pre-S4 build
 makes every binding that already existed on disk non-authoritative — those
@@ -1014,7 +1100,7 @@ provisions all keys at install time; operators can override per-host:
 | `DdsNodePort` | REG_DWORD | `5551` | Legacy TCP-only fallback port; only consulted when `ApiAddr` is empty. |
 | `HmacSecretPath` | REG_EXPAND_SZ | `%ProgramData%\DDS\node-hmac.key` | Path to the H-6 response-MAC secret. Empty = MAC verification disabled (transition-only); unreadable = service refuses to start. |
 | `DeviceUrn` | REG_SZ | _unset_ | Optional pin for the device URN used in enrolled-user lookups. |
-| `RpId` | REG_SZ | `dds.local` | FIDO2 relying-party ID. |
+| `RpId` | REG_SZ | `dds.local` | FIDO2 relying-party ID used when a key is registered and for a first sign-in. A key that is already registered keeps the ID it was registered with. |
 | `FilterBuiltInProviders` | REG_DWORD | `0` | Hide other Credential Providers when DDS is configured. |
 | `AllowPasswordFallback` | REG_DWORD | `1` | Allow the password-tile fallback when the FIDO2 path fails. |
 
@@ -1029,12 +1115,12 @@ A matching client knob lives in the Policy Agent's
 | `name` | string | required | Human-readable domain name |
 | `id` | string | required | `dds-dom:<base32>` domain identifier |
 | `pubkey` | string | required | Hex-encoded 32-byte Ed25519 domain public key |
-| `pq_pubkey` | string | `""` (absent) | Hex-encoded 1,952-byte ML-DSA-65 public key. Populated automatically by `init-domain` (hybrid mode default). When non-empty, nodes reject any admission cert or revocation that lacks the ML-DSA-65 component — disabling this field is a security downgrade. |
+| `pq_pubkey` | string | `""` (absent) | Hex-encoded 1,952-byte ML-DSA-65 public key. Populated automatically by `init-domain` (hybrid mode default). When non-empty, nodes reject any admission cert or revocation that lacks the ML-DSA-65 component — leaving it out is a security downgrade. When `domain.toml` in the data folder has the key and this file does not, the node warns at start, in `dds status` and in `dds debug config`. Copy it from `domain.toml`. |
 | `capabilities` | array of strings | `["enc-v3"]` | Domain capability tags. `"enc-v3"` enables Phase B per-message encrypted gossip and sync (publishers wrap payloads in a hybrid ML-KEM-768 AEAD envelope; receivers reject plaintext). Set to `[]` to disable enc-v3 for benchmarks or legacy-fleet compatibility; unrecognised tags are ignored. |
 | `admission_path` | path | `<data_dir>/admission.cbor` | Path to the admission certificate |
-| `audit_log_enabled` | bool | `false` | Enable append-only cryptographic audit log |
-| `audit_log_max_entries` | int | `0` (unlimited) | Maximum audit log entries to retain; oldest are pruned on the next sweep when exceeded |
-| `audit_log_retention_days` | int | `0` (no age limit) | Maximum age in days for audit log entries; older entries are pruned on the next sweep |
+| `audit_log_enabled` | bool | `false` | Whether old audit entries may be removed. The node records events in both cases. With `false` nothing is ever removed and the two limits below have no effect. |
+| `audit_log_max_entries` | int | `0` (unlimited) | Most audit entries to keep; the oldest are removed on the next sweep. Needs `audit_log_enabled = true`. |
+| `audit_log_retention_days` | int | `0` (no age limit) | Oldest age of audit entries in days; older ones are removed on the next sweep. Needs `audit_log_enabled = true`. |
 | `max_delegation_depth` | int | `5` | Maximum vouch chain depth (root → admin → sub-admin → user = depth 3). Bounds trust graph traversal; chains longer than this are rejected. |
 | `enforce_device_scope_vouch` | bool | `false` | (M-7) When `true`, a device's self-attested `tags` / `org_unit` are only honoured for policy or software scoping if a trusted root has also vouched for the device with purpose `dds:device-scope`. Flip on once all enrolled devices have been vouched. |
 | `allow_unattested_credentials` | bool | `false` | Accept FIDO2 credentials with `fmt = "none"` (no attestation). **Dev/test only** — each unattested enrollment is logged at WARN. Do not set in production. |
@@ -1048,10 +1134,14 @@ A matching client knob lives in the Policy Agent's
 ```toml
 org_hash = "acme"
 
+[network]
+api_addr = "unix:/opt/dds/dds.sock"   # Windows: "pipe:dds-api"
+
 [domain]
 name = "acme.com"
 id = "dds-dom:4z2vjf6zjk3j3xkwcu58ftwks61uyd4a"
 pubkey = "a1b2c3d4e5f6..."
+pq_pubkey = "c1d2e3f4..."   # from domain.toml; required unless the domain was made with --legacy
 ```
 
 ### Example: Full Config
@@ -1071,7 +1161,7 @@ bootstrap_peers = [
 mdns_enabled = true
 heartbeat_secs = 5
 idle_timeout_secs = 120
-api_addr = "127.0.0.1:5551"
+api_addr = "unix:/opt/dds/dds.sock"   # Windows: "pipe:dds-api"
 # Optional Prometheus textual exposition listener (observability-plan.md
 # Phase C). Default is unset so existing deployments do not open a
 # second port without an opt-in. Recommended in-cluster value is
@@ -1082,8 +1172,9 @@ metrics_addr = "127.0.0.1:9495"
 name = "acme.com"
 id = "dds-dom:4z2vjf6zjk3j3xkwcu58ftwks61uyd4a"
 pubkey = "a1b2c3d4e5f6..."
+pq_pubkey = "c1d2e3f4..."   # from domain.toml; required unless the domain was made with --legacy
 admission_path = "/opt/dds/data/admission.cbor"
-audit_log_enabled = true
+audit_log_enabled = true          # false: old entries are never removed
 audit_log_max_entries = 100_000   # 0 = unlimited
 audit_log_retention_days = 90     # 0 = no age limit
 # Uncomment to disable enc-v3 encrypted gossip (default enabled):
@@ -1096,8 +1187,9 @@ audit_log_retention_days = 90     # 0 = no age limit
 
 | Variable | Purpose |
 |---|---|
-| `DDS_DOMAIN_PASSPHRASE` | Decrypts the domain key for `init-domain` and `admit` commands |
-| `DDS_NODE_PASSPHRASE` | Encrypts/decrypts the node's Vouchsafe signing identity |
+| `DDS_DOMAIN_PASSPHRASE` | Opens the passphrase-protected domain key for every command that needs it, including `provision` and `dds export`. On a terminal the `dds-node` commands ask for the passphrase when it is not set. With sudo, export it first and write `sudo --preserve-env=DDS_DOMAIN_PASSPHRASE dds-node ...`. Do not write the passphrase after `sudo`: every user of the machine could read it in the list of processes. |
+| `DDS_NODE_PASSPHRASE` | Encrypts/decrypts all secret files of the node |
+| `DDS_NODE_URL` | Address of the node for `dds`, when it is not the installed one |
 | `DDS_REQUIRE_ENCRYPTED_KEYS` | Fail-closed gate. When set to a truthy value (`1`, `true`, `yes`, case-insensitive), `dds-node` refuses to write any plaintext key blob to disk: the node identity (`node_key.bin`), the libp2p key (`p2p_key.bin`), and the domain key (`domain_key.bin` v=1 / v=4 plain hybrid). The save returns an error and writes nothing — operators must supply `DDS_NODE_PASSPHRASE` / `DDS_DOMAIN_PASSPHRASE` (or use `--fido2`) before re-running. Default off so dev workflows that intentionally write plaintext keep working; production deployments turn it on alongside the passphrase env vars. |
 | `DDS_NODE_ALLOW_PLAINTEXT_DOWNGRADE` | Escape hatch for dev/testing — allows `identity_store::save` to overwrite an encrypted node-key blob with a plaintext one when `DDS_NODE_PASSPHRASE` is empty. Off by default; set to `1` to override the M-14 sticky-marker guard. |
 | `RUST_LOG` | Controls log verbosity (e.g. `info`, `debug`, `dds_node=debug`) |
@@ -1126,7 +1218,7 @@ dds identity create alice --hybrid
 #   PubKey: 1984 bytes
 ```
 
-The URN printed is a self-verifying identifier derived from the public key (see **Vouchsafe ID** in Concepts). It can be passed directly to `dds enroll user`, `dds group vouch`, or the HTTP enrollment API.
+The URN printed is a self-verifying identifier derived from the public key (see **Vouchsafe ID** in Concepts). DDS commands take it wherever they ask for a URN.
 
 > **`--hybrid` requires the `pq` feature.** Standard release builds include it. If you see `Error: hybrid crypto requires the 'pq' feature`, rebuild with `--features pq`.
 
@@ -1150,7 +1242,16 @@ Useful for verifying that a URN is well-formed before passing it to an enrollmen
 
 ## Enrolling Users
 
-Users are enrolled via FIDO2/passkey attestation. Each enrollment creates a `UserAuthAttestation` token that binds a FIDO2 credential to a Vouchsafe identity.
+Users are enrolled via FIDO2/passkey attestation. Each enrollment creates a `UserAuthAttestation` token that binds a FIDO2 credential to a Vouchsafe identity. It is valid for 365 days.
+
+To enrol a person, use one of these. They handle the security key for you:
+
+| System | Tool |
+|---|---|
+| macOS, Linux | `sudo dds-user` → "Enrol a new person", or `sudo dds-fido2 new-user --label alice --display-name "Alice Smith"` |
+| Windows | DDS Console → "Create a user account / manage policy" → step 2, or the DDS icon next to the clock |
+
+The API and CLI below are for tools that talk to the security key themselves.
 
 ### Via HTTP API
 
@@ -1177,12 +1278,12 @@ Response:
 }
 ```
 
+A security key that is already registered is refused with `409 already_enrolled` and `existing_urn`. Send `"allow_duplicate": true` to register it again on purpose. The key of a person whose access was removed can be registered again without it.
+
 ### Via CLI
 
 `dds enroll user` wraps the same endpoint. The b64 arguments come from a
-WebAuthn registration ceremony — in practice the Windows Auth Bridge or
-a browser-based enrollment page gathers them and the CLI is used for
-scripting / testing.
+WebAuthn registration ceremony; the CLI is used for scripting and testing.
 
 ```bash
 dds enroll user \
@@ -1217,7 +1318,9 @@ On Windows with the DDS Credential Provider installed:
 
 ### Re-enrollment
 
-A user can enroll additional FIDO2 credentials (e.g. a backup key). Each enrollment creates a separate attestation. Both credentials remain valid for authentication.
+A registration lasts one year. In its last 60 days the same security key can be registered again; before that it is refused with `already_enrolled`. The person gets a new URN: approve it, and change `claim_subject_urn` in account policies to the new URN. `dds cp enrolled-users` shows the date of everybody whose access ends within 60 days or has ended.
+
+A user can enroll additional FIDO2 credentials (e.g. a backup key). Each enrollment creates a separate attestation with its own URN, so each one needs its own approval. Both credentials remain valid for authentication.
 
 ### Cross-platform enrollment and the `hmac-secret` requirement
 
@@ -1240,8 +1343,8 @@ Consequences:
 
 - A credential registered **without** `hmac-secret` yields no HMAC output
   at assertion time, and the Auth Bridge rejects the logon with
-  *"Authenticator did not return hmac-secret output"* — **after**
-  `/v1/session/assert` has already succeeded. DDS-level auth passes and
+  *"This key cannot protect a Windows password (it has no hmac-secret
+  support)."* — **after** `/v1/session/assert` has already succeeded. DDS-level auth passes and
   Windows still refuses, which looks like a Windows fault rather than a
   registration mistake. The only remedy is registering a **new**
   credential on the same key.
@@ -1292,7 +1395,7 @@ The Windows DDS Console (`DdsConsole.ps1`, installed to `C:\Program Files\DDS\bi
 2. **Sign with the admin key.** The change is minted by `dds-enroll-user.exe` under a FIDO2 **user-verified** (PIN/biometric) admin assertion.
 3. **Confirm replication.** After the node accepts the change, the console calls `GET /v1/replication/confirm?jtis=<jti>` (see [Confirming replication](#confirming-replication)) and does not report success until at least one **other** node has proven it holds the new token — or, if no peer is currently connected, it says so explicitly and notes the change is committed locally and will sync when a peer connects.
 
-Reach these flows from the Console's **View status** page:
+Reach these flows from the Console's **Service status** page ("View status / open Tray Agent"):
 
 - **Users & Policy…** — create a Windows account for an enrolled person (register key → approve → publish), the existing guided 1→5 flow. The approval step now confirms the approval vouch replicated before moving on.
 - **Manage people & admins…** — the lifecycle surface described below.
@@ -1300,29 +1403,30 @@ Reach these flows from the Console's **View status** page:
 
 ### Approving a user
 
-An enrolled user cannot open a session until an admin **approves** (vouches for) them with the default purpose `dds:session`. In the Console this is the "Approve" step; on the CLI it is `dds admin vouch --subject-urn <user-urn>` (see [Admin Bootstrap](#admin-bootstrap)). The approval is a `Vouch` token signed by the admin's persisted key; it **replicates to every node** so the user can sign in on any machine in the domain, not just the one where the ceremony ran.
+An enrolled user cannot open a session until an admin **approves** (vouches for) them with the default purpose `dds:session`. In the Console this is the "Approve" step; on macOS and Linux it is `sudo dds-user` or `sudo dds-fido2 vouch --subject-urn <user-urn> --purpose dds:session`. The approval ends after 365 days. It is a `Vouch` token signed by the admin's persisted key; it **replicates to every node** so the user can sign in on any machine in the domain, not just the one where the ceremony ran.
 
 ### Removing a user (offboarding)
 
-**Manage people & admins… → select the person → Remove access (offboard).**
+**Manage people & admins… → select the person → Remove access (offboard).** On macOS and Linux: `sudo dds-user`, or `sudo dds-fido2 revoke-vouch --subject-urn <user-urn>`.
 
 Offboarding revokes the admin's `dds:session` vouch(es) for the user. Mechanically the Console runs `dds-enroll-user.exe --revoke-vouch --subject-urn <user-urn>`, which posts to `POST /v1/admin/revoke-vouch`. The node:
 
 - mints a `Revoke` token (signed by the persisted admin key) for each of **this admin's** vouches for the subject and gossips them so peers apply the revocation too;
-- returns any **foreign** vouches — grants issued by a *different* admin that this admin cannot revoke (trust-graph rule H-1: only the issuing admin can revoke its own vouch). The Console names the other admin; that admin must run the same offboarding to fully remove access.
+- returns any **foreign** vouches — grants issued by a *different* admin that this admin cannot revoke (trust-graph rule H-1: only the issuing admin can revoke its own vouch). The Console names the other admin; that admin must run the same offboarding to fully remove access. If only other admins approved the person, the answer is `409 nothing_to_revoke` with those approvals in `foreign`. If the same security key is still approved under another entry, `same_key_still_approved` names it; offboard that entry too.
 
 What offboarding does and does not do:
 
-- **Does:** stop *new* sign-ins across the domain (the revoked vouch no longer grants `dds:session`, so session issuance fails everywhere the revocation has replicated); hide the user's logon tile (the Credential Provider reads `GET /v1/enrolled-users`, which excludes fully-revoked users by default — the Console's "Show removed people" checkbox adds `?include_revoked=1`).
+- **Does:** stop *new* sign-ins across the domain (the revoked vouch no longer grants `dds:session`, so session issuance fails everywhere the revocation has replicated); hide the user's logon tile (the Credential Provider reads `GET /v1/enrolled-users`, which excludes fully-revoked users by default — the Console's "Show removed people" checkbox adds `?include_revoked=1`; on the CLI use `dds cp enrolled-users --all`).
 - **Does not:** recall already-issued session tokens. Sessions are stateless bearer tokens capped at 24 h, so a session minted just before offboarding stays valid until it expires. For an immediate lock-out, also revoke the machine's admission or disable the Windows account.
 - **Does not:** delete the person's Windows account or profile. Use a `Local account` policy with `action: Delete`/`Disable` (Users & Policy → Author any policy) if you also want the OS account removed.
 
 ### Adding and removing administrators
 
-**Manage people & admins…** lists the domain's administrators (trusted roots).
+**Manage people & admins…** lists the domain's administrators (trusted roots). **Renew my admin rights…** renews the administrator of this PC for another year, see [How long an admin lasts](#where-admins-can-vouch-from-machine-bound-signing-keys).
 
-- **Make this person an admin** vouches an already-approved person for the privileged purpose `dds:admin`. When that vouch replicates, every node promotes the subject into its trusted-root set automatically (the node reconciles trusted roots against the replicated trust graph — no manual `node.toml` edit on each machine).
-- **Remove admin rights** revokes *your* `dds:admin` vouch for that admin; nodes demote the subject when the revocation arrives. As with user offboarding, if another admin also vouched them `dds:admin`, that admin must revoke theirs too. The **founding (bootstrap) admin cannot be removed here** — its authority is anchored in each node's `[trusted_roots]` config, not a vouch; rotate or re-bootstrap the domain to change the anchor.
+- **Make this person an admin** vouches the chosen person for the privileged purpose `dds:admin`. Before it is signed, the full admin ID is shown. Compare every character with the ID on the new admin's own machine; the answer *No* is preselected. The same question is asked by `sudo dds-user` on Linux and macOS. When that vouch replicates, every node promotes the subject into its trusted-root set automatically (the node reconciles trusted roots against the replicated trust graph — no manual `node.toml` edit on each machine). The new admin can approve only on a machine that holds an admin signing key of theirs, see [Where admins can vouch from](#where-admins-can-vouch-from-machine-bound-signing-keys). Somebody who only registered a key to sign in cannot approve anybody, even as admin: an ID that can is made with **Make THIS PC able to approve…** (below) or, on Linux and macOS, with `sudo dds-user`.
+- **Make THIS PC able to approve…** registers another administrator on a PC that has none. It creates the file `.bootstrap` in the node's data folder and runs `dds-enroll-user.exe --admin-request`, which sends `POST /v1/admin/request`. The node keeps the new admin's signing key, publishes the registration and removes the file. The new ID has **no rights** until an administrator makes it an admin as above. It is refused on a PC that keeps the key of an administrator who can still approve.
+- **Remove admin rights** revokes *your* `dds:admin` vouch for that admin; nodes demote the subject when the revocation arrives. As with user offboarding, if another admin also vouched them `dds:admin`, that admin must revoke theirs too. People whom only this admin approved, and permissions to publish that only this admin gave, stop to count everywhere until another admin approves them. A removed admin stays in the list as removed and can be promoted again. The **founding (bootstrap) admin cannot be removed here** — its authority is anchored in `trusted_roots` and `bootstrap_admin_urn` in each node's configuration, not a vouch; rotate or re-bootstrap the domain to change the anchor.
 
 > **Note on brownfield domains.** Cross-node admin promotion/demotion works because identity tokens (enrollments, approvals, admin vouches, and their revocations) now replicate via gossip like policy tokens always have. On a domain first provisioned before this change, run one admin ceremony (any approve/offboard) on each node, or restart the nodes, so their trusted-root sets reconcile against the replicated graph.
 
@@ -1339,6 +1443,8 @@ What offboarding does and does not do:
 - `admitted_connected: 0` — no other node was reachable to ask. The change is durably committed on this node and will replicate when a peer connects; it is **not** a failure.
 - A JTI in `confirmed_jtis` has been independently verified present on at least one other node.
 - A per-peer result with `error` set and `complete: false` is **inconclusive**, not a denial — typically the encrypted (enc-v3) payloads from that peer could not be decrypted yet because the epoch-key exchange is still in flight. The probe triggers the key exchange as a side effect, so a retry a few seconds later normally resolves it. A JTI missing from `confirmed_jtis` means "not proven present", never "proven absent", unless every probed peer answered with `complete: true` and no `error`.
+
+On the command line: `sudo dds debug confirm-replication --jti <id>`.
 
 > **Encrypted gossip (enc-v3) and the admission cert's KEM pubkey.** When `enc-v3` is active every node encrypts gossip and sync under its epoch key, and epoch keys are delivered encapsulated to the *recipient's* `pq_kem_pubkey` from its admission cert. A cert issued without a KEM pubkey therefore leaves that node unable to decrypt anything its peers send — replication looks dead even though the mesh and admission handshake succeed.
 >
@@ -1367,13 +1473,20 @@ The DDS credential-provider/auth-bridge stack has no code to enumerate or delete
 
 **View status → Leave domain…** wipes this machine's DDS domain identity (node key, `domain.toml`/`domain_key.bin`, admission cert) and stops the three services, returning the machine to an un-provisioned state so it can be uninstalled or re-join a different domain. Windows accounts already created on the PC are **not** deleted.
 
-If you tick **"Also revoke this machine's admission"** and the domain key is present on this machine, the Console first runs `dds-node revoke-admission` + `import-revocation` so the revocation fans out to peers (H-12 gossip) before the local wipe — otherwise other nodes keep trusting this machine's peer id until its admission cert expires. If the domain key lives elsewhere, leave that option off and run `dds-node revoke-admission` from the machine that holds the key (see [Revoking a node](#revoking-a-node)).
+If this PC holds the domain signing key, the Console warns you, offers a backup and asks you to type the domain name. **Also revoke this machine's admission** is available only on such a PC. The Console asks where to save the revocation, runs `dds-node revoke-admission` in its own window and wipes nothing if that fails. The revocation takes effect only after you copy the file to one machine that stays in the domain, run `dds-node import-revocation --data-dir <DIR> --in <file> --config <node.toml>` there and restart that node. If the key is elsewhere, the page shows the `revoke-admission` command, with the peer id of this PC, to run on the PC that holds it (see [Revoking a Node's Admission](#revoking-a-nodes-admission)).
+
+On macOS and Linux: `sudo dds-domain` → "Decommission this node". To confirm, type `WIPE`, or the name of the domain on the machine with the domain key.
+
+- **Linux:** the command behind it is `sudo dds-purge-node-identity`. DDS stays installed, so the machine can join again. In scripts use `--force`, and on the machine with the domain key additionally `--delete-domain-key`.
+- **macOS:** the menu item runs `sudo dds-uninstall`, which removes DDS completely. `sudo dds-uninstall --keep-data` removes only the programs.
+
+Admin signing keys that were made on the machine are deleted. Accounts that DDS made stay, but DDS does not manage them any more. The other machines keep the machine in their list until its registration ends.
 
 ---
 
 ## Enrolling Devices
 
-Devices are enrolled to bind a machine identity to the directory.
+Devices are enrolled to bind a machine identity to the directory. The setup tools do this for you: `dds-bootstrap-domain` and `dds-node provision` on macOS and Linux, `Enroll-DdsDevice.ps1` and the DDS Console on Windows. A registration is valid for 365 days; how to renew it is in [Provision a New Node](#provision-a-new-node). The commands below are for other tools. `dds platform devices` lists the registered devices.
 
 ```bash
 curl -X POST http://127.0.0.1:5551/v1/enroll/device \
@@ -1426,10 +1539,26 @@ After that, every further admin or user vouch is a normal signed
 
 ### First admin (`dds admin setup`)
 
-Run this **once per domain**, on the first node, with a FIDO2 authenticator
-attached. The request shape is identical to `enroll user`; the only
-difference is that the resulting identity is registered as a trusted
-root.
+Run this **once per domain**, on the first node, with a security key plugged in:
+
+| System | Command |
+|---|---|
+| macOS, Linux | `sudo dds-enroll-admin` |
+| Windows | DDS Console → "Start a new DDS domain" asks for it at the end, or DDS icon next to the clock → Admin Setup |
+| node set up by hand | `sudo dds-fido2 admin-setup --label <name>` |
+
+Before the first admin is set up, an empty file named `.bootstrap` must exist
+in the data folder of the node; otherwise the node answers
+`setup_not_opened`. The packaged setup scripts create it, so run
+`sudo dds-enroll-admin` on the machine where the domain was created (on Windows:
+Admin Setup in the DDS tray menu there). Only on a node set up by hand create it
+yourself: `sudo touch /opt/dds/data/.bootstrap`.
+
+The node adds this admin to `trusted_roots` and `bootstrap_admin_urn` in
+`dds.toml` by itself and removes the `.bootstrap` file.
+
+`dds admin setup` sends the same request for tools that already have the raw
+security-key data. The request shape is identical to `enroll user`:
 
 ```bash
 dds admin setup \
@@ -1443,9 +1572,7 @@ dds admin setup \
 ```
 
 Response includes the admin URN, the attestation JTI, and the
-CBOR-encoded token. Save the URN in the `[trust_graph]` of
-`dds.toml` under `trusted_roots = [...]` so surviving nodes keep the
-anchor after the first node goes offline.
+CBOR-encoded token.
 
 ### Subsequent vouches (`dds admin vouch`)
 
@@ -1453,6 +1580,15 @@ Once the first admin exists, further admins and users are added with a
 FIDO2 *assertion* (proof-of-possession): the admin signs a challenge
 with their already-enrolled credential, and `dds-node` issues the vouch
 on their behalf.
+
+People use `sudo dds-user` or `sudo dds-fido2 vouch` (on Windows the DDS
+Console or `dds-enroll-user.exe --vouch`), which handle the security key:
+
+```bash
+sudo dds-fido2 vouch --subject-urn urn:vouchsafe:bob.7k3mf9... --purpose dds:session
+```
+
+`dds admin vouch` is for tools that already have the key's signature.
 
 > **UV required (v1.4.1).** The node rejects admin-vouch assertions
 > whose User-Verification (UV) flag is not set — a touch (User
@@ -1462,8 +1598,8 @@ on their behalf.
 > with a PIN (or biometric) configured; bare U2F/CTAP1-only keys
 > without a PIN cannot perform admin vouches. (Windows-enrolled admin
 > credentials already require UV at registration time, so any admin
-> enrolled through the tray agent is unaffected.) For scripted or
-> offline flows, `dds group vouch` below remains the non-FIDO2 path.
+> enrolled through the tray agent is unaffected.) There is no way to
+> approve people without a security key.
 
 The ceremony is two steps: fetch a server-issued challenge, perform the
 FIDO2 assertion over it, then submit the assertion outputs together with
@@ -1487,10 +1623,9 @@ dds admin vouch \
 ```
 
 The response includes the vouch JTI, the subject URN, and the admin URN
-that signed it. `admin vouch` is the right CLI for any “admin adds this
-person to a group” workflow; `dds group vouch` (below) bypasses FIDO2
-entirely and is intended for offline / scripted flows against a local
-store.
+that signed it. An approval ends after 365 days.
+
+`sudo dds admin list` shows the admins this node trusts and until when.
 
 ### Where admins can vouch from (machine-bound signing keys)
 
@@ -1521,26 +1656,73 @@ local-but-deterministic: the vouch replicates by gossip and each node
 reaches the same conclusion. The config-anchored `bootstrap_admin_urn` is
 never demoted.
 
-**Making a second node able to vouch** (e.g. driving the domain from a
-macOS node when the bootstrap admin lives on Windows):
+**Making a second node able to vouch.** On macOS and Linux:
 
-```bash
-# On the new node — the C-2 gate needs an empty trusted_roots AND the
-# out-of-band sentinel. The provision/join path deliberately does not
-# create the sentinel (joining ≠ bootstrapping), so create it by hand.
-sudo touch "<data_dir>/.bootstrap"
-sudo dds-fido2 admin-setup --node-url "unix:<...>/dds.sock" --label <name>
-# Note the printed URN.
+1. On the new node: `sudo dds-user` → "Make THIS machine able to approve
+   things". It creates an admin with its own signing key there. The new admin
+   enters the PIN and touches the key four times. The menu then shows the full
+   admin ID and can wait for the approval.
+2. On the node that holds the existing admin's signing key: `sudo dds-user` →
+   "Promote a person to admin". Pick the new admin, compare the full ID on both
+   machines and touch the key. On Windows use **Make this person an admin…** or
+   `dds-enroll-user.exe --vouch --subject-urn <new-admin-urn> --purpose dds:admin`.
 
-# On the node holding the EXISTING admin's signing key:
-dds-enroll-user.exe --vouch --subject-urn <new-admin-urn> --purpose dds:admin
-```
+The menu item empties `trusted_roots` of the new node for a moment, runs
+`dds-fido2 admin-setup`, and lets the new admin give itself three rights:
+`dds:admin-vouch:dds:session`, `dds:admin-vouch:dds:admin` and
+`dds:admin-vouch:dds:policy-publisher-linux` (on macOS `-macos`). Then it puts
+`dds.toml` back byte for byte. `bootstrap_admin_urn` stays the first admin of the
+domain. If it is interrupted, start `sudo dds-user` again; it repairs the node.
 
-That vouch gossips and every node auto-promotes the new admin, which now
-has both the trust anchor *and* a local signing key.
+The rights count only while another admin approves the new admin. Before step 2
+the new admin can approve nothing, not even on the own machine.
 
-Note the asymmetry this creates: `admin_setup` sets the new node's
-`trusted_roots` to *its own* admin only, so it will not trust the
+| Who | May approve |
+|---|---|
+| first admin of the domain (`bootstrap_admin_urn`) | everything |
+| every other admin | people (`dds:session`), admins (`dds:admin`), and publishing for the system of the machine where the admin was made |
+
+Everything else, for example `dds:software-publisher`, groups, or publishing for
+another system, must be given by the first admin.
+
+> **Admins made with 1.8.4 or older.** These versions left the new admin as
+> `bootstrap_admin_urn` on its own machine. That one machine then follows this
+> admin for ever, also after a demotion, and `sudo dds-status` warns about it. Run
+> the same menu item once on that machine to put it right (three touches).
+
+On Windows use DDS Console → **Manage people & admins…** → **Make THIS PC able
+to approve…** on the new PC, then **Make this person an admin…** on the PC of an
+administrator. It sends `POST /v1/admin/request`. Nothing is emptied or restarted:
+the node creates the admin with its signing key and writes down
+`dds:admin-vouch:<purpose>` for **every** fixed purpose (session, admin, the three
+policy publishers, software publisher, self-update publisher, device scope). As
+on Linux and macOS these count only while another admin approves the new admin.
+Only the PC on which an admin was set up can approve with that admin.
+
+**How long an admin lasts, and renewal.** An admin's registration ends after 365
+days, and so does a `dds:admin` approval, which is honoured only while the admin
+who signed it is one. Each admin renews with their own security key, on their own
+machine, **before** the registration ends: `sudo dds-user` → **Renew my
+administrator rights**, or DDS Console → **Manage people & admins…** → **Renew my
+admin rights…**. It sends `POST /v1/admin/renew`. The node signs a new
+registration with the admin's key and the admin's own `dds:admin-vouch:*` rights
+again, for 365 days; nothing that was there is revoked. An approval pins one
+registration and is not moved to the new one, so after renewing, another
+administrator approves the renewed admin again (for a second admin: the first
+admin). The menus say which approvals to ask for. A registration that has ended
+cannot be renewed; when the first admin's has, an administrator has to be set up
+again by hand on every machine. Nobody can approve themselves as `dds:admin`. The
+yearly steps are in
+[DDS Start Here](DDS-Start-Here.md#every-year-renew-the-admins).
+
+A node remembers which trusted roots it promoted because of an approval
+(`promoted_roots` in `dds.toml` / `node.toml`, written by the node). When that
+approval ends, the node takes the admin off the trusted list also if the expired
+record was already cleared away. A node on which an earlier version had lost that
+record cannot tell, and keeps the admin: remove the URN from `trusted_roots` there.
+
+If you run `dds-fido2 admin-setup` by hand instead, note that it sets the new
+node's `trusted_roots` to *its own* admin only. The node does not trust the
 original admin until you also add that URN to its `dds.toml` (see
 [Node Configuration Reference](#node-configuration-reference)). For
 read-only trust — resolving another admin's vouches and accepting policy
@@ -1612,23 +1794,26 @@ The `challenge_id` is single-use: a second POST with the same ID is rejected wit
 
 ```bash
 # Step 1: obtain a single-use challenge.
-dds cp --node-url http://127.0.0.1:5551 session-challenge
+dds cp session-challenge
 
 # Step 2: after the authenticator signs the challenge, assert.
-dds cp --node-url http://127.0.0.1:5551 session-assert \
+dds cp session-assert \
     --credential-id <b64> \
     --challenge-id <challenge_id from step 1> \
     --authenticator-data <b64> \
     --client-data-hash <b64> \
     --client-data-json <b64, recommended> \
     --signature <b64> \
-    [--subject-urn urn:vouchsafe:<user>.<hash>]  # optional: assert on behalf of a specific user
-    [--duration-secs 3600]                        # optional: session TTL (default 3600 s)
+    --duration-secs 3600
 ```
+
+Optional: `--subject-urn <urn>` names the person, `--duration-secs` sets how long the session is valid.
+
+If the person's key is not approved, the node answers `403 not_approved`: "Your security key is registered, but it is not approved for sign-in".
 
 ### Session Expiry
 
-Sessions have a short lifetime (configurable, default 5 minutes). The node runs an expiry sweep every `expiry_scan_interval_secs` (default 60s) that removes expired tokens — sessions included — from the trust graph, deletes their bytes and operations from the store, and stops serving them to peers, together with any revocation that named them. The JTI stays marked revoked, so an expired token can never be re-admitted. Since v1.8.3 a node also clears such leftovers from earlier builds at startup; before, every expired session stayed in the anti-entropy cache and was re-served to fresh nodes, which must refuse it.
+A session is valid for 1 hour unless the request asks for another time; 24 hours is the longest. The node runs an expiry sweep every `expiry_scan_interval_secs` (default 60s) that removes expired tokens — sessions included — from the trust graph, deletes their bytes and operations from the store, and stops serving them to peers, together with any revocation that named them. The JTI stays marked revoked, so an expired token can never be re-admitted. Since v1.8.3 a node also clears such leftovers from earlier builds at startup; before, every expired session stayed in the anti-entropy cache and was re-served to fresh nodes, which must refuse it.
 
 ---
 
@@ -1636,26 +1821,23 @@ Sessions have a short lifetime (configurable, default 5 minutes). The node runs 
 
 DDS uses a **vouch chain** instead of hierarchical groups. An admin vouches for a user with a stated purpose, creating a directed edge in the trust graph.
 
-### Add a User to a Group
+### Approve a person
 
 ```bash
-dds group vouch \
-    --as-label admin \
-    --user urn:vouchsafe:bob.7k3mf9... \
-    --purpose "group:backend"
+sudo dds-fido2 vouch --subject-urn urn:vouchsafe:bob.7k3mf9... --purpose dds:session
 ```
 
-This creates a `vch:vouch` token signed by the admin's identity, declaring that `bob` has the purpose `group:backend`.
+Or use the menu `sudo dds-user`. Other purposes, such as `group:backend`, work the same way. On Windows: `dds-enroll-user.exe --vouch --subject-urn <urn> --purpose <purpose>`.
 
-### Remove a User from a Group
+### Take approvals back
 
 ```bash
-dds group revoke \
-    --as-label admin \
-    --jti vouch-admin-bob-<uuid>
+sudo dds-fido2 revoke-vouch --subject-urn urn:vouchsafe:bob.7k3mf9... --purpose group:backend
 ```
 
-This creates a `vch:revoke` token. Because DDS uses remove-wins CRDT semantics, a concurrent add and remove resolves to **removed** (safer to deny access that should be granted than to grant access that should be denied).
+Without `--purpose` all approvals of this admin are taken back. The command fails when nothing was taken back, for example because another admin gave the approval. Because DDS uses remove-wins CRDT semantics, a concurrent add and remove resolves to **removed** (safer to deny access that should be granted than to grant access that should be denied).
+
+`dds group vouch` and `dds group revoke` only write test data to a local store and need `--demo`. They cannot give anybody access.
 
 ### Trust Graph Structure
 
@@ -1676,16 +1858,10 @@ Policy evaluation walks from a user's node upward through the vouch chain, colle
 
 ## Policy Management
 
-### Evaluate Policy Locally
+### Evaluate Policy
 
 ```bash
-# Via CLI (offline — uses an empty trust graph, good for testing rules)
-dds policy check \
-    --user urn:vouchsafe:bob.7k3mf9... \
-    --resource repo:main \
-    --action read
-
-# Via CLI against a running node (uses the node's real trust graph)
+# Ask the running node
 dds policy check \
     --user urn:vouchsafe:bob.7k3mf9... \
     --resource repo:main \
@@ -1704,6 +1880,8 @@ curl -X POST http://127.0.0.1:5551/v1/policy/evaluate \
 
 Policy evaluation is offline and targets sub-millisecond latency. It uses only the local trust graph and policy rules — no network calls.
 
+These checks use application access rules, which an installed node does not have. Without rules the answer is always DENY, with the reason "This node has no access rules configured, so this check cannot tell you anything." To see who can sign in, use `dds cp enrolled-users`. To see which policies a device receives, use `dds platform <windows|macos|linux> policies --device-urn <urn>`.
+
 ### Publishing policy — publisher capabilities (C-3)
 
 Policy and software documents are **only** admitted into the trust
@@ -1714,26 +1892,19 @@ publisher-capability vouch. The supported purposes are:
 |---|---|
 | `dds:policy-publisher-windows` | `WindowsPolicyDocument` attestations |
 | `dds:policy-publisher-macos` | `MacOsPolicyDocument` attestations |
+| `dds:policy-publisher-linux` | `LinuxPolicyDocument` attestations |
 | `dds:software-publisher` | `SoftwareAssignment` attestations |
 
 Before an operator identity can publish policy or software, an admin
-must vouch for that identity with the right purpose, using the same
-two-step FIDO2 ceremony as any other admin vouch (challenge → UV-verified
-assertion — see "Subsequent vouches" above). Example:
+must vouch for that identity with the right purpose. Example:
 
 ```bash
 # Assume `alice-ops` is already enrolled as a DDS user.
 # Give her permission to publish Windows policy:
-dds admin challenge
-dds admin vouch \
-    --subject-urn urn:vouchsafe:alice-ops.7k3mf9... \
-    --credential-id <b64> \
-    --challenge-id <challenge_id> \
-    --authenticator-data <b64> \
-    --client-data-hash <b64> \
-    --signature <b64> \
-    --purpose dds:policy-publisher-windows
+sudo dds-fido2 vouch --subject-urn urn:vouchsafe:alice-ops.7k3mf9... --purpose dds:policy-publisher-windows
 ```
+
+On Windows: `dds-enroll-user.exe --vouch --subject-urn <urn> --purpose <purpose>`.
 
 Attestations from any other issuer are rejected at gossip ingest and
 also filtered at serve time as defense in depth. Operators migrating
@@ -1746,14 +1917,15 @@ Policy documents are authored and published locally, then replicate to
 peers via gossip. There are three ways to publish, from most to least
 convenient:
 
-**DDS Console — Users & Policy tab.** The GUI (Start menu → DDS → DDS
-Console, or `DdsConsole.ps1 -Mode UsersPolicy`, or the **Users & Policy…**
-button on the Health tab) provides:
+**DDS Console — Users & Policy page.** The GUI (Start menu → DDS → DDS
+Console → "Create a user account / manage policy", or
+`DdsConsole.ps1 -Mode UsersPolicy`, or the **Users & Policy…**
+button on the Service status page) provides:
 
-- **New Windows account for a DDS user** — the passwordless first-logon
-  claim. Pick an enrolled user (or paste their subject URN), enter the
-  Windows username / groups / target device, and click **Publish new
-  account policy**. This emits a `WindowsPolicyDocument` whose
+- **Create a Windows account for a person** — the passwordless first-logon
+  claim. Register the person's key or pick an enrolled person, enter the
+  Windows username / groups / target device, and click **Publish -- create
+  this account**. This emits a `WindowsPolicyDocument` whose
   `local_accounts` entry carries `action: Create` + `claim_subject_urn`
   (see [Windows First Account Claim](#windows-first-account-claim)).
 - **Author any policy** — a platform picker plus ready-to-edit templates
@@ -1761,22 +1933,59 @@ button on the Health tab) provides:
   JSON editor, published with one click.
 
 A banner at the top shows whether this node is **authorized to publish**
-and, if not, the one-time grant command (see below).
+and, if not, a button **Authorize this machine** (see below).
 
-**CLI.** Author a policy document as JSON and publish it:
+**CLI.** Author a policy document as JSON and publish it. On macOS and Linux
+`sudo dds-account` does this for local accounts with questions instead of a file.
 
 ```bash
-# Publish a Windows/macOS/Linux policy document from a JSON file.
-dds policy publish-windows --from-file claim.json
-dds policy publish-macos   --from-file mac-policy.json
-dds policy publish-linux   --from-file linux-policy.json
+# Publish a policy document or a software assignment from a JSON file.
+dds policy publish-windows  --from-file claim.json
+dds policy publish-macos    --from-file mac-policy.json
+dds policy publish-linux    --from-file linux-policy.json --auto-version
+dds policy publish-software --from-file package.json
 
-# Check whether this node may publish, and how to authorize it if not.
-dds policy publisher-status
+# What is published now (also when it is switched off).
+dds policy current --platform linux --policy-id accounts/staff
+
+# May this node publish, and if not, what to do.
+dds policy publisher-status --platform linux
 ```
+
+**Versions must increase.** A version that is not newer than the published one
+is refused and nothing changes; publishing exactly the same document again
+reports that there is nothing to do. `--auto-version` takes the next free
+version number.
+
+**Signatures last one year.** `dds status` warns 60 days ahead. Publish the same
+file again in that time to renew it; the version may stay the same. When a
+policy or software assignment ends, machines act as if it was withdrawn.
+
+**When a document was published.** DDS writes `published_at` into every document
+at a real publish and keeps it when the document is only renewed. Where two
+policies set the same thing on a Linux machine, the later one wins, and a renewal
+does not change which one that is. The setting is refused in your own file.
+
+**Withdrawing.** Publish the document again with `"enforcement": "Disabled"` and
+the same `scope`. It then counts as withdrawn, and what it had set up is cleaned
+up. For a software assignment Windows machines uninstall the package if DDS
+installed it; on macOS uninstall it by hand. Machines whose node still runs 1.8.4
+ignore this for software and install it.
+
+The answer names the new version, whom the policy applies to and how many
+enrolled devices match now. Devices usually apply it within about two minutes.
 
 **HTTP.** `POST /v1/policy/publish` with `{"platform":"windows","document":{...}}`;
 `GET /v1/policy/publisher-status?platform=windows`. Both are admin-gated.
+`platform` may also be `software`. The node checks the document before
+signing it. It refuses unknown settings (`unknown_field`; names starting with
+`_` are comments), a file for another platform or without settings
+(`empty_policy`), and a version that is not higher than the live one
+(`version_not_newer`, with `current_version`). With `"auto_version": true` it
+chooses the next version itself. The answer lists `matching_devices`,
+`matching_hostnames` and `warnings`.
+`GET /v1/policy/current?platform=P&policy_id=ID` returns the live document,
+also when it is switched off.
 
 Under the hood the node signs the document with its own identity into a
 Vouchsafe attestation, applies it to the local trust graph + store, and
@@ -1792,21 +2001,34 @@ Two cases:
 - **The node is a domain trusted root** (e.g. a genesis / admin node whose
   URN is in `trusted_roots`): it self-vouches the capability inline on the
   first publish — no setup, fully touchless.
-- **Any other node**: authorize it once. Publish the node's identity so an
-  admin's vouch can bind to it, then have an admin (a trusted root) grant
-  the capability:
+- **Any other node**: authorize it once per platform. Publish the node's
+  identity so an admin's vouch can bind to it, then have an admin (a trusted
+  root) grant the capability:
 
   ```bash
-  # 1. On the publishing node — publish its identity (the console does
-  #    this automatically when it detects the node is unauthorized).
-  dds policy publisher-init
+  # 1. On the publishing node (the console does this automatically
+  #    when it detects the node is unauthorized).
+  sudo dds policy publisher-init --platform linux
 
-  # 2. An admin grants the capability (FIDO2 admin ceremony, one time):
-  dds admin vouch --subject-urn <node-urn> --purpose dds:policy-publisher-windows
+  # 2. An admin grants the capability (security-key touch, one time):
+  sudo dds-fido2 vouch --subject-urn <node-urn> --purpose dds:policy-publisher-linux
   ```
 
+  On Windows the second command is
+  `dds-enroll-user.exe --vouch --subject-urn <node-urn> --purpose dds:policy-publisher-windows`.
+  `publisher-init` and `publisher-status` print it with the right URN and
+  purpose, ready to paste.
+
+  The permission lasts one year. When it ends, everything of that kind the
+  machine published stops applying. A trusted machine renews it when it
+  publishes in the last 60 days; for other machines an administrator repeats
+  the approval that `dds status` shows. Only the first admin of the domain can
+  allow `software` and publishing for another system, see
+  [Where admins can vouch from](#where-admins-can-vouch-from-machine-bound-signing-keys).
+
   After the vouch replicates, the node publishes touchlessly. Until then,
-  `dds policy publish-*` fails closed with a 403 describing these steps.
+  `dds policy publish-*` is refused with an explanation and nothing is
+  published.
 
 ### Windows Policy (GPO Equivalent)
 
@@ -1824,19 +2046,18 @@ dds platform windows software --device-urn urn:vouchsafe:win11-pc.7k3mf9...
 ```
 
 The Windows DDS Policy Agent service polls this endpoint for post-boot
-enforcement. In the current tree, pre-logon first-account claim for
-`local_accounts` entries bound with `claim_subject_urn` is handled by the
-native DDS Auth Bridge, while the policy agent remains the post-boot
-enforcer for the rest of Windows policy.
+enforcement. The first sign-in to an account bound with `claim_subject_urn`
+is handled by the native DDS Auth Bridge, see
+[Windows First Account Claim](#windows-first-account-claim).
 
 The `WindowsSettings` bundle supports five directive types:
 
 | Field | Type | Enforcer | Description |
 |---|---|---|---|
-| `registry` | `[RegistryDirective]` | `RegistryEnforcer` | Set or delete registry values (allowlisted keys only) |
+| `registry` | `[RegistryDirective]` | `RegistryEnforcer` | Set or delete registry values. Only in `LocalMachine`, below `SOFTWARE\Policies\`, `SOFTWARE\DDS\` and `SYSTEM\CurrentControlSet\Services\` |
 | `local_accounts` | `[AccountDirective]` | `AccountEnforcer` | Create, disable, enable accounts; manage group membership (workgroup machines only) |
 | `password_policy` | `PasswordPolicy` | `PasswordPolicyEnforcer` | Minimum length, max age, complexity, lockout |
-| `software` | (via `SoftwareAssignment` token) | `SoftwareInstaller` | Install/uninstall MSI packages |
+| `software` | (via `SoftwareAssignment` token) | `SoftwareInstaller` | Install, update or uninstall packages. `source` must point to an .msi or .exe file. An .exe runs with `/quiet /norestart` and needs `silent: true`. DDS can only uninstall .msi packages; an .exe package has to be removed by hand. Set `display_name` to the name shown under Installed apps, so that DDS can find the package again. To replace an installed package by a newer version use the action `Update`; `Install` does nothing when the package is already there. |
 | `services` | `[ServiceDirective]` | `ServiceEnforcer` | Configure start type, start, or stop Windows services |
 
 **`services` directive example:**
@@ -1886,7 +2107,7 @@ The `WindowsSettings` bundle supports five directive types:
 }
 ```
 
-`action` values: `Create` (idempotent — creates if missing, applies groups and `password_never_expires` on every cycle; `full_name` and `description` are only set at creation), `Delete`, `Disable`, `Enable`. `Create` and `Delete` are only applied on workgroup machines (the `AccountEnforcer` refuses all operations on AD-joined or Entra hybrid-joined machines). Usernames are validated with an allowlist: 1–20 characters, only ASCII letters, digits, `.`, `_`, and `-`; must not end with `.`. Group names in the `groups` array are validated against the SAM-forbidden character set (`" / \ [ ] : ; | = , + * ? < > @`) plus control characters, and may not end with `.` or space (max 256 characters; spaces within the name are allowed, e.g. "Remote Desktop Users"). Invalid names are rejected with `EnforcementStatus.Failed` before any Win32 call.
+`action` values: `Create` (idempotent — creates if missing, applies groups and `password_never_expires` whenever the policy changes; `full_name` and `description` are only set at creation), `Delete`, `Disable`, `Enable`. An account that was there before DDS gets the settings, but DDS never disables or deletes it when the policy is withdrawn. One policy may contain `Create` and `Enable` (or `Disable`) for the same account; `Create` alone does not turn on an account that somebody disabled. `Enable` for an account that does not exist is reported as failed, `Disable` as skipped. `Create` and `Delete` are only applied on workgroup machines (the `AccountEnforcer` refuses all operations on AD-joined or Entra hybrid-joined machines). Usernames are validated with an allowlist: 1–20 characters, only ASCII letters, digits, `.`, `_`, and `-`; must not end with `.`. Group names in the `groups` array are validated against the SAM-forbidden character set (`" / \ [ ] : ; | = , + * ? < > @`) plus control characters, and may not end with `.` or space (max 256 characters; spaces within the name are allowed, e.g. "Remote Desktop Users"). Invalid names are rejected with `EnforcementStatus.Failed` before any Win32 call.
 
 ### Windows First Account Claim
 
@@ -1904,27 +2125,32 @@ subject without ever putting a plaintext password in policy.
    sends the freshly issued local DDS session token to
    `POST /v1/windows/claim-account`.
 5. `dds-node` resolves the one claimable local account for that subject
-   and device. The bridge then creates or resets the local Windows
-   account, applies group membership / `password_never_expires`, generates
+   and device. The bridge then creates the local Windows account, or takes
+   the one the policy agent already created, applies group membership / `password_never_expires`, generates
    a random password locally, wraps that password with FIDO2
    `hmac-secret`, and completes the current logon.
 6. Later logons reuse the vault entry and no longer hit the claim path.
 
 Notes:
 - Passwords are never carried in `WindowsPolicyDocument`.
-- Conflicting claim mappings are rejected by `dds-node`.
+- The policy agent creates the account within about a minute after the
+  policy arrives. The person can use it from their first sign-in with the
+  security key on.
+- Conflicting claim mappings are rejected by `dds-node`
+  (`account_policy_conflict`).
 - The current implementation refuses first-account claim on
   domain-joined Windows machines.
 - **The credential must carry the CTAP2 `hmac-secret` extension**, which
   is only settable at registration (step 5 seals the vault with it).
   Credentials minted by `DdsEnrollUser.exe` or by `dds-fido2 new-user`
   do; one registered by other means may not, and the claim then fails at
-  the touch with *"Authenticator did not return hmac-secret output"*
-  **after** `/v1/session/assert` already succeeded. See
+  the touch with *"This key cannot protect a Windows password (it has no
+  hmac-secret support)."* **after** `/v1/session/assert` already succeeded. See
   [Cross-platform enrollment and the `hmac-secret` requirement](#cross-platform-enrollment-and-the-hmac-secret-requirement).
 - The subject also needs a live vouch (purpose `dds:session`) chaining to
-  a trusted root, or step 3 fails with *"subject has no granted
-  purposes"*.
+  a trusted root, or step 3 fails with *"Your security key is not
+  approved for sign-in, or its approval was removed."* The node log says
+  *"subject has no granted purposes"*.
 
 ### Prerequisite checklist
 
@@ -1937,8 +2163,8 @@ Notes:
 | 5 | Host is Workgroup-joined; Auth Bridge has `DeviceUrn` configured | that machine |
 
 The vault is per-machine, so steps 4–5 apply to **each** Windows host the
-user should be able to log in to; the account and vault are created
-independently on each at its own first logon.
+user should be able to log in to; the vault entry is created independently
+on each at its own first logon.
 
 ### macOS Policy (MDM Equivalent)
 
@@ -1957,8 +2183,8 @@ The macOS DDS Policy Agent enforces:
 - Managed preferences (plist-backed)
 - Local accounts (`dscl`, `pwpolicy`, `sysadminctl`, `dseditgroup`) — including supplementary group memberships via the `groups` array
 - launchd services
-- Configuration profiles
-- Software installation (signed `.pkg` with SHA-256 verification)
+- Configuration profiles: removal only. macOS 11 and later no longer allow profiles to be installed from the command line. Use an MDM, or set the same values in the `preferences` section.
+- Software installation (signed `.pkg` with SHA-256 verification). A `post_install_script` that fails is run again every minute until it succeeds, so write it so that it can run twice.
 
 **`local_accounts` directive example:**
 
@@ -1984,7 +2210,7 @@ The macOS DDS Policy Agent enforces:
 }
 ```
 
-`action` values: `Create` (idempotent — creates if missing; `full_name` and `shell` set at creation; supplementary `groups` applied on every cycle), `Delete`, `Disable`, `Enable`, `Modify`. `Create` and `Delete` are only applied on standalone Macs — the enforcer refuses mutation on directory-bound or Platform SSO managed machines. `username` must be 1–255 chars, ASCII letters/digits/`.`/`_`/`-`, not starting with `-`. Shell must be an absolute path with no spaces or metacharacters. Group names in `groups` must not start with `-`, must contain no control characters, and are capped at 255 chars; invalid group names are skipped with a warning and the rest of the directive continues.
+`action` values: `Create` (idempotent — creates if missing; `full_name`, `shell` and `groups` are applied whenever the policy changes), `Delete`, `Disable`, `Enable`, `Modify`. One policy may contain `Create` and `Enable` (or `Disable`) for the same person; `Create` alone does not turn on an account that somebody disabled. `Enable` and `Modify` for an account that does not exist are reported as failed, `Disable` as skipped. `Create` and `Delete` are only applied on standalone Macs — the enforcer refuses mutation on directory-bound or Platform SSO managed machines. `username` must be 1–255 chars, ASCII letters/digits/`.`/`_`/`-`, not starting with `-`. Shell must be an absolute path with no spaces or metacharacters. Group names in `groups` must not start with `-`, must contain no control characters, and are capped at 255 chars; invalid group names are skipped with a warning and the rest of the directive continues. The agent never touches `root` or accounts whose name starts with `_`. `Delete` only removes accounts that DDS created on this Mac and keeps the home folder. For any other account the report says so; publish `Disable` to block sign-in.
 
 ### Linux Policy
 
@@ -2042,6 +2268,8 @@ The `LinuxSettings` bundle supports seven directive types:
 
 Valid `action` values: `Set`, `Delete`, `EnsureDir`. `Set` atomically writes the file (temp-file + rename); `Delete` removes a file — only files previously written by DDS are eligible (tracked in the applied-state store); `EnsureDir` creates the directory if it does not exist and applies `owner`/`mode`. The `owner` field accepts `"user"` or `"user:group"` in POSIX name characters (`[a-zA-Z0-9_.-]`, ≤ 32 chars each). The `mode` field accepts 3–4 octal digits (`"644"` or `"0644"`). Content integrity is verified via `content_sha256` (lowercase hex SHA-256 of the raw decoded bytes) before any write is attempted.
 
+Allowed places are `/etc/dds/`, `/etc/ssh/sshd_config.d/`, `/etc/sysctl.d/`, `/etc/systemd/system/` and `/usr/local/lib/dds/`. The path may not contain `..` or end with `/`. A file that already has the wanted content, owner and mode is left as it is and is not deleted when the policy is withdrawn. The same applies to sudo rules and systemd drop-ins.
+
 **`sysctl` directive example:**
 
 ```json
@@ -2073,7 +2301,11 @@ Keys must be dotted alphanumeric/underscore identifiers (e.g. `net.ipv4.ip_forwa
 }
 ```
 
-Only the fields present in the policy are written to the drop-in — absent fields are not touched, so you can layer multiple policies. Valid `permit_root_login` values are `"yes"`, `"no"`, `"prohibit-password"`, and `"forced-commands-only"`. Setting `ssh` to `null` (or omitting it) removes the DDS-managed drop-in entirely; if an `ssh` object is present but contains no recognized fields (or all fields are invalid), it is treated the same way. **sshd is reloaded via `systemctl reload sshd` (falls back to `ssh` unit name) only when a new drop-in is written.** On removal, the drop-in file is deleted but sshd is not automatically reloaded — the old settings remain active in memory until the next operator-triggered reload or sshd restart. This is intentional: relaxing security settings is not done automatically.
+Only the fields present in the policy are written. A machine uses the SSH section of one policy only: the one published last. Put all SSH settings for a machine into one policy. Valid `permit_root_login` values are `"yes"`, `"no"`, `"prohibit-password"`, and `"forced-commands-only"`.
+
+Leave `ssh` out to remove the DDS settings again. The agent checks the new settings with `sshd -t` before sshd uses them, puts the old ones back if the check or the reload fails, and reloads sshd after every change, also after a removal. A list with a name that is not valid is not changed. A setting that another file overrules, for example `50-cloud-init.conf` on cloud images, is reported as failed: remove that line from the other file.
+
+> Keep a second way into the machine when you change `password_authentication`, `allow_users` or `allow_groups`.
 
 **`systemd` directive example:**
 
@@ -2095,7 +2327,7 @@ Only the fields present in the policy are written to the drop-in — absent fiel
 }
 ```
 
-Valid `action` values: `Enable`, `Disable`, `Start`, `Stop`, `Restart`, `Mask`, `Unmask`, `ConfigureDropin`, `RemoveDropin`. `Mask` links the unit file to `/dev/null` so it cannot be started by any means; `Unmask` reverses this. `ConfigureDropin` writes an override file under `/etc/systemd/system/<unit>.d/<dropin_name>.conf` and triggers `daemon-reload`; both `dropin_name` (alphanumeric, hyphens, underscores only — no dots) and `dropin_content` are required. `RemoveDropin` removes that file and triggers `daemon-reload`. Drop-in files written by DDS are tracked in `/var/lib/dds/applied-state.json` and removed during reconciliation when the corresponding directive is no longer present. Unit-state directives (`Enable`, `Disable`, `Start`, `Stop`, `Restart`, `Mask`, `Unmask`) are applied on the forward pass only — reversing them is not done automatically.
+Valid `action` values: `Enable`, `Disable`, `Start`, `Stop`, `Restart`, `Mask`, `Unmask`, `ConfigureDropin`, `RemoveDropin`. `Mask` links the unit file to `/dev/null` so it cannot be started by any means; `Unmask` reverses this. `ConfigureDropin` writes an override file under `/etc/systemd/system/<unit>.d/<dropin_name>.conf` and triggers `daemon-reload`; both `dropin_name` (alphanumeric, hyphens, underscores only — no dots) and `dropin_content` are required. `RemoveDropin` removes that file and triggers `daemon-reload`. Drop-in files written by DDS are tracked in `/var/lib/dds/policy-agent/applied-state.json` and removed during reconciliation when the corresponding directive is no longer present. Unit-state directives (`Enable`, `Disable`, `Start`, `Stop`, `Restart`, `Mask`, `Unmask`) are applied on the forward pass only — reversing them is not done automatically.
 
 **`packages` directive example:**
 
@@ -2110,7 +2342,9 @@ Valid `action` values: `Enable`, `Disable`, `Start`, `Stop`, `Restart`, `Mask`, 
 }
 ```
 
-Package names are validated against a safe-character allowlist before any package manager call. `Remove` is refused for packages not previously installed by DDS (tracked in `/var/lib/dds/applied-state.json`).
+Package names are validated against a safe-character allowlist before any package manager call. `Remove` is refused for packages that DDS did not install itself (tracked in `/var/lib/dds/policy-agent/applied-state.json`). A package that was already there before the policy is left alone when the policy is withdrawn.
+
+To pin a version add `"version"`, written as the package manager of the machine shows it: `1.24.0-2ubuntu7` for apt, `1.24.0-2.fc40` for dnf and zypper. An older version than the installed one is a downgrade: dnf does it, apt and zypper refuse and the policy is reported as failed. Installing needs apt, dnf or zypper; rpm alone cannot fetch packages.
 
 **`sudoers` directive example:**
 
@@ -2132,7 +2366,7 @@ Package names are validated against a safe-character allowlist before any packag
 }
 ```
 
-`filename` must be a safe alphanumeric stem (letters, digits, hyphens, underscores; 1–64 chars; no path separators or dots). `content` is the raw sudoers fragment written to `/etc/sudoers.d/<filename>`. The enforcer runs `visudo -cf` to validate the content before moving the file into place — a syntactically invalid rule is logged and skipped. Setting `content` to an empty string deletes the drop-in. `content_sha256` (optional) is the lowercase hex SHA-256 of the `content` string; when present the enforcer verifies integrity before writing.
+`filename` must be a safe alphanumeric stem (letters, digits, hyphens, underscores; 1–64 chars; no path separators or dots). `content` is the raw sudoers fragment written to `/etc/sudoers.d/<filename>`. The agent checks the rule with `visudo` before it is used, first alone and then together with all other sudo rules of the machine. A rule with a mistake is taken back and reported as failed. Setting `content` to an empty string deletes the drop-in. `content_sha256` (optional) is the lowercase hex SHA-256 of the `content` string; when present the enforcer verifies integrity before writing.
 
 **`local_users` directive example:**
 
@@ -2163,7 +2397,9 @@ Package names are validated against a safe-character allowlist before any packag
 }
 ```
 
-Valid `action` values: `Create`, `Delete`, `Disable`, `Enable`, `Modify`. `Create` is idempotent — the account is created if it does not already exist; supplementary `groups` are applied on every cycle via `usermod -aG`. `Delete` is refused for accounts not previously created by DDS (tracked in the applied-state store). `Disable` locks the account via `passwd -l`; `Enable` unlocks it via `passwd -u` — both preserve the home directory and files. `Modify` updates the `shell`, `full_name`, and `groups` fields on an existing account. `uid` must be ≥ 1000 (the enforcer refuses UIDs below this threshold to prevent tampering with system accounts). The `shell` field must be an absolute path with no whitespace or shell metacharacters. `full_name` maps to the GECOS field (`-c` on `useradd`/`usermod`). Group names in `groups` must not start with `-` (flag-injection guard), must contain only ASCII letters, digits, underscores, and hyphens, and are capped at 32 chars; invalid group names are skipped with a warning. Supplementary group memberships added by DDS are tracked in `applied-state.json` and removed via `gpasswd -d` during reconciliation when the group is no longer listed in any current policy for that user.
+Valid `action` values: `Create`, `Delete`, `Disable`, `Enable`, `Modify`. `Create` is idempotent — the account is created if it does not already exist; supplementary `groups` are added via `usermod -aG` whenever the policy is applied. A new account has no password: set one with `sudo passwd <user>`, or use an SSH key. `Delete` is refused for accounts that DDS did not create. It removes the account and keeps the home directory. An account that existed before DDS is never disabled or deleted when a policy is withdrawn. `Disable` locks the password and expires the account (`usermod -L -e 1`), which also blocks new sign-ins with an SSH key; people who are already signed in stay signed in. For root and other accounts with a user id below 1000 it only locks the password. `Enable` removes both again. It does not remove an end date that somebody set on the machine; if that date has passed, the policy is reported as failed with the command that lifts it. `Modify` and `Enable` are reported as failed when the account does not exist, `Disable` as skipped. All of them keep the home directory and files. `Modify` updates the `shell`, `full_name`, and `groups` fields on an existing account. `uid` must be ≥ 1000 (the enforcer refuses UIDs below this threshold to prevent tampering with system accounts). The `shell` field must be an absolute path with no whitespace or shell metacharacters. `full_name` maps to the GECOS field (`-c` on `useradd`/`usermod`). Group names in `groups` must not start with `-` (flag-injection guard), must contain only ASCII letters, digits, underscores, and hyphens, and are capped at 32 chars; invalid group names are skipped with a warning. Supplementary group memberships added by DDS are tracked in `applied-state.json` and removed via `gpasswd -d` during reconciliation when the group is no longer listed in any current policy for that user.
+
+**Two policies for the same thing.** When two policies set the same file, sudo rule, sysctl value, systemd drop-in or the SSH section differently, the policy published last wins. The other one says in its report which policy wins. When the later policy is withdrawn, the other one is applied again.
 
 ### Linux Login and SSH Integration
 
@@ -2174,7 +2410,7 @@ binary (`dds-pam-helper`) that together extend FIDO2-backed authentication to:
   `sddm`, or any other display manager that supports PAM;
 - **`sudo` elevation** — via PAM's `auth` service;
 - **SSH** — via PAM when `UsePAM yes` is set in sshd (the default on most
-  distros); optionally combined with an `AuthorizedKeysCommand`.
+  distros).
 
 The v1 design is intentionally conservative: DDS authenticates and authorises
 **existing local accounts** only — it does not synthesise NSS users on the fly.
@@ -2198,7 +2434,7 @@ modifies an account.
    with `--user` and, when configured, `--device-urn`. Without it the helper
    reads `DeviceUrn` from `/etc/dds/policy-agent.json`.
 3. The helper fetches a FIDO2 challenge from the local `dds-node` via
-   `GET /v1/session/challenge` (Unix socket at `/run/dds/api.sock`).
+   `GET /v1/session/challenge` (Unix socket at `/var/lib/dds/dds.sock`).
 4. The helper asks `GET /v1/linux/account/login-options?device_urn=&username=`
    which enrolled, vouched credentials are mapped to that account on this
    device, and collects an assertion for one of them — from a FIDO2 hardware
@@ -2234,18 +2470,23 @@ Add `pam_dds` to the service's PAM stack.  For example, to protect `sudo`:
 
 ```
 # /etc/pam.d/sudo
-auth   sufficient   pam_dds.so node_sock=/run/dds/api.sock
+auth   sufficient   pam_dds.so node_sock=/var/lib/dds/dds.sock
 auth   required     pam_unix.so
 ```
 
 Using `sufficient` lets users fall back to password authentication if their
 FIDO2 key is unavailable.  Use `required` to mandate DDS authentication.
+With `required` nobody can log in or use sudo while the DDS service is stopped.
+Keep a root shell open while you test it, and keep another way in.
+
+For a login from another machine (SSH) the person sees only that it did not
+work. The reason is in the system log (authpriv).
 
 **Supported module arguments:**
 
 | Argument | Default | Description |
 |---|---|---|
-| `node_sock=PATH` | `/run/dds/api.sock` | Unix socket path for `dds-node` |
+| `node_sock=PATH` | `/var/lib/dds/dds.sock` | Unix socket path for `dds-node` |
 | `helper=PATH` | auto-detected | Explicit path to `dds-pam-helper` |
 | `device_urn=URN` | `DeviceUrn` from `/etc/dds/policy-agent.json` | Device URN the node authorises the account mapping against |
 | `debug` | off | Enable verbose syslog output |
@@ -2259,7 +2500,7 @@ For automated pipelines where a physical key is not available, supply a
 pre-computed assertion JSON file:
 
 ```bash
-dds-pam-helper --node-sock /run/dds/api.sock \
+dds-pam-helper --node-sock /var/lib/dds/dds.sock \
                --user alice \
                --device-urn urn:vouchsafe:device.xxx \
                --assertion-json ./assertion.json
@@ -2282,42 +2523,29 @@ The JSON schema:
 }
 ```
 
-#### SSH `AuthorizedKeysCommand` integration
-
-To require DDS-authenticated SSH without relying purely on PAM, pair
-`pam_dds.so` with an `AuthorizedKeysCommand` in sshd that calls the
-`dds-pam-helper` for the challenge/assertion flow.  Full wiring instructions
-are provided in the [Developer Guide](DDS-Developer-Guide.md).
+DDS has no working integration for the sshd option `AuthorizedKeysCommand`. For
+SSH use `pam_dds` with `UsePAM yes`, or ordinary SSH keys.
 
 ### Report Applied State
 
-After applying policy, agents report what they applied:
+After applying policy, the agents report the result to their node by
+themselves (`POST /v1/windows/applied`, `/v1/macos/applied`,
+`/v1/linux/applied`). The node accepts these reports only from the account
+that is bound to the device, or from an administrator. An unchanged result is sent
+once an hour; every change is sent at once.
 
-```bash
-# Windows (HTTP)
-curl -X POST http://127.0.0.1:5551/v1/windows/applied \
-  -H "Content-Type: application/json" \
-  -d '{"device_urn": "...", "applied_policies": [...]}'
+To see what was applied on a machine:
 
-# macOS (HTTP)
-curl -X POST http://127.0.0.1:5551/v1/macos/applied \
-  -H "Content-Type: application/json" \
-  -d '{"device_urn": "...", "applied_policies": [...]}'
+| System | Do this |
+|---|---|
+| macOS, Linux | `sudo dds-status`: every policy with its version and *applied*, or *FAILED* with the reason |
+| Windows | DDS Console → Service status → tab **Policies and software on this PC**: *Applied*, *Failed*, *Skipped* or *Audit only, nothing changed*, with the time and the reason. The list comes from `C:\ProgramData\DDS\applied-state.json` |
 
-# Either platform — submit a report from a JSON file via CLI
-dds platform windows applied --from-file ./applied-report.json
-dds platform macos   applied --from-file ./applied-report.json
-```
+`dds platform windows applied --from-file <file>` (also `macos`, `linux`) sends a report by hand, for tests.
 
-For Windows first-account claim (described in the previous section), the
-Auth Bridge calls `/v1/windows/claim-account` directly, but the same
-endpoint is reachable for testing via:
-
-```bash
-dds platform windows claim-account \
-    --device-urn urn:vouchsafe:win11-pc.7k3mf9... \
-    --session-token-b64 <base64 CBOR session token>
-```
+The Windows Auth Bridge calls `/v1/windows/claim-account` at a first sign-in.
+For tests the same endpoint is reachable with
+`dds platform windows claim-account --device-urn <urn> --session-token-b64 <base64>`.
 
 ### Reconciliation & Drift Detection
 
@@ -2333,28 +2561,38 @@ managed by DDS but is no longer desired. It then cleans up:
 
 | Category | Cleanup action |
 |---|---|
-| Registry values | Deleted (within allowlist only) |
+| Registry values | Deleted (within allowlist only). For the (Default) value only that value is deleted; the key goes too when nothing else is in it. |
 | Local accounts | Disabled (not deleted, to preserve profiles) |
 | Group memberships | User removed from the group |
-| Software packages | Silently uninstalled via `msiexec /x` |
+| Software packages | Uninstalled silently with `msiexec /x` when DDS installed the package from an .msi. Packages that were on the PC before DDS stay, and so do packages recorded by version 1.8.4 or older. An .exe package is reported once as `[MANUAL]`. |
 | Services | No stale-item cleanup — service directives are applied on the forward enforcement pass only. Removing a `services` entry from policy stops future enforcement but does not revert prior start/stop actions, because reversing "Stop" or "Configure" is ambiguous. |
 | Password policy | No automatic stale-item cleanup — when the `password_policy` section is removed from all active policies, the agent emits a `[MANUAL]` reconciliation report reminding the operator to review the OS password-policy knobs manually. DDS cannot automatically revert OS-level password settings because the prior state is not tracked; this mirrors the same `[MANUAL]` pattern used by `services`. |
 
-**Drift correction.** If someone manually changes a DDS-managed registry value
-or re-enables a disabled account, the agent corrects the drift on the next poll
-cycle. Each enforcer reads current system state and re-applies the desired
-value if it differs.
+**Drift correction.** The Windows agent applies a policy again only when its
+content changes, when the last attempt failed, or when the PC joins or leaves
+a domain. Manual changes to DDS-managed settings are not corrected until then.
+To force it, publish the policy with a higher version.
 
 **Audit mode.** If any policy in the current cycle uses `enforcement: Audit`,
 the reconciliation pass logs what *would* be cleaned up but does not actually
 remove anything. Use this for dry-run validation before switching to `Enforce`.
 
 **Safety guarantees:**
-- Only items that DDS previously created/set are touched — pre-existing
-  system state is never modified by reconciliation.
+- Accounts and group memberships that were there before DDS are never
+  disabled, deleted or removed. The same holds for packages, and for a registry
+  value that already had the wanted content.
+- If DDS replaced a different registry value, that earlier value is not restored:
+  the value is deleted. Write down the earlier value if you need it.
+- A cleanup that fails is reported as `failed` and tried again on every poll
+  until it works.
+- An account that was disabled because its policy was withdrawn is enabled
+  again when the policy comes back.
 - Registry cleanup respects the same allowlist as forward enforcement.
 - The agent tracks managed items in `%ProgramData%\DDS\applied-state.json`
-  under the `managed_items` key.
+  under the `managed_items` key. If this file is damaged, the agent sets it aside
+  with the ending `.damaged` and uses the backup copy. Without a backup DDS no
+  longer knows which accounts and settings it made. It will not remove them when a
+  policy is withdrawn; check them by hand.
 
 **Example: removing a registry entry from policy.**
 
@@ -2381,25 +2619,34 @@ in the current policy set. Items no longer desired are cleaned up:
 
 | Category | Cleanup action |
 |---|---|
-| Local users | Disabled via `passwd -l` (not deleted, to preserve home directories and logs) |
+| Local users | Disabled with `usermod -L -e 1` (not deleted, to keep home directories and logs); for accounts with a user id below 1000 only the password is locked. Enabled again when a policy asks for the account again. |
 | Supplementary group memberships | Removed via `gpasswd -d <user> <group>` for each `username:group` pair that was previously managed but is no longer declared in any current policy |
 | Managed files | Deleted from the filesystem |
 | Packages | Removed via the host package manager (`apt-get remove`, `dnf remove`, etc.) |
 | `sysctl` keys | Removed from `/etc/sysctl.d/60-dds-managed.conf` and `sysctl --system` re-run |
-| `ssh` drop-in | Removed from `/etc/ssh/sshd_config.d/60-dds.conf` if no current policy declares an `ssh` field with at least one recognized valid directive (absent field, `null`, or all-invalid values are all treated the same) |
+| `ssh` drop-in | Removed from `/etc/ssh/sshd_config.d/60-dds.conf` if no current policy declares an `ssh` field with at least one recognized valid directive (absent field, `null`, or all-invalid values are all treated the same). sshd is reloaded afterwards. |
 | `systemd` drop-ins | Deleted from `/etc/systemd/system/<unit>.d/` when the `ConfigureDropin` directive is removed; `daemon-reload` is triggered after each deletion |
 | `systemd` unit state | No stale-item cleanup — enable/disable/start/stop directives are applied on the forward pass only; reversing them is ambiguous |
 | `sudoers` drop-ins | Deleted from `/etc/sudoers.d/` when the `content` field is empty or the directive is removed |
+
+A clean-up that fails is reported as failed, stays in the inventory and is
+tried again on every poll. In the state file it is the entry
+`_reconciliation`.
 
 **Drift correction.** The Linux agent uses a content-hash idempotency model: a
 policy is re-applied only when its content changes. Manual changes to DDS-managed
 files, kernel parameters, or sshd drop-ins are **not** automatically corrected
 until the policy is next updated. To force re-application, bump the policy
-version so the hash changes.
+version so the hash changes. A policy that failed is tried again on every poll
+until it works; only the parts that already restarted a service are not
+repeated. An unchanged failure is reported to the node once an hour; every
+change is reported at once.
 
-**Audit mode.** Setting `AuditOnly: true` in the agent config suppresses all
-host mutations. The reconciliation pass will log what *would* be cleaned up but
-will not remove or disable anything.
+**Audit mode.** `AuditOnly: true` in `/etc/dds/policy-agent.json` stops every
+change on this device, even for a policy marked `Enforce`. The agent logs what
+it would do and reports the policies as skipped with the reason. Set it to
+`false` and restart `dds-policy-agent` to apply them. To try a single policy,
+leave `AuditOnly` at `false` and set `"enforcement": "Audit"` in that policy.
 
 **Safety guarantees:**
 - Only items that DDS previously created/set are touched — pre-existing system
@@ -2407,7 +2654,7 @@ will not remove or disable anything.
 - User deletion is refused for accounts not tracked in the DDS managed-set,
   preventing accidental removal of pre-existing local accounts.
 - Package removal is refused for packages not previously installed by DDS.
-- The agent tracks managed items in `/var/lib/dds/applied-state.json`
+- The agent tracks managed items in `/var/lib/dds/policy-agent/applied-state.json`
   under the `managed_usernames`, `managed_paths`, `managed_packages`,
   `managed_sudoers_filenames`, `managed_systemd_dropins`, and `managed_groups` keys.
 
@@ -2438,15 +2685,24 @@ the global mode is demoted to Audit for that cycle. The reconciliation pass logs
 what *would* be cleaned up but does not remove or disable anything.
 
 **Safety guarantees:**
-- Only items that DDS previously created/set are touched — pre-existing
-  system state (accounts, preference domains, launchd jobs, profiles not managed
-  by DDS) is never modified by reconciliation.
+- Accounts and group memberships that were there before DDS are never
+  disabled, deleted or removed. The same holds for launchd jobs and packages, and
+  for a preference that already had the wanted value.
+- If DDS replaced a different preference value, that earlier value is not restored:
+  the value is deleted. Write down the earlier value if you need it.
+- A cleanup that fails is reported as `failed` and tried again on every poll
+  until it works.
+- An account that was disabled because its policy was withdrawn is enabled
+  again when the policy comes back.
 - Account disablement is refused for accounts not tracked in the DDS managed-set,
   preventing accidental disablement of pre-existing local accounts.
 - Explicit `Uninstall` directives are now supported via the `uninstall_script` field (requires `AllowInlinePackageScripts: true`). Stale packages (previously installed but no longer in any applicable policy) still require manual removal — there is no automatic reconciliation-driven uninstall.
-- The agent tracks managed items in `/Library/Application Support/DDS/applied-state.json`
+- The agent tracks managed items in `/Library/Application Support/DDS/state/applied-state.json`
   under the `managed_items` key, keyed by enforcer category (`preferences`,
-  `accounts`, `account_groups`, `launchd`, `profiles`, `software_managed`).
+  `accounts`, `account_groups`, `launchd`, `profiles`, `software_managed`). If this
+  file is damaged and there is no backup, DDS no longer knows which accounts and
+  settings it made. It will not remove them when a policy is withdrawn; check them
+  by hand.
 
 ---
 
@@ -2462,7 +2718,7 @@ what *would* be cleaned up but does not remove or disable anything.
 | DDS Auth Bridge | C++ Windows Service | Mediates between CP and dds-node |
 | DDS Policy Agent | .NET Windows Service | Enforces GPO-equivalent policy |
 | DDS Tray Agent | C++ desktop app | Enrollment, vault-refresh, and notification UI; auto-starts on every interactive logon |
-| DDS Console | PowerShell WPF GUI | Bootstrap, Provision, and Health management (`DdsConsole.ps1`) |
+| DDS Console | PowerShell WPF GUI | Start or join a domain, people, admins, accounts, policies and service status (`DdsConsole.ps1`) |
 
 ### Architecture
 
@@ -2471,7 +2727,7 @@ Windows Logon Screen
   └── DDS Credential Provider (COM DLL)
         └── Named pipe (TLV protocol)
               └── DDS Auth Bridge (Windows Service)
-                    └── HTTP 127.0.0.1:5551
+                    └── Named pipe dds-api
                           └── dds-node (Windows Service)
 ```
 
@@ -2492,8 +2748,25 @@ the Credential Provider COM DLL in System32, and creates
 installed to `C:\Program Files\DDS\config\` (`node.toml` and
 `appsettings.json`). `C:\Program Files\DDS\bin\` is appended to the
 machine-wide `PATH` (`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`)
-so `dds` and the other helper binaries are available from any shell immediately
-after installation; it is removed cleanly on uninstall.
+so `dds` and the other helper binaries are available from every shell opened
+after the installation; it is removed cleanly on uninstall.
+
+A scheduled task runs every 5 minutes, also on battery. It starts DDS services
+that stopped with an error (event 1003) and restarts the node when a machine
+stays connected but not admitted. A service that you stop or disable yourself
+stays stopped. Event 1004 means that the services could not be checked.
+
+**Firewall.** The MSI does not open the Windows firewall. Run both commands on
+every Windows PC, in PowerShell as administrator:
+
+```powershell
+New-NetFirewallRule -DisplayName 'DDS TCP 4001' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 4001 -Program 'C:\Program Files\DDS\bin\dds-node.exe' -Profile Private,Domain
+New-NetFirewallRule -DisplayName 'DDS UDP 5353' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 5353 -Program 'C:\Program Files\DDS\bin\dds-node.exe' -Profile Private,Domain
+```
+
+TCP 4001 is for the connection between the machines, UDP 5353 for finding each
+other in the same network. For machines in different networks see
+[No peers connecting](#no-peers-connecting).
 
 To build the MSI locally:
 
@@ -2556,10 +2829,9 @@ What it removes:
    first run by `EventLogger.cpp` and never tracked by the MSI.
 5. Wipes (unless `-KeepData`):
    - `C:\Program Files\DDS\` — the entire install dir. `node.toml` and
-     `appsettings.json` are `NeverOverwrite + Permanent` so MSI uninstall
-     deliberately keeps them; a surviving `node.toml` makes the Onboarding
-     Wizard's "Join domain" branch fail with *"admission.cbor or
-     node.toml already exists"*.
+     `appsettings.json` are `NeverOverwrite + Permanent`, so MSI uninstall
+     keeps them, and a surviving `node.toml` would tie a fresh install to
+     the old domain.
    - `C:\ProgramData\DDS\` — node identity, vault, FIDO2 state, audit logs
    - `%LOCALAPPDATA%\DDS\`
    - `HKLM\SOFTWARE\DDS` (entire subtree — covers AuthBridge stamp,
@@ -2572,6 +2844,14 @@ What it removes:
 6. Final sanity check verifies no services, install dir, data dir, or
    credential-provider registry keys are left. Exits `1` with a residue
    report otherwise.
+
+If this PC holds the domain signing key, the script and the MSI uninstall
+first copy it to `%ProgramData%\DDS-domain-key-<domain>-<time>`, a folder only
+administrators can open. Move it to a safe place. `-KeepData` works with DDS
+versions after 1.8.4; for older versions the script stops before it removes
+anything.
+
+Exit codes: 0 = removed, 1 = failed, 3 = cancelled.
 
 > **Warning:** wiping `C:\ProgramData\DDS\` destroys the node's libp2p
 > PeerId, admission cert, vault, and FIDO2 enrollment. The reinstalled
@@ -2594,6 +2874,8 @@ For per-domain reset (wipe identity but leave the MSI installed), use
 | `C:\ProgramData\DDS\node-data\` | Node database, keys, admission cert |
 | `C:\ProgramData\DDS\node-data\domain.toml` | Domain public identity |
 | `C:\ProgramData\DDS\node-data\admission.cbor` | Admission certificate |
+| `C:\ProgramData\DDS\applied-state.json` | What the policy agent applied on this PC |
+| `C:\ProgramData\DDS\logs\dds-node.log` | Log of the DdsNode service, including why it stopped; the previous one is `dds-node.log.1` |
 | `C:\Windows\System32\DdsCredentialProvider.dll` | Credential Provider COM DLL |
 
 ### Validating
@@ -2710,13 +2992,13 @@ MSI custom action: `CA_RestrictDataDirAcl` (runs before `CA_Provision`).
 
 ### Using the `dds` CLI on Windows
 
-The MSI places `dds.exe` on the machine-wide `PATH` (see [Installation](#installation)). On Windows the CLI defaults to `pipe:dds-api` — no `--node-url` flag is required for a standard MSI installation:
+The MSI places `dds.exe` on the machine-wide `PATH` (see [Installation](#installation)). On Windows the CLI defaults to `pipe:dds-api` — no `--node-url` flag is required for a standard MSI installation. Open the window as administrator:
 
 ```powershell
-dds status           # domain identity and peer count
-dds status --remote  # live node stats via named pipe
+dds status           # the running node: machines, admins, what needs attention
+dds status --local   # counters from the files, node stopped
 dds health           # orchestrator-friendly /readyz check
-dds stats            # node counters
+dds stats            # more counters of the running node
 ```
 
 All three CLI transport schemes work on Windows; pass `--node-url` to
@@ -2736,40 +3018,29 @@ The MSI installs a PowerShell WPF GUI (`DdsConsole.ps1`) reachable from the
 Start menu under **DDS → DDS Console**. It wraps the most common operator
 workflows in a graphical interface and requires no CLI familiarity.
 
-The console has three tabs:
+The start page asks what you would like to do:
 
-**Bootstrap tab** — Runs the domain genesis ceremony on the first node.
-Fill in a domain name, org hash, and authentication method (FIDO2 or
-passphrase), then click **Run Bootstrap**. Progress streams to the embedded
-log pane. The **Wipe existing domain state** checkbox is required when
-re-bootstrapping over an existing installation.
+| Choice | What it does |
+|---|---|
+| **Start a new DDS domain** | Runs `Bootstrap-DdsDomain.ps1`: domain name, organization tag, security key or passphrase. At the end **Register admin key** creates the first admin and **Save provision bundle...** saves the file for more machines. |
+| **Join an existing DDS domain** | Pick or drop the `.dds` file. A second window opens for the fingerprint check and the admin's security key or passphrase. Afterwards `Enroll-DdsDevice.ps1` registers this PC and starts the services. Double-clicking a `.dds` file opens this page too. |
+| **Set up passwordless sign-in for this account** | Registers a security key for the Windows account that is signed in. |
+| **Create a user account / manage policy** | The Users & Policy page: register a person, approve them, create their Windows account, and publish any other policy. |
+| **View status / open Tray Agent** | The Service status page, see below. |
 
-**Provision tab** — Transfers an existing domain to a new machine without
-using the CLI.
+The **Service status** page shows the three services (`DdsNode`,
+`DdsAuthBridge`, `DdsPolicyAgent`), the connection to the node and the end of
+`authbridge.log`. Its buttons start or stop the services, open
+**Users & Policy...**, **Manage people & admins...** and **Leave domain...**,
+save the provision bundle, and run **Check replication**
+(`Verify-DdsReplication.ps1`). When `DdsNode` stopped, the page says why. It also
+shows the warnings of the node and until when this PC is a member of the domain.
+The tab **Policies and software on this PC** lists what was applied here, with the
+reason when something failed.
 
-- **Export provision bundle**: copies `C:\ProgramData\DDS\provision.dds`
-  to an operator-chosen destination via a Save dialog. The bundle is
-  FIDO2-sealed at rest; the recipient still needs the admin's hardware key
-  at import time. The button is disabled when no bundle is present.
-- **Import provision bundle**: opens a File dialog to pick a `.dds` file,
-  then spawns a visible PowerShell console running
-  `dds-node provision --no-start <bundle>` — a real console is required so
-  the libfido2 PIN/touch prompts reach the user (a redirected child times
-  out). After the console closes, the wizard calls `Enroll-DdsDevice.ps1`
-  to start the node service (with `node.toml` patched from the provisioned
-  config) and enroll this machine.
-  Import is disabled while the machine is already domain-joined; use the
-  Bootstrap tab's wipe option first.
-
-The Provision tab refreshes its domain-join status every 2 seconds so state
-changes (import succeeds → button disables, status turns green) propagate
-automatically.
-
-**Health tab** — Live service dashboard. Shows the Windows service status
-table (`DdsNode`, `DdsAuthBridge`, `DdsPolicyAgent`), the named-pipe
-connectivity indicator, the applied-state inventory, and a live tail of
-`authbridge.log`. Buttons allow starting or stopping all three services and
-opening the Tray Agent.
+**Check replication** needs the console opened as administrator. It ends with one
+line, *Replication: OK* or *Replication: PROBLEM (see above)*. As a script it ends
+with exit code 0 or 1.
 
 ### Windows Onboarding Scripts
 
@@ -2810,16 +3081,15 @@ What it does (steps printed as `[N/9] …` to stdout):
 1. `init-domain` — creates the domain key (FIDO2 or passphrase).
 2. `create-provision-bundle` — writes `C:\ProgramData\DDS\provision.dds`
    for sibling nodes.
-3. `seal-passphrase` — generates and DPAPI-seals a random node passphrase
-   so the `DdsNode` service can unseal it at every start without operator
-   input.
-4. `gen-node-key` — generates the libp2p peer identity.
-5. `admit` — self-issues an admission cert (10-year TTL).
-6. Writes `C:\Program Files\DDS\config\node.toml` with the operator's SID
+3. `seal-passphrase` and `gen-node-key` — generates and DPAPI-seals a random
+   node passphrase, so the `DdsNode` service can unseal it at every start
+   without operator input, then generates the libp2p peer identity.
+4. `admit` — self-issues an admission cert (10-year TTL).
+5. Writes `C:\Program Files\DDS\config\node.toml` with the operator's SID
    added to `windows_admin_sids` so bootstrap-time API calls succeed.
-7. Starts `DdsNode` and waits for the named-pipe API.
-8. `POST /v1/enroll/device` — registers this machine; stamps
-   `DeviceUrn` + `PinnedNodePubkeyB64` into `appsettings.json` and
+6. Starts `DdsNode` and waits for the named-pipe API.
+7. `POST /v1/enroll/device` — registers this machine.
+8. Stamps `DeviceUrn` + `PinnedNodePubkeyB64` into `appsettings.json` and
    `HKLM\SOFTWARE\DDS\AuthBridge\DeviceUrn`.
 9. Starts `DdsAuthBridge` and `DdsPolicyAgent`.
 
@@ -2855,11 +3125,12 @@ into `%ProgramData%\DDS\node-data\` and a complete node config to
 from `dds.toml` before starting the service. This is transparent and
 idempotent — re-running the script on an already-patched node is safe.
 
-> **Do not omit `--no-start`.** Running `dds-node provision` without
-> `--no-start` causes provision to attempt an auto-start via `sc.exe`
-> (which fails because the stub `node.toml` is missing required fields),
-> fall back to a background process reading `dds.toml`, and attempt
-> enrollment — racing with the subsequent `Enroll-DdsDevice.ps1` call.
+On Windows `dds-node provision` only writes the files, with or without
+`--no-start`; it ends with "On Windows, finish setup with
+Enroll-DdsDevice.ps1." Use `--no-start` anyway: versions up to 1.8.4 need it.
+
+The script registers the PC again each time it runs: the PC gets a new URN.
+Policies that name the old URN must be changed then.
 
 The script emits `##DDS-DEVICE-ENROLL## phase=<slug>` markers that the
 wizard tails for progress. Useful for scripted provisioning pipelines that
@@ -2921,24 +3192,28 @@ operator recovery after a failed or partial bootstrap.
 What it does:
 
 1. Self-elevates via UAC if not already running as Administrator.
-2. Lists paths that will be removed and prompts for `WIPE` confirmation
-   (bypassed by `-Force`).
-3. Stops `DdsPolicyAgent`, `DdsAuthBridge`, and `DdsNode` services (graceful
-   stop, errors silently ignored so the script continues if a service is
-   already stopped or not registered).
+2. Lists what will be removed and asks for `WIPE`, or for the domain name
+   when this PC holds the domain signing key.
+3. Stops `DdsPolicyAgent`, `DdsAuthBridge`, and `DdsNode` and waits up to
+   30 seconds for each.
 4. Removes the following files and directories:
    - `%ProgramData%\DDS\node-data\` (entire directory — libp2p keypair,
      domain key, admission cert, node database)
    - `%ProgramData%\DDS\node_key.bin`
    - `%ProgramData%\DDS\node-passphrase.dpapi`
    - `%ProgramData%\DDS\provision.dds`
-   - `C:\Program Files\DDS\config\node.toml` (the MSI stub)
+   - `%ProgramData%\DDS\dds.toml`
+   - `C:\Program Files\DDS\config\node.toml` (replaced by the unconfigured
+     template `config\node.toml.dist`)
    - `%ProgramData%\DDS\bootstrap\.in-progress.json` (resume marker)
    - `%ProgramData%\DDS\join.env`
    - `%ProgramData%\DDS\bootstrap.env`
-5. Clears the `DeviceUrn` registry value under
-   `HKLM\SOFTWARE\DDS\AuthBridge` so the Auth Bridge does not reference a
-   now-deleted device identity.
+5. Clears the `DeviceUrn` value under `HKLM\SOFTWARE\DDS\AuthBridge` and the key
+   `HKLM\SOFTWARE\DDS\State`, which hold what DDS noted about the old domain. The
+   Auth Bridge writes `State` again when it starts. The vault with the stored
+   Windows passwords is kept.
+6. If something could not be removed, prints "Reset is NOT complete" with the
+   list and exits with 1. Exit code 3 means cancelled.
 
 After reset, re-run the onboarding wizard (or `Bootstrap-DdsDomain.ps1` /
 `Enroll-DdsDevice.ps1` directly) to bootstrap or join again.
@@ -2951,7 +3226,8 @@ Parameters:
 
 | Parameter | Default | Description |
 |---|---|---|
-| `-Force` | `$false` | Skip the `WIPE` confirmation prompt |
+| `-Force` | `$false` | Skip the confirmation. Refused when this PC holds the domain signing key, unless `-DeleteDomainKey` is given too. |
+| `-DeleteDomainKey` | `$false` | With `-Force`: also wipe the domain signing key. Back it up first. |
 | `-InstallRoot` | `C:\Program Files\DDS` | DDS install directory |
 | `-DataRoot` | `C:\ProgramData\DDS` | DDS data directory |
 
@@ -2959,8 +3235,16 @@ Parameters:
 
 The MSI installs an `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`
 entry that launches `DdsTrayAgent.exe --minimized` for every interactive
-logon (all users on the machine). A single-instance mutex prevents duplicates
-if the user also opens the tray from the Start menu.
+logon (all users on the machine). There is one tray per signed-in session.
+The auto-started tray has no administrator rights; steps that change protected
+data ask for them. The Auth Bridge publishes which accounts have a stored
+password (SIDs only) and whether this PC is in a domain in
+`HKLM\SOFTWARE\DDS\State`, so the tray can show the status and the password
+prompt without those rights.
+
+If the domain has no administrator yet, choose **Admin Setup** in the DDS tray
+menu on the PC where the domain was created. DDS Console offers this step only at
+the end of its New Domain wizard.
 
 The Tray Agent includes a **PasswordChangeMonitor** that detects Windows and
 AD password changes and prompts the user to refresh the DDS vault:
@@ -2981,10 +3265,10 @@ users who have never enrolled), applies a 300-second tolerance to absorb
 clock jitter, and suppresses overlapping prompts.
 
 When the user confirms the refresh, the Tray Agent runs `RefreshVaultFlow`,
-which re-derives the FIDO2 `hmac-secret`, re-encrypts the new password in
-the vault, and sends `DDS_CLEAR_STALE` to the Auth Bridge to clear any
-stale-vault cooldown immediately — so the next sign-in does not hit the
-15-minute lockout-prevention window.
+which checks the new password with Windows, re-derives the FIDO2 `hmac-secret`
+and re-encrypts the password in the vault. The Auth Bridge notices the
+refreshed entry, so the next sign-in is not held back by the 15-minute
+lockout protection.
 
 ---
 
@@ -2997,8 +3281,15 @@ stale-vault cooldown immediately — so the next sign-in does not hit the
 | `dds-node` | Rust binary (LaunchDaemon) | P2P node + HTTP API |
 | DDS Policy Agent | .NET self-contained binary (LaunchDaemon) | Enforces macOS policy (preferences, accounts, launchd, profiles, software) |
 | `dds-bootstrap-domain` | Shell script | Genesis ceremony + first-node setup |
-| `dds-enroll-admin` | Shell script | FIDO2 admin enrollment |
+| `dds-enroll-admin` | Shell script | First admin and the join file `provision.dds` |
+| `dds-domain` | Shell script | Menu: start a domain, add or join a machine, status, decommission |
+| `dds-user` | Shell script | Menu: enrol, approve and offboard people, promote and demote admins |
+| `dds-account` | Shell script | Menu: local accounts by policy |
+| `dds-status` | Shell script | Health of this node and the policies applied here |
+| `dds-verify-replication` | Shell script | Checks that this node is in sync with the others |
 | `dds-admit-node` | Shell script | Issues admission certs for sibling nodes |
+| `dds-uninstall` | Shell script | Removes DDS from this Mac |
+| `dds-fido2` | Rust binary | Security-key ceremonies |
 | `dds-fido2-test` | Rust binary | Interactive FIDO2 enrollment + auth testing |
 
 ### Architecture
@@ -3007,8 +3298,9 @@ stale-vault cooldown immediately — so the next sign-in does not hit the
 launchd (system domain)
   ├── com.dds.node (LaunchDaemon)
   │     └── dds-node run /Library/Application Support/DDS/dds.toml
-  │           └── HTTP 127.0.0.1:5551
+  │           └── Unix socket: /Library/Application Support/DDS/dds.sock
   └── com.dds.policyagent (LaunchDaemon)
+        └── /usr/local/sbin/dds-policyagent-wrapper   (waits until this Mac is set up)
         └── DdsPolicyAgent.MacOS
               └── polls GET /v1/macos/policies, /v1/macos/software
               └── enforces via plutil, dscl, launchctl, profiles, installer
@@ -3036,6 +3328,9 @@ is allowed to own local account lifecycle.
 - DDS can manage `local_accounts` policy entries.
 - Users still sign in to macOS with the local account; DDS session bootstrap
   happens after OS login.
+- The account is created with a random password that is not shown. Before the
+  person can sign in, an administrator sets one on that Mac:
+  `sudo sysadminctl -resetPasswordFor <user> -newPassword -`.
 - DDS owns trust, device policy, software assignment, and local account policy.
 
 Recommended flow:
@@ -3089,23 +3384,26 @@ make pkg                              # release build
 Install:
 
 ```bash
-sudo installer -pkg build/DDS-Platform-macOS-0.1.0-arm64.pkg -target /
+sudo installer -pkg DDS-Platform-macOS-<version>-<arch>.pkg -target /
 ```
 
 This installs:
-- `/usr/local/bin/dds-node`, `dds`, `dds-fido2-test`
-- `/usr/local/bin/dds-bootstrap-domain`, `dds-enroll-admin`, `dds-admit-node`
+- `/usr/local/bin/dds-node`, `dds`, `dds-fido2`, `dds-fido2-test`
+- the `dds-…` scripts of the table above in `/usr/local/bin/`
 - `/usr/local/lib/dds/DdsPolicyAgent.MacOS` + `appsettings.json`
+- `/usr/local/sbin/dds-policyagent-wrapper`, which starts the policy agent
 - `/Library/LaunchDaemons/com.dds.node.plist` (disabled)
 - `/Library/LaunchDaemons/com.dds.policyagent.plist` (disabled)
 - `/Library/Application Support/DDS/dds.toml.template`
 
 Both LaunchDaemons start **disabled**. The bootstrap script enables them.
 
+Installing a newer package over a joined node restarts DDS by itself and prints the new version. Services you disabled with `launchctl disable` stay off. An upgrade also repairs agent settings of early versions and shortens a policy agent log above 100 MB.
+
 **Option B: Build from source**
 
 ```bash
-cargo build --release -p dds-node --features fido2 -p dds-cli -p dds-fido2-test
+cargo build --release -p dds-node -p dds-cli -p dds-fido2-cli --features dds-node/fido2
 dotnet publish platform/macos/DdsPolicyAgent/DdsPolicyAgent.MacOS.csproj \
   -c Release -r osx-arm64 --self-contained true -p:PublishSingleFile=true
 ```
@@ -3119,15 +3417,16 @@ sudo dds-bootstrap-domain
 ```
 
 This interactive script:
-1. Prompts for domain name and org hash
+1. Prompts for the domain name and a short organization name
 2. Asks whether to protect the domain key with FIDO2 or a passphrase
 3. Creates the domain (`init-domain`)
-4. Creates a `provision.dds` bundle for sibling nodes
-5. Generates a node key, self-admits, writes `dds.toml`
-6. Starts `dds-node` via launchctl
-7. Enrolls this Mac as a device
-8. Starts the policy agent via launchctl
-9. Saves state to `/Library/Application Support/DDS/bootstrap.env`
+4. Generates a node key, self-admits, writes `dds.toml`
+5. Starts `dds-node` via launchctl
+6. Enrolls this Mac as a device
+7. Starts the policy agent via launchctl
+8. Saves state to `/Library/Application Support/DDS/bootstrap.env`
+
+If a step fails or you press Ctrl-C, run the command again. It continues at the step where it stopped.
 
 ### Admin Enrollment (FIDO2)
 
@@ -3138,15 +3437,17 @@ sudo dds-enroll-admin
 ```
 
 This script:
-1. Runs FIDO2 enrollment (two touches of your hardware key)
-2. Adds the admin's URN to `trusted_roots` in `dds.toml`
-3. Restarts the node to load the new trusted root
+1. Registers the admin with your security key
+2. The node adds the admin to `trusted_roots` in `dds.toml` by itself; no restart is needed
+3. Creates `/Library/Application Support/DDS/provision.dds` with this admin in it
+
+If only the last step fails, repeat it with `sudo dds-enroll-admin --update-bundle`.
 
 ### Adding Sibling Nodes
 
 **Option A: Single-file provisioning (recommended)**
 
-The bootstrap script creates a `provision.dds` bundle. Copy it to the new Mac (USB, SCP, etc.):
+`dds-enroll-admin` creates the `provision.dds` bundle. Run `sudo dds-domain` and choose "Add another machine to this domain" to see its path and fingerprint, then copy it to the new Mac (USB, SCP, etc.):
 
 ```bash
 # On the new Mac (after installing the .pkg):
@@ -3154,31 +3455,30 @@ sudo dds-node provision /Volumes/USB/provision.dds
 ```
 
 This single command:
-1. Decrypts the domain key (FIDO2 touch)
+1. Shows the fingerprint for comparison and opens the domain key (security-key touch or passphrase)
 2. Generates a node key and signs an admission cert
 3. Writes `dds.toml`
 4. Starts both `dds-node` and the policy agent via launchctl
 5. Enrolls the device
 6. The domain key is zeroed in memory — never written to disk on the new machine
 
+If it ends with "setup is NOT finished", do what the message says and run `sudo dds-node provision --resume`.
+
 **Option B: Manual admission**
 
 On the new Mac:
 
 ```bash
-dds-node gen-node-key --data-dir "/Library/Application Support/DDS/node-data"
-# Note the peer_id
+sudo dds-node gen-node-key --data-dir "/Library/Application Support/DDS/node-data" > join-request.txt
 ```
 
-On the admin Mac:
+Copy `join-request.txt` to the admin Mac. There run:
 
 ```bash
 sudo dds-admit-node
-# Enter the new Mac's peer_id when prompted
-# Copy the resulting admission.cbor to the new Mac
 ```
 
-On the new Mac, copy `domain.toml` + `admission.cbor` to `/Library/Application Support/DDS/node-data/`, edit `dds.toml`, and start via launchctl.
+and give it the path of the file. It writes `admission.cbor`, `domain.toml` and `dds.toml` to `/Library/Application Support/DDS/join-<last 8 characters of the peer ID>/` and prints the commands for the new Mac. The Mac is then a member but not a registered device, so no policy reaches it until you run `sudo dds-node provision --resume` there.
 
 **Option C: Windows sibling**
 
@@ -3186,10 +3486,11 @@ A Windows machine joins the same domain using the same `provision.dds` bundle:
 
 ```cmd
 REM After installing the DDS MSI:
-dds-node.exe provision E:\provision.dds
+dds-node.exe provision --no-start E:\provision.dds
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\DDS\bin\Enroll-DdsDevice.ps1"
 ```
 
-This starts the DdsNode and DdsPolicyAgent Windows Services and enrolls the device. The Windows Credential Provider tile appears on the logon screen once enrolled users sync via gossip (~60 seconds).
+This joins the domain, registers the PC and starts the DDS services. Double-clicking the .dds file does the same in the DDS Console. The Windows Credential Provider tile appears on the logon screen once enrolled users sync via gossip (~60 seconds).
 
 ### Data Paths (macOS)
 
@@ -3231,9 +3532,9 @@ The policy agent reads from `/Library/Application Support/DDS/appsettings.json`:
 
 Settings can also be overridden via environment variables (prefix `DdsPolicyAgent__`).
 
-Both `DeviceUrn` and `PinnedNodePubkeyB64` are required: `Program.cs`
-fails closed at host build time on either being empty or malformed
-(SC-3 in the security review). `dds-bootstrap-domain` and
+Both `DeviceUrn` and `PinnedNodePubkeyB64` are required: the agent does not
+start without them. It prints one line that names the file, the setting and
+the fix, and ends with exit code 78. `dds-bootstrap-domain` and
 `dds-node provision` populate both fields automatically — the device
 URN comes from the enrollment response and the pubkey is read from
 `GET /v1/node/info` (or derived locally during single-file
@@ -3247,9 +3548,9 @@ returns the canonical `node_pubkey_b64` to copy in.
 | Capability | Backend | Notes |
 |---|---|---|
 | Managed preferences | `plutil` (binary plist) | Writes to `/Library/Managed Preferences/` |
-| Local accounts | `dscl`, `pwpolicy`, `sysadminctl`, `dseditgroup` | Create/delete/disable users, admin group, hidden flag, and supplementary group memberships. `username` must be 1–255 chars, ASCII letters/digits/`.`/`_`/`-`, not starting with `-`. Shell must be an absolute path with no spaces or metacharacters. Group names in the `groups` array are validated (max 255 chars; must not start with `-`; no control characters) before each `dseditgroup` call; supplementary groups are applied on every `Create`/`Modify` cycle. Use only on standalone Macs; refuses on directory-bound machines today. |
+| Local accounts | `dscl`, `pwpolicy`, `sysadminctl`, `dseditgroup` | Create/delete/disable users, admin group, hidden flag, and supplementary group memberships. `username` must be 1–255 chars, ASCII letters/digits/`.`/`_`/`-`, not starting with `-`. Shell must be an absolute path with no spaces or metacharacters. Group names in the `groups` array are validated (max 255 chars; must not start with `-`; no control characters) before each `dseditgroup` call; supplementary groups are applied whenever the policy is applied. Use only on standalone Macs; refuses on directory-bound machines today. |
 | launchd services | `launchctl` bootstrap/bootout/kickstart | Configure, load, unload managed LaunchDaemons/Agents |
-| Configuration profiles | `profiles -I` / `profiles -R` | SHA-256 idempotency, payload stamp state |
+| Configuration profiles | `profiles` | Removal only. Installing from the command line is not possible on macOS 11 and later; the agent reports it as skipped with the reason. |
 | Software install/uninstall | `/usr/sbin/installer` + `pkgutil` + `/bin/zsh` | HTTP download, SHA-256 verify, optional signature check. `Uninstall` action supported via `uninstall_script` field in the `SoftwareAssignment` token (requires `AllowInlinePackageScripts: true` in agent config); macOS has no universal package-removal primitive so the admin supplies an inline shell removal recipe. |
 
 ### Service Management
@@ -3272,6 +3573,14 @@ sudo launchctl bootout system/com.dds.policyagent
 tail -f /var/log/dds/dds-node.err
 tail -f /var/log/dds-policyagent.err
 ```
+
+If the policy agent log says "The policy agent waits, no policies are applied",
+the setup of this Mac is not finished. Run the command that the line names.
+
+`sudo dds-status` shows the services, the peer ID and the device ID of this Mac,
+how many machines are connected and admitted, warnings, and every policy and
+software assignment with its result. A line with *PROBLEM* or *ATTENTION* says
+what to run. *audit* means that the policy only reports what it would change.
 
 ### Validating
 
@@ -3302,7 +3611,11 @@ dotnet test platform/macos/DdsPolicyAgent.Tests/DdsPolicyAgent.MacOS.Tests.cspro
 | `dds-node` | Rust binary (systemd / OpenRC service) | P2P node + HTTP API + Unix domain socket |
 | DDS Linux Policy Agent | .NET self-contained binary (systemd service) | Enforces Linux policy (accounts, files, packages, sudoers, sysctl, sshd, systemd units) |
 | `dds` | Rust binary (CLI) | Admin and operator commands |
-| `dds-fido2-test` | Rust binary | Interactive FIDO2 enrollment + auth testing |
+| `dds-fido2` | Rust binary | Security-key ceremonies |
+| `dds-domain`, `dds-user`, `dds-account` | Shell scripts | Menus: machines and domain, people and admins, local accounts by policy |
+| `dds-bootstrap-domain`, `dds-enroll-admin` | Shell scripts | First machine and first admin of a domain |
+| `dds-status`, `dds-verify-replication` | Shell scripts | Health and applied policies; replication check |
+| `dds-purge-node-identity` | Shell script | Takes this machine out of its domain |
 
 ### Architecture
 
@@ -3310,25 +3623,26 @@ dotnet test platform/macos/DdsPolicyAgent.Tests/DdsPolicyAgent.MacOS.Tests.cspro
 systemd (Ubuntu/Debian/Fedora) or OpenRC (Alpine)
   ├── dds-node.service
   │     └── dds-node run /var/lib/dds/dds.toml
-  │           ├── HTTP 127.0.0.1:5551
   │           └── Unix socket: /var/lib/dds/dds.sock (SO_PEERCRED gated)
   └── dds-policy-agent.service
         └── DdsPolicyAgent.Linux
-              └── polls GET /v1/linux/policies, /v1/linux/software
-              └── enforces via useradd/userdel, apt-get/dnf/zypper, visudo,
+              └── polls GET /v1/linux/policies
+              └── enforces via useradd/usermod/userdel, apt-get/dnf/zypper, visudo,
                   sysctl --system, systemctl, sshd_config.d drop-ins
               └── reports POST /v1/linux/applied
 ```
 
-The API socket is a Unix domain socket at `/var/lib/dds/dds.sock` with mode `0750`
-(owner `root`, group `root`). Only processes running as root (or in the `dds` supplementary
-group if added) can connect. TCP `127.0.0.1:5551` is also available but disabled by
-default on production deployments (`trust_loopback_tcp_admin = false` in the anchor
-config).
+The Linux agent does not install software assignments; it reports them as
+skipped. List packages in the `packages` section of a Linux policy instead.
+
+The API is the Unix domain socket `/var/lib/dds/dds.sock`. Admin commands are
+accepted from root. The packages do not open a TCP port for the API.
 
 ### Installation
 
 **Option A — Debian/Ubuntu `.deb` package (recommended):**
+
+Released .deb packages are attached to each GitHub release from the version after 1.8.4 on. Build one yourself only for a system with an older C library than Ubuntu 24.04, for example Debian 12.
 
 Install build dependencies on the build machine:
 
@@ -3345,7 +3659,7 @@ case "$DDS_DEB_ARCH" in
   amd64) export DDS_DOTNET_RID=linux-x64 ;;
 esac
 
-cargo build -p dds-node -p dds-cli -p dds-fido2-test --release
+cargo build --release -p dds-node -p dds-cli -p dds-fido2-cli --features dds-node/fido2
 
 dotnet publish platform/linux/DdsPolicyAgent/DdsPolicyAgent.Linux.csproj \
   -c Release -r "$DDS_DOTNET_RID" --self-contained true \
@@ -3353,47 +3667,44 @@ dotnet publish platform/linux/DdsPolicyAgent/DdsPolicyAgent.Linux.csproj \
   -o "artifacts/linux-$DDS_DEB_ARCH/DdsPolicyAgent.Linux"
 
 platform/linux/packaging/debian/build-deb.sh \
-  --version 0.1.0 \
+  --version <version> \
   --arch "$DDS_DEB_ARCH" \
   --node target/release/dds-node \
   --cli target/release/dds \
+  --fido2 target/release/dds-fido2 \
   --agent-dir "artifacts/linux-$DDS_DEB_ARCH/DdsPolicyAgent.Linux"
 ```
 
 Install the package on the target host:
 
 ```bash
-sudo apt install "./platform/linux/packaging/debian/dist/dds-linux_0.1.0_${DDS_DEB_ARCH}.deb"
+sudo apt install "./platform/linux/packaging/debian/dist/dds-linux_<version>_${DDS_DEB_ARCH}.deb"
 ```
 
-The package installs all files and creates state directories but does **not** enable or
-start services until the node is provisioned.
+Nothing runs after the first installation. Start a new domain with `sudo dds-bootstrap-domain`, or join one with `sudo dds-node provision /path/to/provision.dds`. An update restarts the services that run, and starts those that start at boot but were stopped.
 
 **Option B — Manual build from source:**
 
 ```bash
-cargo build --release -p dds-node -p dds-cli -p dds-fido2-test
+cargo build --release -p dds-node -p dds-cli -p dds-fido2-cli --features dds-node/fido2
 dotnet publish platform/linux/DdsPolicyAgent/DdsPolicyAgent.Linux.csproj \
-  -c Release -r linux-arm64 --self-contained true -p:UseAppHost=true
+  -c Release -r linux-arm64 --self-contained true -p:UseAppHost=true \
+  -o artifacts/DdsPolicyAgent.Linux
 ```
 
-Copy binaries to the target host:
+Check the result with `target/release/dds-node --version`; it must say `security keys: yes`. The build needs `libudev-dev`.
+
+Install the files, on systemd and on Alpine (OpenRC):
 
 ```bash
-install -m 0755 target/release/dds-node  /usr/local/bin/dds-node
-install -m 0755 target/release/dds       /usr/local/bin/dds
-install -p platform/linux/packaging/systemd/dds-node.service \
-          /etc/systemd/system/dds-node.service
-install -p platform/linux/packaging/systemd/dds-policy-agent.service \
-          /etc/systemd/system/dds-policy-agent.service
+sudo sh platform/linux/packaging/install-files.sh \
+  --node target/release/dds-node \
+  --cli target/release/dds \
+  --fido2 target/release/dds-fido2 \
+  --agent-dir artifacts/DdsPolicyAgent.Linux
 ```
 
-On **Alpine / OpenRC**:
-
-```sh
-install -p platform/linux/packaging/openrc/dds-node /etc/init.d/dds-node
-chmod +x /etc/init.d/dds-node
-```
+For Alpine build on Alpine and publish the agent for `linux-musl-x64` or `linux-musl-arm64`, see [platform/linux/e2e/ALPINE-UTM.md](../platform/linux/e2e/ALPINE-UTM.md).
 
 ### Node Setup
 
@@ -3407,50 +3718,31 @@ Copy `provision.dds` from an existing node (macOS, Windows, or another Linux nod
 sudo dds-node provision /path/to/provision.dds
 ```
 
-This command decrypts the domain key (FIDO2 touch required), generates a node key,
-issues a self-signed admission cert, writes `/var/lib/dds/dds.toml`, and starts
-`dds-node.service` via `systemctl`.
+This opens the domain key (touch the security key or type the passphrase), creates the node key and its certificate, writes `/var/lib/dds/dds.toml`, starts `dds-node.service`, registers the machine and starts the policy agent. If something fails, the command says what and exits with 1; after fixing it, run `sudo dds-node provision --resume`.
 
 **Option B — Genesis (first node in a new domain):**
 
 ```bash
-# Set DDS_DOMAIN_PASSPHRASE in the environment before running these commands
-# (omit it to store the domain key unencrypted — not recommended for production).
-sudo DDS_DOMAIN_PASSPHRASE="$DDS_DOMAIN_PASSPHRASE" \
-  dds-node init-domain --name "example.org" --dir /var/lib/dds/node
-sudo dds-node gen-node-key --data-dir /var/lib/dds/node
-sudo DDS_DOMAIN_PASSPHRASE="$DDS_DOMAIN_PASSPHRASE" \
-  dds-node self-admit --data-dir /var/lib/dds/node
-sudo cp platform/linux/packaging/config/node.anchor.toml /var/lib/dds/dds.toml
-# edit /var/lib/dds/dds.toml to fill in domain.name, domain.id, domain.pubkey
-sudo systemctl daemon-reload
-sudo systemctl enable --now dds-node.service
+sudo dds-bootstrap-domain
+sudo dds-enroll-admin
 ```
+
+The first command creates the domain, starts the node and configures the policy agent. If it is interrupted, run it again; it continues. The second creates the first admin and the join file for other machines.
 
 **Option C — Manual admission cert for a member node:**
 
 ```bash
 # On the member node:
 sudo mkdir -p /var/lib/dds/node
-dds-node gen-node-key --data-dir /var/lib/dds/node
-# Print peer_id:
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/node/info | jq '.peer_id'
-
-# On the admin machine (with admin key):
-dds-node admit --domain-key <DIR>/domain_key.bin --domain <DIR>/domain.toml \
-  --peer-id <peer_id> --kem-pubkey <kem_pubkey_hex> --out admission.cbor
-
-# Copy domain.toml + admission.cbor to the new node:
-sudo install -m 0600 admission.cbor /var/lib/dds/node/admission.cbor
-sudo cp platform/linux/packaging/config/node.member.toml /var/lib/dds/dds.toml
-# edit /var/lib/dds/dds.toml: set bootstrap_peers to the anchor multiaddr
-sudo systemctl daemon-reload
-sudo systemctl enable --now dds-node.service
+sudo dds-node gen-node-key --data-dir /var/lib/dds/node
+# Copy the peer_id and kem_pubkey_hex lines it prints.
 ```
+
+On the machine with the domain key run `sudo dds-domain` and choose 5 (Advanced: admit a machine by its peer ID). It writes `admission.cbor`, `domain.toml` and `dds.toml` into one folder and shows the commands to run on the new machine.
 
 ### Policy Agent Setup
 
-After `dds-node.service` is running and a device URN has been enrolled:
+`dds-bootstrap-domain` and `dds-node provision` do this section for you. By hand, after `dds-node.service` is running and a device URN has been enrolled:
 
 ```bash
 sudo cp platform/linux/packaging/config/policy-agent.json /etc/dds/policy-agent.json
@@ -3467,7 +3759,7 @@ Edit `/etc/dds/policy-agent.json` and fill in the two required fields:
     "PollIntervalSeconds": 60,
     "StateDir": "/var/lib/dds/policy-agent",
     "EnvelopeMaxClockSkewSeconds": 300,
-    "AuditOnly": true
+    "AuditOnly": false
   }
 }
 ```
@@ -3475,11 +3767,10 @@ Edit `/etc/dds/policy-agent.json` and fill in the two required fields:
 `PinnedNodePubkeyB64` can be read from the running node:
 
 ```bash
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/node/info | jq -r '.node_pubkey_b64'
+sudo curl -s --unix-socket /var/lib/dds/dds.sock http://localhost/v1/node/info | jq -r '.node_pubkey_b64'
 ```
 
-Set `AuditOnly: false` when you are ready for the agent to make real host changes.
-While `true`, the agent logs what it *would* do without touching any system state.
+`AuditOnly` is `false`, so policies are applied as soon as the agent runs. Set it to `true` to only log what the agent would do on this device; no policy can override that. Versions up to 1.8.4 shipped it as `true` and applied policies marked `Enforce` anyway: after an upgrade set it to `false` on machines that should apply policies and run `sudo systemctl restart dds-policy-agent`.
 
 Start the agent:
 
@@ -3487,19 +3778,21 @@ Start the agent:
 sudo systemctl enable --now dds-policy-agent.service
 ```
 
-Settings can also be overridden via environment variables with the prefix
-`DdsPolicyAgent__` (e.g. `DdsPolicyAgent__AuditOnly=false`).
+If the file is missing or not filled in, the agent prints one line that names the setting and the fix, and stops with exit code 78. systemd does not start it again until you run `sudo systemctl restart dds-policy-agent`. The line is shown by `systemctl status dds-policy-agent`.
+
+Settings can also be given as environment variables with the prefix `DdsPolicyAgent__`, for example `DdsPolicyAgent__PollIntervalSeconds=30`. A value in the file wins over the environment variable.
 
 ### Data Paths (Linux)
 
 | Path | Purpose |
 |---|---|
-| `/usr/local/bin/dds-node` | Node binary |
-| `/usr/local/bin/dds` | CLI binary |
+| `/usr/bin/dds-node`, `/usr/bin/dds`, `/usr/bin/dds-fido2` | Programs |
+| `/usr/bin/dds-domain`, `dds-user`, `dds-account`, `dds-status`, … | Menus and scripts |
 | `/usr/local/lib/dds/DdsPolicyAgent.Linux/` | Policy agent binaries |
 | `/var/lib/dds/dds.toml` | Node configuration |
 | `/var/lib/dds/node/` | Node database, keys, admission cert (`node_key.bin`, `domain_key.bin`, `admission.cbor`) |
 | `/var/lib/dds/dds.sock` | Unix domain socket (API) |
+| `/var/lib/dds/provision.dds` | Join file for more machines |
 | `/var/lib/dds/policy-agent/` | Policy agent applied-state store |
 | `/etc/dds/policy-agent.json` | Policy agent configuration |
 | `/var/log/dds/` | dds-node logs (OpenRC) |
@@ -3513,12 +3806,12 @@ Settings can also be overridden via environment variables with the prefix
 
 | Capability | Backend | Notes |
 |---|---|---|
-| Local users | `useradd`, `usermod`, `userdel`, `passwd`, `gpasswd` | Create, modify, disable, delete accounts. Supplementary group memberships (via `usermod -aG`) are tracked and removed via `gpasswd -d` when dropped from policy. Stale DDS-managed accounts are locked (`passwd -l`) rather than deleted during reconciliation. |
+| Local users | `useradd`, `usermod`, `userdel`, `gpasswd` | Create, modify, disable, delete accounts. Supplementary group memberships (via `usermod -aG`) are tracked and removed via `gpasswd -d` when dropped from policy. Stale accounts that DDS created are disabled (`usermod -L -e 1`), not deleted. Delete keeps the home directory. |
 | Files and directories | `File.WriteAllBytes` / `File.Delete` | Managed file and directory state with SHA-256 idempotency. Only files previously written by the agent are eligible for deletion. |
 | Package installation | `apt-get` / `dnf` / `zypper` (auto-detected) | Install and remove packages. Detection order: `apt-get` → `dnf` → `zypper` → `rpm`. |
 | Sudoers drop-ins | `visudo -cf` + `/etc/sudoers.d/` | Validates each drop-in with `visudo` before writing; safe-delete on reconciliation. |
 | Kernel parameters | `sysctl --system` + `/etc/sysctl.d/60-dds-managed.conf` | Atomic drop-in write; keys not in any policy are pruned from the drop-in on reconciliation. |
-| SSH daemon config | `systemctl reload sshd` + `/etc/ssh/sshd_config.d/60-dds.conf` | Drop-in is removed when no policy declares an `ssh` field. Attempts `sshd` then `ssh` service name. |
+| SSH daemon config | `sshd -t`, `systemctl reload sshd` + `/etc/ssh/sshd_config.d/60-dds.conf` | New settings are checked first and taken back when sshd does not accept them. The drop-in is removed when no policy declares an `ssh` field. |
 | systemd units | `systemctl enable/disable/start/stop/restart/mask/unmask` + override drop-ins | Full unit lifecycle (Enable, Disable, Start, Stop, Restart, Mask, Unmask); `ConfigureDropin` / `RemoveDropin` write override files under `/etc/systemd/system/<unit>.d/` and trigger `daemon-reload`. |
 
 ### Service Management
@@ -3541,9 +3834,11 @@ journalctl -u dds-node.service -n 100 --no-pager
 journalctl -u dds-policy-agent.service -n 100 --no-pager
 
 # Check node API via Unix socket
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/readyz
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/status | jq
+sudo curl --unix-socket /var/lib/dds/dds.sock http://localhost/readyz
+sudo curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/status | jq
 ```
+
+To take a machine out of its domain run `sudo dds-purge-node-identity`. On the machine with the domain key it also asks for the domain name. In scripts use `--force`, and there additionally `--delete-domain-key`.
 
 On **Alpine / OpenRC**:
 
@@ -3552,6 +3847,10 @@ sudo rc-service dds-node status
 sudo rc-service dds-node restart
 tail -f /var/log/dds/dds-node.err
 ```
+
+OpenRC starts both services again when they end: the node after 5 seconds, at
+most 60 times in 10 minutes; the policy agent after 5 seconds, at most 5 times in
+a minute. After that the service stays stopped until you start it.
 
 ### Validating
 
@@ -3575,6 +3874,60 @@ Distribution-specific runbooks:
 
 ---
 
+## Upgrading from 1.8.4
+
+The steps are in [DDS Start Here, job 10](DDS-Start-Here.md#job-10-upgrade-from-184): back up the domain key, install the new package over the old one, look at `AuditOnly` on Linux, then check the machine. Old and new versions work together. Update the machines where administrators approve and remove people first: with 1.8.4 another machine of the domain can block the key of the first administrator there.
+
+This is what behaves differently afterwards.
+
+### All systems
+
+- **Versions must increase.** A changed policy with the same or a lower version is refused. Use `--auto-version` in scripts. Unknown setting names, empty policies and policies for another system are refused, too.
+- **`Disabled` means withdrawn.** A policy or software assignment with `"enforcement": "Disabled"` is not applied, and what it had set up is cleaned up. This also happens for software assignments that were already disabled under 1.8.4.
+- **Failures are visible.** A setting that fails is reported as failed and tried again every minute. Version 1.8.4 reported many of them as applied.
+- **Accounts that were there before DDS** are never disabled or deleted when a policy is withdrawn. Accounts in the list of 1.8.4 stay managed.
+- **Admins made on a second machine with 1.8.4 or older:** run `sudo dds-user` → **Make THIS machine able to approve things** once on that machine. Until then that one machine follows this admin for ever.
+- **Removing an admin** now also ends the approvals and permissions that only this admin gave.
+- **The node ends with an error** when it cannot open its API or the port for the other machines. Before, it went on without them.
+- **Audit log:** nothing changes in what is recorded. `audit_log_enabled = false` only means that old entries are never removed.
+- **Monitoring:** the version in CEF lines and in `dds_build_info` is the release version; it was always `0.1.0`. Change rules that look for `0.1.0`. The alert `DdsBuildSkew` can fire while you upgrade one machine after the other.
+
+### Linux
+
+- **`AuditOnly: true` stops every change**, also for policies marked `Enforce`. Version 1.8.4 installed it as `true`. The upgrade does not change it. Set it to `false` in `/etc/dds/policy-agent.json` and run `sudo systemctl restart dds-policy-agent`. Everything that waited is then done at once, also the clean-up after policies that were withdrawn in the meantime.
+- **Run `sudo dds-status` once** on every machine. If it says that the policy agent is not set up, run the command it names.
+- **Every policy is applied once more.** Changes that somebody made by hand to settings from a policy are overwritten. Services are not restarted by this.
+- **SSH settings and package versions for `dnf`** from policies never worked in 1.8.4. They wait, and the policy is shown as failed, until you publish it again with `--auto-version`. First check `allow_users`, `allow_groups` and `password_authentication`, and keep a second way into the machine. `dnf` may install an older version than the present one.
+- **`Disable` also blocks SSH keys.** Version 1.8.4 locked only the password.
+- **Two policies for the same setting:** the one published last wins.
+- **Services:** the package also starts DDS services that start at boot but were stopped.
+- **Node in the home directory.** With 1.8.4, `sudo dds-node provision` without `--data-dir` put the node into `.dds` in the home directory. Add `--data-dir /root/.dds` to `--renew` and `--resume` there.
+
+### macOS
+
+- A Mac whose policy agent did not work for a long time may start to apply policies again.
+- The policy agent waits with one line in its log until the Mac is set up, and does not restart every 10 seconds any more.
+
+### Windows
+
+- **Software assignments are installed now.** Version 1.8.4 could not install any. Look at your assignments before you upgrade. Packages that 1.8.4 only recorded are not uninstalled later.
+- A service that stopped with an error is started again within about 5 minutes. `DdsNode` writes its log to `C:\ProgramData\DDS\logs\dds-node.log`.
+- Reset, uninstall and a new domain first copy the domain key to `C:\ProgramData\DDS-domain-key-<domain>-<time>`. Move the copy to a safe place.
+
+### Scripts and tools
+
+- Unknown options and wrong usage end with exit code 2. Version 1.8.4 ignored unknown options.
+- `dds-fido2` ends with exit code 1 when an action fails; it was 2.
+- `dds-node provision` asks whether the fingerprint matches. In scripts use `--fingerprint <HEX>` or `--yes`. It ends with 1 when the setup is not finished.
+- `dds status` asks the running node. `dds status --local` reads the files as before.
+- `dds audit list` shows the newest entries first, 50 by default.
+- `dds policy check` needs `--remote`. `dds group vouch` and `dds group revoke` need `--demo`.
+- The publisher commands (`publisher-init`, `publisher-status`) use the system of this machine by default; it was `windows`.
+- `dds debug config` ends with exit code 1 when the admission certificate is over or belongs to another machine.
+- The HTTP API answers a request with wrong fields with 400; it was 422. Every error has a stable code in `error` and a sentence in `message`.
+
+---
+
 ## Monitoring and Diagnostics
 
 DDS exposes four distinct surfaces for operations tooling — pick by the
@@ -3582,7 +3935,7 @@ question you are trying to answer:
 
 | Surface | Purpose | Auth |
 |---|---|---|
-| `/v1/status` (HTTP) + `dds stats` | Composite snapshot for humans / scripts | Same as the API listener (loopback or H-7 transport) |
+| `/v1/status` (HTTP) + `dds status`, `dds stats` | Composite snapshot for humans / scripts | Same as the API listener (loopback or H-7 transport) |
 | `/healthz` + `/readyz` (HTTP) + `dds health` | Orchestrator probes (Kubernetes / systemd / Nomad) | Unauthenticated by design — see below |
 | `/metrics` (HTTP, opt-in) | Prometheus textual exposition | Unauthenticated; bind to a trusted scrape network |
 | Audit chain (`dds audit ...`) | Tamper-evident per-action log for SIEM | Same as the API listener |
@@ -3595,13 +3948,14 @@ question you are trying to answer:
 dds stats                # pretty-printed
 dds stats --format json  # one JSON object — pipe to jq / Prometheus textfile
 
-# Local store counters only (no node contact)
+# The running node: machines, admins, and what needs attention
 dds status
 
-# Live node status via the HTTP API
-dds status --remote
-curl http://127.0.0.1:5551/v1/status | jq
+# Counters from the files (node stopped)
+dds status --local
 ```
+
+`dds status` ends with a `Warning:` line for everything that needs attention: a membership, administrator, person, machine, policy, software assignment or permission to publish that ends within 60 days, a missing `pq_pubkey`, or stored records that cannot be read. In `/v1/status` these are the sentences in `warnings`; `admission_expires_at` is when this machine's domain membership ends (Unix seconds, or null).
 
 `dds stats` composes `/v1/status` and `/v1/audit/entries` into one
 report so an operator can answer "is this node healthy and how busy is
@@ -3647,14 +4001,16 @@ sentinel is removed and this field returns `false` permanently.
 ### List Enrolled Users
 
 ```bash
-curl "http://127.0.0.1:5551/v1/enrolled-users?device_urn=urn:vouchsafe:..."
+dds cp enrolled-users          # name, status and URN of every person
+dds cp enrolled-users --all    # also people whose access was removed
 ```
 
-Or via CLI:
+The status is "Waiting for approval", "Approved", "Admin" or "Removed". The end
+date is shown when it is less than 60 days away or over. Admins are shown as
+"<name> (DDS Administrator)". Entries whose ID contains characters that DDS does
+not use are left out, and the list says how many.
 
-```bash
-dds cp enrolled-users [--device-urn ...]
-```
+The HTTP endpoint is `GET /v1/enrolled-users`. `device_urn` is optional. Each entry has `is_admin` and `expires_at`.
 
 ### Health Endpoints (Kubernetes / systemd / Nomad)
 
@@ -3702,7 +4058,7 @@ when scraping off-host:
 
 ```toml
 [network]
-api_addr     = "127.0.0.1:5551"      # API listener (existing)
+api_addr     = "unix:/var/lib/dds/dds.sock"   # API listener (existing)
 metrics_addr = "127.0.0.1:9495"      # Prometheus listener (new)
 ```
 
@@ -3723,7 +4079,7 @@ Catalog (full list with semantics is in
 
 | Family | Type | Labels | What it answers |
 |---|---|---|---|
-| `dds_build_info` | gauge | `version`, `git_sha`, `rust_version` | Build fingerprint — alert on `count by(version)` skew across the fleet |
+| `dds_build_info` | gauge | `version`, `git_sha`, `rust_version` | Build fingerprint; `version` is the DDS release version — alert on `count by(version)` skew across the fleet |
 | `dds_uptime_seconds` | gauge | — | Has this node just restarted? |
 | `dds_peers_admitted` / `dds_peers_connected` | gauge | — | Admitted peers vs. raw libp2p peers — the unadmitted share is `connected − admitted` |
 | `dds_admission_handshakes_total` | counter | `result=ok\|fail\|revoked` | H-12 inbound-handshake outcomes |
@@ -3732,7 +4088,7 @@ Catalog (full list with semantics is in
 | `dds_gossip_messages_dropped_total` | counter | `reason=unadmitted\|unknown_topic\|decode_error\|topic_kind_mismatch\|enc_v3_no_key\|enc_v3_aead_fail\|enc_v3_plaintext_rejected` | Pre-decode drops: `unadmitted` = H-12 gate; `unknown_topic` = topic-id drift; `decode_error` = wire-format regression; `topic_kind_mismatch` = misbehaving peer; `enc_v3_no_key` / `enc_v3_aead_fail` = PQC envelope key missing or AEAD fail (see also `dds_pq_envelope_decrypt_total`); `enc_v3_plaintext_rejected` = plaintext envelope on an enc-v3 domain |
 | `dds_sync_pulls_total` | counter | `result=ok\|fail` | Anti-entropy pull outcomes (requester side) |
 | `dds_sync_serves_total` | counter | `result=ok\|unadmitted\|channel_closed` | Anti-entropy serve outcomes (responder side) — `ok` = admitted peer answered; `unadmitted` = H-12 gate dropped the request; `channel_closed` = response channel closed before reply was queued |
-| `dds_sync_payloads_rejected_total` | counter | `reason=legacy_v1\|publisher_capability\|publisher_identity\|replay_window\|signature\|duplicate_jti\|graph` | Pre/post-apply sync rejections: `legacy_v1` = pre-v2 wire format; `publisher_capability` = issuer cert lacks the software-publisher capability; `publisher_identity` = `SoftwareAssignment.publisher_identity` field is malformed or does not match any allowlisted publisher (SC-5 Phase B.1 gate); `replay_window` = JTI outside the anti-replay window; `signature` = Ed25519 signature verification failure; `duplicate_jti` = JTI already seen; `graph` = graph-apply conflict. |
+| `dds_sync_payloads_rejected_total` | counter | `reason=legacy_v1\|unprintable_id\|publisher_capability\|publisher_identity\|replay_window\|signature\|duplicate_jti\|graph` | Pre/post-apply sync rejections: `legacy_v1` = pre-v2 wire format; `unprintable_id` = an ID contains control characters or characters that change the reading direction; `publisher_capability` = issuer cert lacks the software-publisher capability; `publisher_identity` = `SoftwareAssignment.publisher_identity` field is malformed or does not match any allowlisted publisher (SC-5 Phase B.1 gate); `replay_window` = JTI outside the anti-replay window; `signature` = Ed25519 signature verification failure; `duplicate_jti` = JTI already seen; `graph` = graph-apply conflict. |
 | `dds_pq_envelope_decrypt_total` | counter | `result=ok\|no_key\|aead_fail` | Phase B enc-v3 gossip/sync envelope AEAD decrypt outcomes. `no_key` = epoch key not yet received (self-heals via EpochKeyRequest within ~30 s); `aead_fail` = ciphertext tampered or wrong epoch key. Sustained `no_key` or `aead_fail` activity triggers `DdsPqcDecryptFailureSpike`. |
 | `dds_pq_rotation_total` | counter | `reason=time\|revocation\|manual` | Epoch-key rotation triggers. `time` = scheduled cadence (default 24 h); `revocation` = admission revocation triggered early rotation; `manual` = `POST /v1/pq/rotate` operator override. |
 | `dds_pq_epoch_id` | gauge | — | Current epoch_id of the local node's AEAD epoch key. An advancing epoch_id confirms rotation is occurring; a static value on a peer indicates it has not received a new release (correlate with `dds_pq_releases_installed_total`). |
@@ -3845,10 +4201,10 @@ Exits with status 2 if any KPI fails. See [dds-loadtest/README.md](../dds-loadte
 
 Every state-mutating action a node accepts — attestations, vouches,
 revocations, burns, enrollment ceremonies, admin bootstrap / vouch,
-and applier reports — is appended to a local audit log when
-`audit_log_enabled = true` is set in `[domain]`. The flag is
-**off by default**; production deployments should turn it on so
-operators have a tamper-evident record to forward to a SIEM.
+and applier reports — is appended to a local audit log. The node always
+writes this log. `audit_log_enabled` in `[domain]` only decides whether old
+entries may be removed: with `false` (the default) nothing is ever removed, with
+`true` the two limits under [Retention](#retention) apply.
 Each entry carries the full CBOR of the original token, a node-signed
 Ed25519 signature, and a `prev_hash` link to the previous entry's
 `chain_hash` so the log is tamper-evident even if the redb file is
@@ -3860,23 +4216,30 @@ templates.
 ### Query the log
 
 ```bash
-# Newest entries, all actions
+# Newest 50 entries, all actions, newest first
 dds audit list
 
 # Filter by action
 dds audit list --action vouch
 dds audit list --action revoke
 
-# Cap the page size
-dds audit list --limit 100
+# Show more
+dds audit list --limit 200
 
 # HTTP equivalent
 curl "http://127.0.0.1:5551/v1/audit/entries?action=vouch&limit=100" | jq
 ```
 
-Output lists the timestamp (Unix seconds), the `action`, the node URN
-that recorded it, and a truncated base64 prefix of the CBOR token. The
-HTTP response also carries `chain_hash_hex`, `prev_hash_hex`, `reason`,
+The list shows the date, the action and whom it is about, and says how many
+entries are not shown.
+
+Without `limit` and `after` the HTTP endpoint returns the whole log, oldest
+first. To read a long log in pages, start with `after=` (empty) and continue
+with `after=<chain_hash_hex of the last entry>` until a page is empty; a page has
+1000 entries unless `limit` says otherwise, 5000 at most. With only `limit` the
+newest come first. `chain_length` is the length of the whole log.
+`audit_log_enabled` shows the setting; `false` means that old entries are never
+removed. The response also carries `chain_hash_hex`, `prev_hash_hex`, `reason`,
 and the full `entry_cbor_b64` so a SIEM consumer can chain-link or
 replay the on-wire signed bytes without re-deriving them.
 
@@ -3889,6 +4252,11 @@ replay the on-wire signed bytes without re-deriving them.
 # Reports the first break with the offending index + action and exits 1.
 dds audit verify
 ```
+
+Entries removed by the retention settings are not an error; the command says
+that older entries are gone. `--action` only counts matching entries, the
+whole chain is always checked. An answer that could not be read completely is
+reported as such, not as tampering.
 
 This is the on-host integrity check; SIEM forwarders also re-run the
 signature verify locally before emission so a tampered line surfaces
@@ -3904,7 +4272,9 @@ as `sig_ok=false` rather than being silently trusted.
 # `peer.identity-flood` entries token_cbor_b64 holds the SHA-256 of the
 # refused bytes (the reason ends in "[token sha256 only, N bytes]"),
 # and at most 20 such entries are written per minute (since v1.8.3).
-dds audit tail --since $(date +%s) --format jsonl --follow-interval 5
+# With --state-file the command continues after the last printed event
+# when it starts again.
+dds audit tail --format jsonl --follow-interval 5 --state-file /var/lib/dds-audit.state
 
 # Same shape in CEF (ArcSight / Splunk) or RFC 5424 syslog
 dds audit tail --format cef
@@ -3932,8 +4302,9 @@ fluent-bit pipeline drops in without writing it from scratch:
   same shape on fluent-bit 2.2+. Loki / Splunk / Elasticsearch /
   rsyslog outputs documented.
 
-The forwarder handles restart, backpressure, batching, and retry — DDS
-does not. Severity defaults are fixed by
+The forwarder handles backpressure, batching and retry; `dds` keeps the
+position in the log in the state file and waits while the node restarts.
+Severity defaults are fixed by
 [`docs/observability/audit-event-schema.md`](observability/audit-event-schema.md)
 §5; any `sig_ok=false` line is escalated to `alert` so a tampering
 signal is never silently downgraded.
@@ -3950,7 +4321,8 @@ audit_log_max_entries        = 100_000   # 0 = unlimited
 audit_log_retention_days     = 90        # 0 = no age limit
 ```
 
-Both caps are applied every sweep; the older one wins when both are set.
+Both caps are applied every sweep; the older one wins when both are set. With
+`audit_log_enabled = false` they have no effect and the log grows without limit.
 
 ---
 
@@ -3962,14 +4334,12 @@ Confirm the CLI can talk to the node:
 
 ```bash
 dds debug ping
-# OK — node http://127.0.0.1:5551 reachable (peer_id=12D3Koo..., uptime=1234s)
+# OK — node unix:/var/lib/dds/dds.sock reachable (peer_id=12D3Koo..., uptime=1234s)
 ```
 
 ### Full node statistics
 
-`dds debug stats` is equivalent to `dds status --remote` but prints
-every `NodeStatus` field (peer id, uptime, connected peers, DAG ops,
-trust graph token counts, store counts, and burned/revoked totals).
+`dds debug stats` prints the same as `dds status`.
 
 ```bash
 dds debug stats
@@ -3984,7 +4354,7 @@ structured summary of every meaningful field:
 dds debug config ./dds.toml
 ```
 
-On success (`Schema: OK`) the output includes:
+When the node can start with the file it ends with `Result: OK` (exit 0). The output includes:
 
 - Top-level: `org_hash`, `data_dir`, `expiry_scan_interval_secs`
 - `[domain]`: `name`, `id`, pubkey preview, hybrid/legacy status
@@ -3996,8 +4366,16 @@ On success (`Schema: OK`) the output includes:
   count, `metrics_addr` (when set)
 - Trusted-roots count
 
-Bad TOML or a schema error exits non-zero with a clear message — use
-this in CI to smoke-test generated configs before rolling them out.
+Misspelled settings are listed with the right name; the node ignores them, so
+this is a warning. A wrong domain key, a wrong address or a missing admission
+file is a problem (exit 1): "The node will not start with this file". Run it on
+the machine that uses the file, because it also checks that the files named in
+it exist and that the admission certificate is right: made for this machine and
+this domain, signed by the domain, and not over.
+
+Look at the line `pq_pubkey`. If it says "absent" and `domain.toml` has a
+`pq_pubkey`, copy it into `[domain]`. The node warns about it at start and in
+`dds status`.
 
 ### Node identity and agent-pinning info
 
@@ -4029,8 +4407,14 @@ and compare it to the live value on startup rather than relying on TOFU.
 
 `dds-node` does not expose logs over HTTP. Logs go to stdout via the
 `tracing` framework (see the [Logs](#logs) section above) — tail them
-with standard OS tooling (`journalctl -u dds-node`, Windows Event
-Viewer / Service log, `Console.app` on macOS).
+with standard OS tooling:
+
+| System | Log |
+|---|---|
+| Linux (systemd) | `journalctl -u dds-node` |
+| Linux (OpenRC) | `/var/log/dds/` |
+| macOS | `/var/log/dds/dds-node.err` |
+| Windows | `%ProgramData%\DDS\logs\dds-node.log`; the previous one is `dds-node.log.1` |
 
 ---
 
@@ -4041,6 +4425,22 @@ to each other: classified enclaves, shipboard networks, off-grid sites.
 The `dds export` / `dds import` commands package a node's state into a
 single file so two peers can stay in sync through a courier or USB
 stick.
+
+Export on the machine that holds the domain key. Both commands need the node
+stopped. They use the data folder of the installed node (`/var/lib/dds/node`
+on Linux, `/Library/Application Support/DDS/node-data` on macOS,
+`C:\ProgramData\DDS\node-data` on Windows). On Linux:
+
+```bash
+sudo systemctl stop dds-node
+sudo dds export --out /mnt/usb/acme.ddsdump      # or: sudo dds import --in ...
+sudo systemctl start dds-node
+```
+
+In a terminal `dds export` asks for the passphrase or the security key of the
+domain key. Scripts use `DDS_DOMAIN_PASSPHRASE`:
+`sudo --preserve-env=DDS_DOMAIN_PASSPHRASE dds export --out ...`. After an
+import the node uses the new data once it is started.
 
 ### How it works
 
@@ -4074,19 +4474,19 @@ holder of the matching KEM secret key can import it.
 
 ```bash
 # Step 1: obtain node B's hybrid KEM public key.
-dds --data-dir /var/lib/dds pq status
+sudo dds pq status
 #   …
 #   KEM pubkey (hex):  04ab3c…  (2432 hex chars = 1216 bytes)
 
 # Step 2: on node A, export encrypted for node B.
-dds --data-dir /var/lib/dds export \
+sudo dds export \
     --out /mnt/usb/acme-2026-05.ddsdump \
     --encrypt-to 04ab3c…
 # Dump is hybrid-KEM encrypted (X25519 + ML-KEM-768 + ChaCha20-Poly1305).
 # Only the holder of the matching KEM secret key can import it.
 
 # Step 3: on node B, import as usual — decryption is automatic.
-dds --data-dir /var/lib/dds import --in /mnt/usb/acme-2026-05.ddsdump
+sudo dds import --in /mnt/usb/acme-2026-05.ddsdump
 # Decrypted hybrid-KEM-encrypted dump (…B).
 # Imported:
 #   Tokens:     140 new, 2 already present
@@ -4102,8 +4502,7 @@ When `--encrypt-to` is omitted the dump is written as plain signed CBOR.
 The CLI warns on every such export:
 
 ```
-WARNING: The dump file is signed for integrity but is NOT encrypted.
-         Use --encrypt-to <hex-pubkey> or encrypt before transit (GPG / age / FDE).
+WARNING: The file is signed, so changes are noticed, but it is NOT encrypted.
 ```
 
 If the destination node has not yet initialized its epoch key store (no
@@ -4124,25 +4523,24 @@ deliberate; the warning above is about confidentiality only.
 
 ```bash
 # On node A: package the current state (plaintext).
-dds --data-dir /var/lib/dds export --out /mnt/usb/acme-2026-05.ddsdump
-# Exported dump to /mnt/usb/acme-2026-05.ddsdump
+sudo dds export --out /mnt/usb/acme-2026-05.ddsdump
+# Exported to /mnt/usb/acme-2026-05.ddsdump
 #   Domain:     dds-dom:acme-7x4q…
 #   Tokens:     142
 #   Operations: 318
 #   Revoked:    3
 #   Burned:     0
 #   Size:       412803 bytes
-# WARNING: The dump file is signed for integrity but is NOT encrypted.
-#          Use --encrypt-to <hex-pubkey> or encrypt before transit (GPG / age / FDE).
+# WARNING: The file is signed, so changes are noticed, but it is NOT encrypted.
 
 # On node A: package encrypted for node B's KEM pubkey.
-dds --data-dir /var/lib/dds export \
+sudo dds export \
     --out /mnt/usb/acme-2026-05-enc.ddsdump \
     --encrypt-to 04ab3c…   # from: dds pq status on node B
 # Dump is hybrid-KEM encrypted (X25519 + ML-KEM-768 + ChaCha20-Poly1305).
 
 # On node B (different site, no network path): replay it.
-dds --data-dir /var/lib/dds import --in /mnt/usb/acme-2026-05.ddsdump
+sudo dds import --in /mnt/usb/acme-2026-05.ddsdump
 # Imported:
 #   Tokens:     140 new, 2 already present
 #   Operations: 316 new, 2 already present
@@ -4150,12 +4548,12 @@ dds --data-dir /var/lib/dds import --in /mnt/usb/acme-2026-05.ddsdump
 #   Burned:     0 applied
 
 # Preview-only (no writes). Useful when verifying a dump before applying.
-dds --data-dir /var/lib/dds import --in /mnt/usb/acme-2026-05.ddsdump --dry-run
+sudo dds import --in /mnt/usb/acme-2026-05.ddsdump --dry-run
 
 # Legacy migration: import a pre-v2 (unsigned) dump (M-16 escape hatch).
 # Only use when migrating from a host that predates the M-16 signature
 # requirement; requires out-of-band chain of custody verification.
-dds --data-dir /var/lib/dds import --in /mnt/usb/legacy.ddsdump --allow-unsigned
+sudo dds import --in /mnt/usb/legacy.ddsdump --allow-unsigned
 # WARNING: loading legacy vN dump with --allow-unsigned — no cryptographic
 #          integrity check is possible. Verify the dump was transferred
 #          through a trusted channel.
@@ -4277,40 +4675,55 @@ When concurrent operations conflict (e.g. one admin adds a user to a group while
 ### At-Rest Encryption
 
 - **Domain key**: Argon2id + ChaCha20-Poly1305, keyed with `DDS_DOMAIN_PASSPHRASE` (or FIDO2 hardware binding). Five on-disk formats: v1 plain Ed25519, v2 encrypted Ed25519, v3 FIDO2-encrypted Ed25519, v4 plain hybrid (Ed25519 + ML-DSA-65), v5 encrypted hybrid (one nonce + one ciphertext over the whole `{ed, pq_sk, pq_pk}` CBOR struct, so the encrypt path can never accidentally reuse a nonce against the same passphrase-derived key).
-- **Node identity**: Argon2id + ChaCha20-Poly1305, keyed with `DDS_NODE_PASSPHRASE`
+- **Secret files of the node** (identity, libp2p, admission and epoch keys): Argon2id + ChaCha20-Poly1305, keyed with `DDS_NODE_PASSPHRASE`
 - **Database**: redb (ACID), not encrypted at rest (rely on OS-level full-disk encryption)
 
 ### Localhost-Only API
 
-The HTTP API binds to `127.0.0.1` by default. Cross-host access should use mTLS or a tunnel. The API does not implement its own authentication — it trusts the OS network stack to restrict access to local processes.
+The API of an installed node is a Unix socket (Linux, macOS) or a named pipe (Windows). The operating system tells the node which account is calling, and only administrators may use admin commands. A node set up by hand without `api_addr` listens on `127.0.0.1:5551`; there the caller is unknown, so admin commands are refused. Cross-host access should use mTLS or a tunnel.
 
 ---
 
 ## Troubleshooting
 
-### Node won't start: "admission certificate verification failed"
+The messages people see most often, with the next step for each, are in
+[DDS Start Here, "When something fails"](DDS-Start-Here.md#when-something-fails).
 
-The admission cert doesn't match this node's PeerId or domain config.
+### Node won't start: "This node's admission certificate expired on ..."
+
+The 365 days of this machine are over. Run on it `sudo dds-node provision --renew /path/to/provision.dds`, see [DDS Start Here, job 9](DDS-Start-Here.md#job-9-renew-before-the-365-days-end).
+
+### Node won't start: "... was made for another machine", "... is for another domain" or "... is not signed by the domain ..."
+
+The admission certificate (`admission.cbor`) does not match this node's peer ID or its domain.
 
 1. Check that `domain.toml` on this machine matches the one used during `admit`
-2. Check that the admission cert was issued for this node's PeerId (not another node's)
-3. Re-run `dds-node gen-node-key` and check the printed PeerId matches what was admitted
+2. Check that the certificate was issued for this node's peer ID: `dds-node gen-node-key --data-dir <data folder>` prints it and changes nothing when the key exists
+3. Otherwise ask the admin for a new `admission.cbor`
 
 ### No peers connecting
 
 1. Check both nodes are in the same domain (same `domain.id` in their configs)
 2. If on the same LAN: ensure `mdns_enabled = true` and UDP multicast is not blocked
-3. If cross-subnet: add explicit `bootstrap_peers` to the config
-4. Check firewall allows TCP on the listen port (default 4001)
-5. Verify with `curl http://127.0.0.1:5551/v1/status` — `connected_peers` should be ≥ 1
+3. In different networks, or when mDNS does not work, a new machine connects to the addresses in `bootstrap_peers`, which the bundle brought. If there is none, or the address has changed, tell it where a running one is. In its `dds.toml` (Windows: `C:\Program Files\DDS\config\node.toml`) set under `[network]`
+
+   ```toml
+   bootstrap_peers = ["/ip4/192.0.2.10/tcp/4001/p2p/12D3KooW..."]
+   ```
+
+   with the address and the peer ID of the running machine (`sudo dds-status` or `dds status` shows the peer ID there). Then restart DDS: `sudo systemctl restart dds-node`, on Alpine `sudo rc-service dds-node restart`, on macOS `sudo launchctl kickstart -k system/com.dds.node`, on Windows `Restart-Service DdsNode -Force`
+4. TCP port 4001 must be open on the machine that is named there. On Windows add the firewall rules, see [Installation](#installation)
+5. Verify with `dds status`: "Connected peers" should be 1 or more and equal to "Admitted peers"
 
 ### Users not syncing between nodes
 
 After enrollment on one node, `UserAuthAttestation` tokens propagate via gossip. Allow up to 60 seconds for anti-entropy sync.
 
 1. Check both nodes see each other: `connected_peers ≥ 1` on both
-2. Check the enrollment succeeded: `curl http://127.0.0.1:5551/v1/enrolled-users` on the enrolling node
+2. Check the enrollment succeeded: `dds cp enrolled-users` on the enrolling node
 3. Wait 60 seconds, then check the other node
+
+To check that a node is in sync: `sudo dds-verify-replication` on macOS and Linux, or DDS Console → View status → **Check replication** on Windows. All three end with *Replication: OK* (exit code 0) or *Replication: PROBLEM (see above)* (exit code 1). *Replication: OK, but no other machine is connected right now* means that nothing could be compared.
 
 **Mesh + admission succeed but nothing replicates (encrypted-gossip / `enc-v3`).** The most common cause once `enc-v3` is on (the default) is a missing admission-cert KEM pubkey: the nodes connect and admit each other, but every encrypted payload is silently dropped because peers can't deliver epoch keys to a cert that has no `pq_kem_pubkey`. Symptoms: `connected_peers ≥ 1`, admission handshake OK in the logs, but `trust_graph_tokens` never grows on the receiving node; `/v1/replication/confirm` returns empty `confirmed_jtis`; the log may repeat `no cached epoch key for sync responder` or an `err_count=1` sync line.
 
@@ -4323,27 +4736,54 @@ Diagnose and fix (current builds):
 
 ### FIDO2 assertion fails
 
-1. Verify the credential was enrolled: check `/v1/enrolled-users` for the credential ID
+1. Verify that the person is enrolled and approved: `dds cp enrolled-users`
 2. Check the authenticator data and signature are correctly base64-encoded
 3. For P-256 credentials: ensure the public key COSE encoding matches what was sent during attestation
 
+### Damaged records in the store
+
+`dds status` warns, and the node refuses the policy and software lists with 503
+`records_unreadable`, when it cannot read a stored record. The record is damaged,
+or a newer version of DDS wrote it. The policy agents keep everything that is
+applied; their log says "dds-node cannot say yet which policies apply, so nothing
+was changed."
+
+1. Connect the machine to another machine of the domain. The next sync sends the
+   record again and repairs it.
+2. If a newer version wrote it, update DDS on this machine.
+3. Only when there is no other machine: stop DDS and list the records.
+
+   ```bash
+   sudo systemctl stop dds-node
+   sudo dds-node drop-unreadable-records --data-dir /var/lib/dds/node
+   ```
+
+   Without `--yes` nothing is changed. With `--yes` the records are removed for
+   good. If one of them was a policy or a permission to publish, the policies that
+   depend on it are undone on this machine. Then start DDS again.
+
+`nothing_known_yet` means that the node has no data of the domain yet, for example
+right after a join. It goes away when another machine is connected.
+
+If the store itself cannot be opened, the node does not start and says so in its
+log.
+
 ### Policy agent not applying policy
 
-1. Confirm the node is running: `curl http://127.0.0.1:5551/v1/status`
-2. Check there are policies published for this device URN
-3. Verify the agent's device URN matches what policies target
-4. Check agent logs for errors (permissions, missing paths, etc.)
-5. On macOS: agent must run as `root` for most operations
-6. On Windows: Policy Agent service must run as `LocalSystem`
+1. Look at the reason: `sudo dds-status` on macOS and Linux, DDS Console → Service status → **Policies and software on this PC** on Windows
+2. Confirm the node is running: `dds status`
+3. Check which policies this device receives: `dds platform linux policies --device-urn <urn>` (or `macos`, `windows`); `dds platform devices` lists the URNs
+4. On Linux: `AuditOnly` in `/etc/dds/policy-agent.json` must be `false`
+5. Verify the agent's device URN matches what policies target
+6. Check agent logs for errors (permissions, missing paths, etc.)
+7. On macOS: agent must run as `root` for most operations
+8. On Windows: Policy Agent service must run as `LocalSystem`
 
-### Windows: Policy Agent service crash-loops with "PinnedNodePubkeyB64 is not configured"
+### Windows: the policy agent does not start
 
-The `DdsPolicyAgent` service fails to start when `appsettings.json` does not
-contain a value for `DdsPolicyAgent:PinnedNodePubkeyB64`. The service fails
-closed by design (see H-2 in the security review).
+Look in the Application event log, source DdsPolicyAgent. One entry names the setting that is missing or wrong and the command that fixes it (exit code 78). `DeviceUrn is empty` means this PC has not joined a DDS domain yet: run `C:\Program Files\DDS\bin\Enroll-DdsDevice.ps1` as administrator after the join.
 
-**Root cause (pre-3348f44 MSI):** Installers built before the 2026-05-25
-fix started the service with `--contentRoot` pointing at the install root
+**With an MSI from before 2026-05-25:** these installers started the service with `--contentRoot` pointing at the install root
 (`C:\Program Files\DDS\`) instead of the config subdirectory
 (`C:\Program Files\DDS\config\`). The `CA_StampAgentPubkey` custom action
 wrote `appsettings.json` into the `config\` subdirectory, but the service
@@ -4357,8 +4797,8 @@ never found it.
 2. If re-installing is not immediately possible, run the stamp command manually:
 
    ```powershell
-   & "C:\Program Files\DDS\dds-node.exe" stamp-agent-pubkey `
-       --data-dir   "C:\ProgramData\DDS" `
+   & "C:\Program Files\DDS\bin\dds-node.exe" stamp-agent-pubkey `
+       --data-dir   "C:\ProgramData\DDS\node-data" `
        --config-dir "C:\Program Files\DDS\config"
    ```
 

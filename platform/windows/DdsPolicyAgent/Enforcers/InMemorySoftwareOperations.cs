@@ -8,48 +8,84 @@ namespace DDS.PolicyAgent.Enforcers;
 /// </summary>
 public sealed class InMemorySoftwareOperations : ISoftwareOperations
 {
-    private readonly HashSet<string> _installed = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> _downloadedFiles = new();
+    private readonly List<InstalledProduct> _installed = [];
 
     /// <summary>Whether to simulate SHA-256 verification failure.</summary>
     public bool SimulateHashMismatch { get; set; }
 
+    /// <summary>What the next downloads fail with.</summary>
+    public Exception? DownloadError { get; set; }
+
+    /// <summary>What Windows lists after the next install.</summary>
+    public InstalledProduct? InstallsAs { get; set; }
+
+    /// <summary>The installation succeeds, but later than the agent waits.</summary>
+    public bool InstallTimesOut { get; set; }
+
+    public int InstallExitCode { get; set; }
+    public int UninstallExitCode { get; set; }
+
+    /// <summary>Every install and uninstall, for example "exe /quiet".</summary>
+    public List<string> Calls { get; } = [];
+
+    /// <summary>Every download as "address hash".</summary>
+    public List<string> Downloads { get; } = [];
+
     public Task<string> DownloadAndVerifyAsync(
         string sourceUrl, string expectedSha256, CancellationToken ct = default)
     {
+        Downloads.Add($"{sourceUrl} {expectedSha256}");
+        if (DownloadError is not null)
+            throw DownloadError;
         if (SimulateHashMismatch)
             throw new InvalidOperationException(
                 $"SHA-256 mismatch: expected {expectedSha256}, got 0000000000000000");
 
-        var fakePath = Path.Combine(Path.GetTempPath(), $"dds-fake-{Guid.NewGuid():N}.msi");
-        _downloadedFiles[sourceUrl] = fakePath;
-        return Task.FromResult(fakePath);
+        return Task.FromResult(Path.Combine(Path.GetTempPath(), $"dds-fake-{Guid.NewGuid():N}.msi"));
     }
 
     public int InstallMsi(string msiPath, string? extraArgs = null)
-    {
-        _installed.Add(msiPath);
-        return 0;
-    }
-
-    public int UninstallMsi(string productCode)
-    {
-        _installed.Remove(productCode);
-        return 0;
-    }
+        => Install("msi", msiPath, extraArgs, isMsi: true);
 
     public int InstallExe(string exePath, string silentArgs)
+        => Install("exe", exePath, silentArgs, isMsi: false);
+
+    private int Install(string kind, string path, string? args, bool isMsi)
     {
-        _installed.Add(exePath);
-        return 0;
+        Calls.Add($"{kind} {args}".TrimEnd());
+        if (!InstallerExitCode.IsSuccess(InstallExitCode))
+            return InstallExitCode;
+
+        var product = InstallsAs ?? new InstalledProduct(path, path, isMsi);
+        _installed.RemoveAll(p => p.Id == product.Id);
+        _installed.Add(product);
+        if (InstallTimesOut)
+            throw new TimeoutException("still busy");
+        return InstallExitCode;
     }
 
-    public bool IsInstalled(string packageId)
-        => _installed.Contains(packageId);
+    /// <summary>Like msiexec, this only knows product codes.</summary>
+    public int UninstallMsi(string productCode)
+    {
+        Calls.Add($"uninstall {productCode}");
+        if (!InstallerExitCode.IsSuccess(UninstallExitCode))
+            return UninstallExitCode;
+        const int unknownProduct = 1605;
+        return _installed.RemoveAll(p => p.IsMsi && p.Id == productCode) > 0
+            ? UninstallExitCode
+            : unknownProduct;
+    }
+
+    public InstalledProduct? FindProduct(string packageId, string? displayName = null)
+        => InstalledProduct.Find(_installed, packageId, displayName);
+
+    public bool IsInstalled(string packageId) => FindProduct(packageId) is not null;
 
     public string? GetUninstallString(string packageId)
-        => _installed.Contains(packageId) ? $"msiexec /x {packageId}" : null;
+        => FindProduct(packageId) is { } product ? $"msiexec /x {product.Id}" : null;
 
     /// <summary>Mark a package as installed (for test setup).</summary>
-    public void SeedInstalled(string packageId) => _installed.Add(packageId);
+    public void SeedInstalled(string displayName, string? productCode = null, bool isMsi = true)
+        => _installed.Add(new InstalledProduct(
+            productCode ?? Guid.NewGuid().ToString("B"), displayName, isMsi));
 }

@@ -120,6 +120,7 @@ async fn spawn_with_revocations(
         },
         trusted_roots: Vec::new(),
         bootstrap_admin_urn: None,
+        promoted_roots: Vec::new(),
         identity_path: None,
         expiry_scan_interval_secs: 60,
         unanchored_identity_ttl_days: 0,
@@ -296,6 +297,20 @@ async fn revocations_propagate_via_h12_handshake_and_persist_inner() {
     );
     assert!(on_disk.is_revoked("12D3KooWRevokedAlpha"));
     assert!(on_disk.is_revoked("12D3KooWRevokedBeta"));
+
+    // B passes on what it learned: `revoke-admission` says that importing
+    // the file on one machine is enough.
+    drop(a);
+    let (mut c, _cd) = spawn_with_revocations(&dkey, "h12-piggy", None).await;
+    let c_addr = wait_for_listen(&mut c).await;
+    let c_pid = c.peer_id;
+    let b_addr = b.swarm.listeners().next().cloned().unwrap();
+    connect_one_sided(&mut c, c_pid, c_addr, &mut b, b_pid, b_addr);
+    pump_until(&mut b, &mut c, ADMISSION_TIMEOUT, |_, c| {
+        c.admission_revocations().len() == 2
+    })
+    .await;
+    assert_eq!(c.admission_revocations().len(), 2, "C never met A");
 }
 
 /// **Cross-domain rejection**: A foreign domain key signs a

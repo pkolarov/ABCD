@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     DDS Windows AD-Joined E2E Smoke Test (AD-15)
@@ -15,7 +15,7 @@
       4. Lockout prevention — 5 rapid stale retries do not trigger an
          additional failed DC attempt (bridge short-circuits on the
          second try)
-      5. Vault refresh clears the cooldown (DDS_CLEAR_STALE IPC)
+      5. Vault refresh ends the cooldown
 
     Prerequisites
     ─────────────
@@ -328,36 +328,24 @@ trust_loopback_tcp_admin = true
 
     # ── Step 5: Vault refresh clears the cooldown ──────────────────────
 
-    Write-Step 5 "Vault refresh (DDS_CLEAR_STALE IPC) clears the AD-14 cooldown"
+    Write-Step 5 "Vault refresh ends the AD-14 cooldown"
 
-    # The DDS_CLEAR_STALE message (0x0065) is issued by RefreshVaultFlow.cpp
-    # after a successful vault re-wrap. We verify the binary is present and
-    # the IPC constant is in the compiled output (header-level contract).
-    $bridgeHeader = Join-Path $repoRoot "platform\windows\native\DdsBridgeIPC\ipc_messages.h"
-    if (Test-Path $bridgeHeader) {
-        $headerContent = Get-Content $bridgeHeader -Raw
-        if ($headerContent -match "DDS_CLEAR_STALE|0x0065") {
-            Write-Pass "DDS_CLEAR_STALE (0x0065) defined in ipc_messages.h"
-        } else {
-            Write-Fail "DDS_CLEAR_STALE not found in ipc_messages.h"
-        }
+    # The bridge ties the hold to the stored entry (its IV), so a refreshed
+    # password works at once and the tray sends no message. The rule itself is
+    # tested by test_portable.exe / test_components.exe; whether a sign-in works
+    # within the 15 minutes after a refresh needs a person with a key:
+    #   change the password, sign in (refused), refresh in the tray, sign in.
+    $native   = Join-Path $repoRoot "platform\windows\native"
+    $cooldown = Join-Path $native "DdsCommon\StaleCooldown.h"
+    $rules    = Join-Path $native "Tests\test_signin_rules.cpp"
+    if (-not (Test-Path $cooldown) -or -not (Test-Path $rules)) {
+        Write-Fail "StaleCooldown.h or its test was not found under $native"
+    } elseif ((Get-Content $rules -Raw) -match "cooldown_ends_when_the_password_was_refreshed") {
+        Write-Pass "the cooldown is tied to the stored password and has a test"
     } else {
-        Write-Skip "ipc_messages.h not found — build DdsNative.sln first"
+        Write-Fail "no test shows that a refreshed password ends the cooldown"
     }
-
-    # Verify RefreshVaultFlow.h / .cpp are present (AD-13 artefacts).
-    $refreshH   = Join-Path $repoRoot "platform\windows\native\DdsTrayAgent\RefreshVaultFlow.h"
-    $refreshCpp = Join-Path $repoRoot "platform\windows\native\DdsTrayAgent\RefreshVaultFlow.cpp"
-    if ((Test-Path $refreshH) -and (Test-Path $refreshCpp)) {
-        $rfContent = Get-Content $refreshCpp -Raw
-        if ($rfContent -match "DDS_CLEAR_STALE|SendRequestNoReply") {
-            Write-Pass "RefreshVaultFlow sends DDS_CLEAR_STALE on successful refresh (AD-13 + AD-14 integration)"
-        } else {
-            Write-Fail "RefreshVaultFlow.cpp does not appear to send DDS_CLEAR_STALE"
-        }
-    } else {
-        Write-Fail "RefreshVaultFlow.h / .cpp not found (AD-13 not yet implemented?)"
-    }
+    Write-Skip "sign-in within 15 minutes after a refresh: needs a person with a security key"
 
     # ── Summary ────────────────────────────────────────────────────────
 

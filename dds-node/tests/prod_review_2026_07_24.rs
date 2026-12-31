@@ -86,6 +86,7 @@ fn spawn_node_with(
         },
         trusted_roots: Vec::new(),
         bootstrap_admin_urn: None,
+        promoted_roots: Vec::new(),
         identity_path: None,
         expiry_scan_interval_secs: 60,
         unanchored_identity_ttl_days: 0,
@@ -502,6 +503,52 @@ fn m5_expired_admin_vouch_demotes_on_the_swarm_gate() {
         node.trusted_roots_for_tests().contains(&boot.id.to_urn()),
         "the config-anchored bootstrap admin must survive reconcile"
     );
+}
+
+/// The sweep removes an expired vouch whether or not the roots have been
+/// reconciled since it ran out. A promoted admin must not turn into a
+/// configured one that way.
+#[test]
+fn m5_sweep_before_reconcile_still_demotes() {
+    let domain_key = dds_domain::DomainKey::generate("m5-domain-sweep", &mut OsRng);
+    let (mut node, _dir) = spawn_node(&domain_key);
+
+    let boot = Identity::generate("boot-admin", &mut OsRng);
+    let sub = Identity::generate("sub-admin", &mut OsRng);
+    node.seed_trusted_root_for_tests(boot.id.to_urn());
+
+    let short_lived = Token::sign(
+        TokenPayload {
+            iss: boot.id.to_urn(),
+            iss_key: boot.public_key.clone(),
+            jti: "vouch-boot-sub-short".to_string(),
+            sub: sub.id.to_urn(),
+            kind: TokenKind::Vouch,
+            purpose: Some(dds_core::token::purpose::ADMIN.to_string()),
+            vch_iss: Some(sub.id.to_urn()),
+            vch_sum: Some("registration".to_string()),
+            revokes: None,
+            iat: now_epoch() - 60,
+            exp: Some(now_epoch() + 1),
+            body_type: None,
+            body_cbor: None,
+        },
+        &boot.signing_key,
+    )
+    .unwrap();
+    node.trust_graph
+        .write()
+        .unwrap()
+        .add_token(short_lived)
+        .unwrap();
+    node.reconcile_roots_by_expiry_for_tests();
+    assert!(node.trusted_roots_for_tests().contains(&sub.id.to_urn()));
+
+    std::thread::sleep(Duration::from_millis(2100));
+    assert_eq!(node.expire_and_retire_for_tests(), 1);
+    node.reconcile_roots_by_expiry_for_tests();
+
+    assert!(!node.trusted_roots_for_tests().contains(&sub.id.to_urn()));
 }
 
 /// **M-5** — a *live* `dds:admin` vouch must keep its subject promoted,

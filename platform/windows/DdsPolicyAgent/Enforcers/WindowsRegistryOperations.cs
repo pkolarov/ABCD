@@ -20,13 +20,15 @@ public sealed class WindowsRegistryOperations : IRegistryOperations
     public object? GetValue(string hive, string subKey, string? valueName)
     {
         using var key = OpenBaseKey(hive).OpenSubKey(subKey);
-        return key?.GetValue(valueName);
+        // As stored: expanded, "%SystemRoot%\x" would never equal the text in
+        // the policy.
+        return key?.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
     }
 
     public void SetValue(string hive, string subKey, string? valueName, object value, RegValueKind kind)
     {
         using var key = OpenBaseKey(hive).CreateSubKey(subKey, writable: true);
-        key.SetValue(valueName, value, ToRegistryValueKind(kind));
+        key.SetValue(valueName, RegistryEnforcer.ToRegistryObject(value), ToRegistryValueKind(kind));
     }
 
     public void DeleteValue(string hive, string subKey, string valueName)
@@ -37,14 +39,13 @@ public sealed class WindowsRegistryOperations : IRegistryOperations
 
     public void DeleteKey(string hive, string subKey)
     {
-        // Non-recursive: throws if subkeys exist. The enforcer
-        // should refuse delete-key when the key has children.
+        // Non-recursive: a key with subkeys stays, and the enforcer reports it.
         var parent = Path.GetDirectoryName(subKey.Replace('\\', '/'))?.Replace('/', '\\') ?? "";
         var leaf = Path.GetFileName(subKey.Replace('\\', '/'));
         using var key = OpenBaseKey(hive).OpenSubKey(parent, writable: true);
         if (key is null) return;
         try { key.DeleteSubKey(leaf, throwOnMissingSubKey: false); }
-        catch (InvalidOperationException) { /* has subkeys — refuse silently */ }
+        catch (InvalidOperationException) { /* has subkeys */ }
     }
 
     public bool KeyExists(string hive, string subKey)

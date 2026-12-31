@@ -179,6 +179,49 @@ public class B6SoftwareStagingTests : IDisposable
             try { File.Delete(staged); } catch { /* best-effort */ }
         }
     }
+
+    /// <summary>
+    /// The installer turns this into "did not answer in time" and tries
+    /// again on the next poll; before, the agent waited forever.
+    /// </summary>
+    [Fact]
+    public async Task Download_that_stops_halfway_does_not_block_the_agent()
+    {
+        var ops = new WindowsSoftwareOperations(
+            new HttpClient(new StalledHandler()), WindowsSoftwareOperations.DefaultMaxPackageBytes, _tempCache)
+        {
+            DownloadIdleTimeout = TimeSpan.FromMilliseconds(200),
+        };
+
+        var download = ops.DownloadAndVerifyAsync("https://packages.example.com/editor.msi", new string('0', 64));
+
+        Assert.Same(download, await Task.WhenAny(download, Task.Delay(TimeSpan.FromSeconds(20))));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => download);
+        Assert.Empty(Directory.GetFiles(_tempCache));
+    }
+}
+
+/// <summary>
+/// A server that sends the headers and then nothing more, without
+/// closing the connection.
+/// </summary>
+internal sealed class StalledHandler : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+        => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new StalledStream()),
+        });
+
+    private sealed class StalledStream : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+    }
 }
 
 /// <summary>

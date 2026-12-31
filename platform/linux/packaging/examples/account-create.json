@@ -3,7 +3,7 @@
   "display_name": "Engineering workstation local accounts",
   "version": 1,
   "scope": {
-    "device_tags": ["linux-eng"],
+    "device_tags": ["auto-provisioned"],
     "org_units": [],
     "identity_urns": []
   },

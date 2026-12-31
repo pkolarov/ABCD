@@ -220,6 +220,9 @@ struct IPC_REQ_DDS_START_AUTH
 struct IPC_REQ_DDS_LIST_USERS
 {
     WCHAR device_urn[IPC_MAX_URN_LEN];       // DDS device URN to query
+    // Largest reply the caller can read, frame header included. Callers built
+    // before this field send only the URN and read at most BUFFER_SIZE bytes.
+    UINT32 max_response_bytes;
 };
 
 // ============================================================================
@@ -331,7 +334,15 @@ struct IPC_RESP_DDS_AUTH_COMPLETE
     char     session_token[IPC_MAX_SESSION_TOKEN_LEN]; // DDS session/access token (UTF-8)
     WCHAR    subject_urn[IPC_MAX_URN_LEN];   // DDS subject URN of authenticated user
     UINT64   expires_at;                             // Token expiry (Unix epoch seconds, UTC)
+    // The key that was used (base64url). It can differ from the tile's key, and
+    // a refused password must hold back only this one. Added at the end: older
+    // bridges send the struct without it, see DDS_AUTH_COMPLETE_MIN_SIZE.
+    WCHAR    credential_id[IPC_MAX_CREDENTIAL_ID_LEN];
 };
+
+// Size of IPC_RESP_DDS_AUTH_COMPLETE before credential_id was added.
+constexpr DWORD DDS_AUTH_COMPLETE_MIN_SIZE =
+    sizeof(IPC_RESP_DDS_AUTH_COMPLETE) - IPC_MAX_CREDENTIAL_ID_LEN * sizeof(WCHAR);
 
 // DDS_AUTH_ERROR (0x806F)
 struct IPC_RESP_DDS_AUTH_ERROR
@@ -366,3 +377,7 @@ struct IPC_RESP_DDS_USER_LIST
 };
 
 #pragma pack(pop)
+
+static_assert(sizeof(IPC_MESSAGE_HEADER) + sizeof(IPC_RESP_DDS_USER_LIST) +
+                  IPC_MAX_USERS * sizeof(IPC_DDS_USER_ENTRY) <= IPC_PIPE::RESPONSE_BUFFER_SIZE,
+              "a full user list must fit into one reply");

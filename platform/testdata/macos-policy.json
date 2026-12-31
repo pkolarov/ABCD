@@ -1,0 +1,137 @@
+{
+  "display_name": "Every macOS setting",
+  "enforcement": "Enforce",
+  "macos": {
+    "launchd": [
+      {
+        "action": "Load",
+        "enabled": true,
+        "label": "com.example.agent",
+        "plist_path": "/Library/LaunchDaemons/com.example.agent.plist"
+      },
+      {
+        "action": "Unload",
+        "enabled": true,
+        "label": "com.example.agent",
+        "plist_path": "/Library/LaunchDaemons/com.example.agent.plist"
+      },
+      {
+        "action": "Kickstart",
+        "enabled": true,
+        "label": "com.example.agent",
+        "plist_path": "/Library/LaunchDaemons/com.example.agent.plist"
+      },
+      {
+        "action": "Configure",
+        "enabled": true,
+        "label": "com.example.agent",
+        "plist_path": "/Library/LaunchDaemons/com.example.agent.plist"
+      }
+    ],
+    "local_accounts": [
+      {
+        "action": "Create",
+        "admin": false,
+        "full_name": "Alice Example",
+        "groups": [
+          "staff",
+          "com.apple.access_ssh"
+        ],
+        "hidden": false,
+        "shell": "/bin/zsh",
+        "username": "alice"
+      },
+      {
+        "action": "Delete",
+        "username": "bob"
+      },
+      {
+        "action": "Disable",
+        "username": "carol"
+      },
+      {
+        "action": "Enable",
+        "username": "dave"
+      },
+      {
+        "action": "Modify",
+        "username": "erin"
+      }
+    ],
+    "preferences": [
+      {
+        "action": "Set",
+        "domain": "com.apple.screensaver",
+        "key": "idleTime",
+        "scope": "System",
+        "value": 300
+      },
+      {
+        "action": "Delete",
+        "domain": "com.example.app",
+        "key": "Old",
+        "scope": "UserTemplate"
+      }
+    ],
+    "profiles": [
+      {
+        "action": "Install",
+        "display_name": "Example profile",
+        "identifier": "com.example.profile",
+        "mobileconfig_b64": "PHBsaXN0IHZlcnNpb249IjEuMCI+PGRpY3QvPjwvcGxpc3Q+",
+        "payload_sha256": "206f6109713530a3739bd919f35508820f766c9501d6fc36245e7e4ef9671bcb"
+      },
+      {
+        "action": "Remove",
+        "display_name": "Example profile",
+        "identifier": "com.example.profile",
+        "mobileconfig_b64": "PHBsaXN0IHZlcnNpb249IjEuMCI+PGRpY3QvPjwvcGxpc3Q+",
+        "payload_sha256": "206f6109713530a3739bd919f35508820f766c9501d6fc36245e7e4ef9671bcb"
+      }
+    ]
+  },
+  "policy_id": "testdata/macos",
+  "published_at": 1798600000,
+  "scope": {
+    "device_tags": [
+      "lab",
+      "joined-node"
+    ],
+    "identity_urns": [
+      "urn:vouchsafe:pc-1.examplehash"
+    ],
+    "org_units": [
+      "engineering"
+    ]
+  },
+  "settings": [
+    {
+      "key": "example.bool",
+      "value": {
+        "Bool": true
+      }
+    },
+    {
+      "key": "example.int",
+      "value": {
+        "Int": -5
+      }
+    },
+    {
+      "key": "example.str",
+      "value": {
+        "Str": "text"
+      }
+    },
+    {
+      "key": "example.list",
+      "value": {
+        "List": [
+          "a",
+          "b"
+        ]
+      }
+    }
+  ],
+  "version": 7
+}

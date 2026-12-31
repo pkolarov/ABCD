@@ -117,7 +117,7 @@ public sealed class PasswordPolicyIntegrationTests : IDisposable
         var enforcer = new PasswordPolicyEnforcer(_ops, NullLogger<PasswordPolicyEnforcer>.Instance);
 
         // Set all knobs to known values
-        var json = """{"min_length":10,"max_age_days":60,"history_size":12,"lockout_threshold":8}""";
+        var json = """{"min_length":10,"max_age_days":60,"min_age_days":0,"history_size":12,"lockout_threshold":8}""";
         var directive = JsonDocument.Parse(json).RootElement;
         var result = await enforcer.ApplyAsync(directive, EnforcementMode.Enforce);
 
@@ -126,6 +126,7 @@ public sealed class PasswordPolicyIntegrationTests : IDisposable
         var state = _ops.GetCurrent();
         Assert.Equal(10u, state.MinLength);
         Assert.Equal(60u, state.MaxAgeDays);
+        Assert.Equal(0u, state.MinAgeDays);
         Assert.Equal(12u, state.HistorySize);
         Assert.Equal(8u, state.LockoutThreshold);
     }

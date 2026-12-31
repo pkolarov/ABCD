@@ -5,7 +5,7 @@ namespace DDS.PolicyAgent.Enforcers;
 /// <summary>
 /// In-memory implementation of <see cref="IRegistryOperations"/>
 /// for testing and non-Windows dev hosts. Stores values in a
-/// dictionary keyed by <c>"hive\subkey\valueName"</c>.
+/// dictionary keyed by hive, subkey and value name.
 ///
 /// Thread-safe: all mutations go through a lock. Not persistent
 /// across process restarts (by design — it's a test double).
@@ -46,15 +46,14 @@ public sealed class InMemoryRegistryOperations : IRegistryOperations
     {
         lock (_lock)
         {
+            // As the real registry: a key with subkeys is not deleted.
+            if (GetSubKeyNames(hive, subKey).Count > 0)
+                return;
             var keyPath = MakeKeyPath(hive, subKey);
             _keys.Remove(keyPath);
             // Remove all values under this key
-            var prefix = keyPath + @"\";
-            var toRemove = _store.Keys.Where(k =>
-                k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                || k.Equals(keyPath, StringComparison.OrdinalIgnoreCase)).ToList();
-            foreach (var k in toRemove)
-                _store.Remove(k);
+            foreach (var name in GetValueNames(hive, subKey))
+                _store.Remove(MakePath(hive, subKey, name));
         }
     }
 
@@ -70,8 +69,7 @@ public sealed class InMemoryRegistryOperations : IRegistryOperations
     {
         lock (_lock)
         {
-            var keyPath = MakeKeyPath(hive, subKey);
-            var prefix = keyPath + @"\";
+            var prefix = MakeKeyPath(hive, subKey) + Separator;
             return _store.Keys
                 .Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 .Select(k => k[prefix.Length..])
@@ -105,6 +103,9 @@ public sealed class InMemoryRegistryOperations : IRegistryOperations
     private static string MakeKeyPath(string hive, string subKey)
         => $@"{hive}\{subKey}";
 
+    // Not a backslash: a value name may contain one, a key name may not.
+    private const char Separator = '\0';
+
     private static string MakePath(string hive, string subKey, string? valueName)
-        => $@"{hive}\{subKey}\{valueName ?? "(Default)"}";
+        => $"{MakeKeyPath(hive, subKey)}{Separator}{(string.IsNullOrEmpty(valueName) ? "(Default)" : valueName)}";
 }

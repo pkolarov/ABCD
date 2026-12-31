@@ -1,211 +1,47 @@
 // RefreshVaultFlow.cpp
 // Vault refresh: GetAssertion (hmac-secret) -> re-encrypt password -> save
-// vault -> clear stale-vault cooldown on the Auth Bridge.
+// vault.
 //
 // Spec: docs/windows-ad-coexistence-spec.md §6.2
 //
 // No new FIDO2 credential is created. The existing credential_id and salt
 // from the vault entry are reused so the vault file format is unchanged.
+//
+// The bridge's stale-password cooldown needs no message from here: it is tied
+// to the stored password that failed, so it ends as soon as a new one is saved.
+// (The bridge's pipe admits only SYSTEM, H-5, so the DDS_CLEAR_STALE this flow
+// used to send never arrived.)
 
 #include "RefreshVaultFlow.h"
-#include "WebAuthnHelper.h"
-#include "CredentialVault.h"
-#include "Configuration.h"
 #include "FileLog.h"
+#include "PasswordPrompt.h"
+#include "TrayCommon.h"
+#include "WebAuthnHelper.h"
 
-// JoinState + IPC live under the DdsAuthBridge include path wired by vcxproj.
+// JoinState lives under the DdsAuthBridge include path wired by vcxproj.
 #include "JoinState.h"
-#include "ipc_pipe_client.h"
-#include "ipc_messages.h"
 
 #include <windows.h>
-#include <sddl.h>       // ConvertSidToStringSidW
 #include <string>
 #include <vector>
 
-// ---------------------------------------------------------------------------
-// Password prompt (title differs from EnrollmentFlow to distinguish context)
-// ---------------------------------------------------------------------------
+static const wchar_t* const kTitle = L"DDS - Refresh Stored Password";
 
-static bool PromptForCurrentPassword(HWND hwnd, std::wstring& outPassword)
+static bool Fail(HWND hwnd, const std::wstring& text)
 {
-    struct PasswordDlgParam
-    {
-        std::wstring password;
-        bool         ok = false;
-    } param;
-
-    struct Helper
-    {
-        static INT_PTR CALLBACK DlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
-        {
-            switch (msg)
-            {
-            case WM_INITDIALOG:
-            {
-                SetWindowLongPtrW(hDlg, GWLP_USERDATA, lParam);
-                SetWindowTextW(hDlg, L"DDS — Refresh Stored Password");
-
-                CreateWindowW(L"STATIC",
-                    L"Enter your current Windows password to update the stored credential:",
-                    WS_CHILD | WS_VISIBLE, 10, 10, 340, 30, hDlg, NULL, NULL, NULL);
-
-                HWND hEdit = CreateWindowExW(0, L"EDIT", L"",
-                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP |
-                    ES_PASSWORD | ES_AUTOHSCROLL,
-                    10, 45, 340, 24, hDlg, (HMENU)101, NULL, NULL);
-                SendMessageW(hEdit, EM_SETLIMITTEXT, 256, 0);
-
-                CreateWindowW(L"BUTTON", L"OK",
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                    200, 80, 70, 28, hDlg, (HMENU)IDOK, NULL, NULL);
-                CreateWindowW(L"BUTTON", L"Cancel",
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                    280, 80, 70, 28, hDlg, (HMENU)IDCANCEL, NULL, NULL);
-
-                SetFocus(hEdit);
-                return FALSE;
-            }
-            case WM_COMMAND:
-                if (LOWORD(wParam) == IDOK)
-                {
-                    auto* p = reinterpret_cast<PasswordDlgParam*>(
-                        GetWindowLongPtrW(hDlg, GWLP_USERDATA));
-                    WCHAR buf[260] = {};
-                    GetDlgItemTextW(hDlg, 101, buf, ARRAYSIZE(buf));
-                    p->password = buf;
-                    SecureZeroMemory(buf, sizeof(buf));
-                    p->ok = true;
-                    EndDialog(hDlg, IDOK);
-                    return TRUE;
-                }
-                else if (LOWORD(wParam) == IDCANCEL)
-                {
-                    EndDialog(hDlg, IDCANCEL);
-                    return TRUE;
-                }
-                break;
-            case WM_CLOSE:
-                EndDialog(hDlg, IDCANCEL);
-                return TRUE;
-            }
-            return FALSE;
-        }
-    };
-
-#pragma pack(push, 4)
-    struct
-    {
-        DLGTEMPLATE tmpl;
-        WORD menu;
-        WORD cls;
-        WORD title;
-    } dlg = {};
-#pragma pack(pop)
-
-    dlg.tmpl.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER;
-    dlg.tmpl.cx = 240;
-    dlg.tmpl.cy = 80;
-
-    INT_PTR ret = DialogBoxIndirectParamW(
-        GetModuleHandle(NULL),
-        &dlg.tmpl,
-        hwnd,
-        Helper::DlgProc,
-        reinterpret_cast<LPARAM>(&param));
-
-    if (ret == IDOK && param.ok && !param.password.empty())
-    {
-        outPassword = std::move(param.password);
-        return true;
-    }
+    FileLog::Writef("RefreshVaultFlow: %ls\n", text.c_str());
+    ShowTrayMessage(hwnd, kTitle, text, MB_OK | MB_ICONERROR);
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// Fire-and-forget DDS_CLEAR_STALE to the Auth Bridge pipe
-// Clears the per-credential stale-vault cooldown so the next DDS sign-in
-// attempt proceeds without the bridge returning STALE_VAULT_PASSWORD.
-// Failure is best-effort; the bridge's cooldown naturally expires anyway.
-// ---------------------------------------------------------------------------
-
-static void SendClearStale(const std::vector<uint8_t>& credentialId)
+static void Wipe(std::wstring& s)
 {
-    // Base64url-encode the credential ID to match the bridge's cooldown key.
-    static const char kTable[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string b64;
-    b64.reserve((credentialId.size() * 4 + 2) / 3);
-    for (size_t i = 0; i < credentialId.size(); i += 3)
-    {
-        uint32_t n = static_cast<uint32_t>(credentialId[i]) << 16;
-        if (i + 1 < credentialId.size()) n |= static_cast<uint32_t>(credentialId[i + 1]) << 8;
-        if (i + 2 < credentialId.size()) n |= static_cast<uint32_t>(credentialId[i + 2]);
-        b64.push_back(kTable[(n >> 18) & 0x3F]);
-        b64.push_back(kTable[(n >> 12) & 0x3F]);
-        if (i + 1 < credentialId.size()) b64.push_back(kTable[(n >> 6) & 0x3F]);
-        if (i + 2 < credentialId.size()) b64.push_back(kTable[n & 0x3F]);
-    }
-    for (auto& c : b64)
-    {
-        if (c == '+') c = '-';
-        else if (c == '/') c = '_';
-    }
-
-    IPC_REQ_DDS_CLEAR_STALE req = {};
-    MultiByteToWideChar(CP_UTF8, 0, b64.c_str(), -1,
-                        req.credential_id, IPC_MAX_CREDENTIAL_ID_LEN);
-
-    CIpcPipeClient pipe;
-    if (!pipe.Connect(2000))
-    {
-        FileLog::Write("RefreshVaultFlow: pipe connect failed; cooldown not cleared (best-effort)\n");
-        return;
-    }
-
-    pipe.SendRequestNoReply(
-        IPC_MSG::DDS_CLEAR_STALE,
-        reinterpret_cast<const BYTE*>(&req),
-        static_cast<DWORD>(sizeof(req)));
-
-    FileLog::Write("RefreshVaultFlow: DDS_CLEAR_STALE sent\n");
+    if (!s.empty())
+        SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
+    s.clear();
 }
 
-// ---------------------------------------------------------------------------
-// Get current user SID as a wide string
-// ---------------------------------------------------------------------------
-
-static bool GetCurrentUserSid(std::wstring& outSid)
-{
-    HANDLE hToken = NULL;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken))
-        return false;
-
-    DWORD tokenInfoLen = 0;
-    GetTokenInformation(hToken, TokenUser, NULL, 0, &tokenInfoLen);
-    std::vector<BYTE> buf(tokenInfoLen);
-    if (!GetTokenInformation(hToken, TokenUser, buf.data(), tokenInfoLen, &tokenInfoLen))
-    {
-        CloseHandle(hToken);
-        return false;
-    }
-    CloseHandle(hToken);
-
-    TOKEN_USER* pUser = reinterpret_cast<TOKEN_USER*>(buf.data());
-    LPWSTR pSidStr = NULL;
-    if (!ConvertSidToStringSidW(pUser->User.Sid, &pSidStr))
-        return false;
-
-    outSid = pSidStr;
-    LocalFree(pSidStr);
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// Main flow
-// ---------------------------------------------------------------------------
-
-bool RunRefreshVaultFlow(HWND hwnd)
+bool RunRefreshVaultFlow(HWND hwnd, const std::wstring& userSid)
 {
     FileLog::Write("RefreshVaultFlow: begin\n");
 
@@ -218,156 +54,110 @@ bool RunRefreshVaultFlow(HWND hwnd)
     FileLog::Writef("RefreshVaultFlow: JoinState=%ls\n", dds::JoinStateName(joinState));
 
     if (joinState == dds::JoinState::EntraOnlyJoined)
-    {
-        MessageBoxW(hwnd,
-            L"DDS sign-in is not supported on Entra-joined machines.\n\n"
-            L"Password refresh is unavailable on this host.",
-            L"DDS — Refresh Not Available", MB_OK | MB_ICONINFORMATION);
-        return false;
-    }
+        return Fail(hwnd, dds::UserText(dds::UserMsg::UnsupportedHost));
 
     // -----------------------------------------------------------------------
-    // Look up vault entry for the current SID
+    // Look up the person's keys
     // -----------------------------------------------------------------------
-    std::wstring userSid;
-    if (!GetCurrentUserSid(userSid))
-    {
-        MessageBoxW(hwnd,
-            L"Failed to determine current user identity.\n\n"
-            L"Cannot locate vault entry without a valid SID.",
-            L"DDS — Refresh Error", MB_OK | MB_ICONERROR);
-        return false;
-    }
-    FileLog::Writef("RefreshVaultFlow: SID=%ls\n", userSid.c_str());
+    UserAccount account;
+    if (!ResolveUserAccount(userSid, account))
+        return Fail(hwnd, dds::UserText(dds::UserMsg::RequestFailed));
+    FileLog::Writef("RefreshVaultFlow: SID=%ls\n", account.sid.c_str());
 
     CCredentialVault vault;
-    vault.Load();
+    if (!vault.Load())
+        return Fail(hwnd, dds::UserText(dds::UserMsg::SignInDataUnreadable));
 
-    auto entries = vault.FindByUserSid(userSid);
-
+    const std::vector<VaultEntry> entries = vault.FindByUserSid(account.sid);
     if (entries.empty())
     {
-        if (joinState == dds::JoinState::Unknown)
-        {
-            // Unknown with no vault entry: block (spec §6.2)
-            MessageBoxW(hwnd,
-                L"DDS could not classify this machine's domain state.\n\n"
-                L"Password refresh is unavailable until the DDS services can classify the host.\n"
-                L"Please try again after ensuring the DDS node is running.",
-                L"DDS — Refresh Not Available", MB_OK | MB_ICONINFORMATION);
-        }
-        else
-        {
-            MessageBoxW(hwnd,
-                L"No DDS credential found for the current user.\n\n"
-                L"Use \"Enroll FIDO2 Key\" to enroll before refreshing.",
-                L"DDS — Refresh Error", MB_OK | MB_ICONINFORMATION);
-        }
-        return false;
+        // Unknown with no vault entry: block (spec §6.2)
+        return Fail(hwnd, dds::UserText(joinState == dds::JoinState::Unknown
+                                            ? dds::UserMsg::HostStateUnknown
+                                            : dds::UserMsg::NoKeyForRefresh));
     }
-
-    // Use the first (most recent) vault entry for this SID.
-    const VaultEntry& existing = *entries[0];
 
     CDdsConfiguration config;
     config.Load();
     std::string rpId = config.RpId();
 
     // -----------------------------------------------------------------------
-    // Prompt for current Windows password
+    // Ask for the current Windows password
     // -----------------------------------------------------------------------
     std::wstring newPassword;
-    if (!PromptForCurrentPassword(hwnd, newPassword))
+    if (!PromptForWindowsPassword(hwnd, kTitle, account, newPassword))
     {
-        FileLog::Write("RefreshVaultFlow: user cancelled password prompt\n");
+        FileLog::Write("RefreshVaultFlow: no password entered\n");
         return false;
     }
 
     // -----------------------------------------------------------------------
     // GetAssertion with hmac-secret using existing credential_id + salt
-    // No MakeCredential — spec §6.2 step 3
+    // No MakeCredential — spec §6.2 step 3. All of the person's keys are
+    // offered, so whichever one they hold works.
     // -----------------------------------------------------------------------
-    MessageBoxW(hwnd,
-        L"Touch your security key to authenticate.",
-        L"DDS — Refresh", MB_OK | MB_ICONINFORMATION);
-
-    auto assertResult = CWebAuthnHelper::GetAssertionHmacSecret(
-        hwnd, rpId, existing.credentialId, existing.salt);
-
-    if (!assertResult.success || assertResult.hmacSecretOutput.size() != 32)
+    if (ShowTrayMessage(hwnd, kTitle,
+            L"Choose OK, follow the Windows prompt, and touch your security key when it blinks.",
+            MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
     {
-        FileLog::Writef("RefreshVaultFlow: GetAssertion failed: %s\n",
-                        assertResult.errorMessage.c_str());
-        wchar_t msg[512];
-        swprintf_s(msg,
-            L"FIDO2 authentication failed:\n%hs\n\n"
-            L"Password was not updated.",
-            assertResult.errorMessage.c_str());
-        MessageBoxW(hwnd, msg, L"DDS — Refresh Error", MB_OK | MB_ICONERROR);
-        SecureZeroMemory(newPassword.data(), newPassword.size() * sizeof(wchar_t));
+        Wipe(newPassword);
         return false;
     }
+
+    std::vector<HmacCredential>       offered;
+    std::vector<std::vector<uint8_t>> credentialIds;
+    for (const auto& e : entries)
+    {
+        offered.push_back({ e.credentialId, e.salt });
+        credentialIds.push_back(e.credentialId);
+    }
+
+    auto assertResult = CWebAuthnHelper::GetAssertionHmacSecret(hwnd, rpId, offered);
+    if (!assertResult.success)
+    {
+        Wipe(newPassword);
+        if (assertResult.outcome == dds::WebAuthnOutcome::Cancelled)
+        {
+            FileLog::Write("RefreshVaultFlow: cancelled at the security key prompt\n");
+            return false;
+        }
+        return Fail(hwnd, dds::WidenUtf8(assertResult.errorMessage) +
+                          L"\n\nYour stored password was not changed.");
+    }
+
+    const dds::RefreshTargets target =
+        dds::SelectRefreshTargets(credentialIds, assertResult.credentialId);
 
     // -----------------------------------------------------------------------
     // Re-encrypt new password under the hmac-secret derived key — spec §6.2 step 4
     // -----------------------------------------------------------------------
-    VaultEntry updated = existing; // copy identity fields, credentialId, salt, rpId
-
-    if (!CCredentialVault::EncryptPassword(
+    VaultEntry updated;
+    bool sealed = false;
+    if (target.found)
+    {
+        updated = entries[target.index]; // identity fields, credentialId, salt, rpId
+        sealed = CCredentialVault::EncryptPassword(
             assertResult.hmacSecretOutput.data(),
             assertResult.hmacSecretOutput.size(),
             newPassword.c_str(),
-            updated))
-    {
-        FileLog::Write("RefreshVaultFlow: EncryptPassword failed\n");
-        MessageBoxW(hwnd,
-            L"Failed to encrypt the new password.\n\nPassword was not updated.",
-            L"DDS — Refresh Error", MB_OK | MB_ICONERROR);
-        SecureZeroMemory(newPassword.data(), newPassword.size() * sizeof(wchar_t));
-        SecureZeroMemory(assertResult.hmacSecretOutput.data(), 32);
-        return false;
+            updated);
     }
-
-    SecureZeroMemory(newPassword.data(), newPassword.size() * sizeof(wchar_t));
-    SecureZeroMemory(assertResult.hmacSecretOutput.data(), 32);
+    Wipe(newPassword);
+    SecureZeroMemory(assertResult.hmacSecretOutput.data(), assertResult.hmacSecretOutput.size());
+    if (!target.found)
+        return Fail(hwnd, dds::UserText(dds::UserMsg::KeyNotRegistered));
+    if (!sealed)
+        return Fail(hwnd, dds::UserText(dds::UserMsg::RequestFailed));
 
     // -----------------------------------------------------------------------
     // Save updated vault entry — spec §6.2 step 5
-    // EnrollUser replaces any existing entry for the same SID.
+    // EnrollUser replaces the entry of this key. The file is read again first:
+    // another DDS program may have changed it while the person was typing.
     // -----------------------------------------------------------------------
-    if (!vault.EnrollUser(updated))
-    {
-        FileLog::Write("RefreshVaultFlow: vault EnrollUser failed\n");
-        MessageBoxW(hwnd,
-            L"Failed to save updated credential to vault.",
-            L"DDS — Refresh Error", MB_OK | MB_ICONERROR);
-        return false;
-    }
-    if (!vault.Save())
-    {
-        FileLog::Write("RefreshVaultFlow: vault Save failed\n");
-        MessageBoxW(hwnd,
-            L"Failed to write vault file to disk.",
-            L"DDS — Refresh Error", MB_OK | MB_ICONERROR);
-        return false;
-    }
+    if (!vault.Load() || !vault.EnrollUser(updated))
+        return Fail(hwnd, dds::UserText(dds::UserMsg::SignInDataNotSaved));
 
-    FileLog::Write("RefreshVaultFlow: vault saved OK\n");
-
-    // -----------------------------------------------------------------------
-    // Clear stale-vault cooldown on the Auth Bridge — spec §6.2 step 5
-    // Fire-and-forget; failure does not make the refresh a failure.
-    // -----------------------------------------------------------------------
-    SendClearStale(updated.credentialId);
-
-    // -----------------------------------------------------------------------
-    // Success
-    // -----------------------------------------------------------------------
-    MessageBoxW(hwnd,
-        L"Password updated successfully.\n\n"
-        L"Your next DDS sign-in will use the new password.",
-        L"DDS — Refresh Complete", MB_OK | MB_ICONINFORMATION);
-
-    FileLog::Write("RefreshVaultFlow: complete\n");
+    FileLog::Writef("RefreshVaultFlow: vault saved OK, %zu other key(s)\n", target.others);
+    ShowTrayMessage(hwnd, kTitle, dds::RefreshDoneText(target.others), MB_OK | MB_ICONINFORMATION);
     return true;
 }

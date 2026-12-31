@@ -1,174 +1,178 @@
 //! HTTP client for the `dds-node` endpoints this tool drives.
 //!
 //! Two transports, matching `dds-node`'s `network.api_addr` config:
-//! `http://host:port` (plain reqwest) and `unix:/path/to/dds.sock`
-//! (raw HTTP/1 over a `UnixStream`, since reqwest has no UDS connector).
-//! macOS and Linux both default their packaged `dds.toml` to the UDS
-//! transport with `trust_loopback_tcp_admin = false`, so callers on
-//! those platforms MUST pass `--node-url unix:...` — the compiled-in
-//! default below is `http://127.0.0.1:5551` purely for dev/test nodes
-//! that haven't been given a UDS config.
-//!
-//! Mirrors the proven transport pattern in `dds-cli/src/client.rs`
-//! (`uds_request`), trimmed to drop the Windows named-pipe branch —
-//! out of scope here, Windows keeps its own native `DdsEnrollUser.exe`.
+//! `http(s)://host:port` (reqwest) and `unix:/path/to/dds.sock` (HTTP/1
+//! over a `UnixStream`, since reqwest has no connector for that). Windows
+//! keeps its own native `DdsEnrollUser.exe`, so there is no pipe support.
 
 use bytes::Bytes;
-use reqwest::StatusCode;
+use dds_domain::local_node::{HostOs, NodeError, ReachProblem, check_node_url, reach_message};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
-// UDS transport pulls in hyper + tokio's UnixStream — Unix-only. This
-// crate is macOS/Linux-only in practice (Windows keeps its own native
-// DdsEnrollUser.exe), but it's still a workspace member that Windows CI
-// type-checks, so the function must exist with the same signature on
-// every platform — mirrors dds-cli/src/client.rs's identical split.
-#[cfg(unix)]
-use http_body_util::{BodyExt, Full};
-#[cfg(unix)]
-use hyper::client::conn::http1;
-#[cfg(unix)]
-use hyper_util::rt::TokioIo;
-#[cfg(unix)]
-use tokio::net::UnixStream;
+/// Limit for one complete request. A stuck node still accepts connections.
+const TIMEOUT: Duration = Duration::from_secs(15);
 
-pub const DEFAULT_NODE_URL: &str = "http://127.0.0.1:5551";
+/// The node this tool talks to.
+pub struct Node {
+    pub url: String,
+}
 
+#[derive(Debug)]
+pub enum ApiError {
+    /// The node answered with an error.
+    Refused(NodeError),
+    /// No usable answer; the text is complete.
+    Failed(String),
+}
+
+impl From<ApiError> for String {
+    fn from(e: ApiError) -> Self {
+        match e {
+            ApiError::Refused(e) => e.text(HostOs::current()),
+            ApiError::Failed(text) => text,
+        }
+    }
+}
+
+impl Node {
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+        self.read(self.request("GET", path, None).await?)
+    }
+
+    pub async fn post<Req: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        req: &Req,
+    ) -> Result<T, ApiError> {
+        let json = serde_json::to_vec(req).map_err(|e| ApiError::Failed(e.to_string()))?;
+        self.read(self.request("POST", path, Some(json.into())).await?)
+    }
+
+    fn read<T: DeserializeOwned>(&self, (status, body): (u16, Bytes)) -> Result<T, ApiError> {
+        if !(200..300).contains(&status) {
+            return Err(ApiError::Refused(NodeError::parse(status, &body)));
+        }
+        serde_json::from_slice(&body).map_err(|e| {
+            ApiError::Failed(format!(
+                "The answer from the DDS node at {} could not be read. The tool and the node may \
+                 be different versions; update DDS on this machine. ({e})",
+                self.url
+            ))
+        })
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        json: Option<Bytes>,
+    ) -> Result<(u16, Bytes), ApiError> {
+        // L-6: an approval must not travel unencrypted to another computer.
+        check_node_url(&self.url).map_err(ApiError::Failed)?;
+        let exchange = async {
+            match self.url.strip_prefix("unix:") {
+                Some(sock) => uds_request(sock, method, path, json).await,
+                None => tcp_request(&self.url, method, path, json).await,
+            }
+        };
+        tokio::time::timeout(TIMEOUT, exchange)
+            .await
+            .unwrap_or(Err(ReachProblem::TimedOut(TIMEOUT.as_secs())))
+            .map_err(|p| ApiError::Failed(reach_message(&p, &self.url, HostOs::current())))
+    }
+}
+
+async fn tcp_request(
+    base: &str,
+    method: &str,
+    path: &str,
+    json: Option<Bytes>,
+) -> Result<(u16, Bytes), ReachProblem> {
+    let url = format!("{}{path}", base.trim_end_matches('/'));
+    let mut client = reqwest::Client::builder();
+    // Plain http is only for this machine. A proxy from the environment is
+    // often another one, and would get the ceremony unencrypted.
+    if !base.starts_with("https://") {
+        client = client.no_proxy();
+    }
+    let client = client.build().map_err(classify_tcp)?;
+    let mut req = if method == "POST" {
+        client.post(url)
+    } else {
+        client.get(url)
+    };
+    if let Some(body) = json {
+        req = req.header("content-type", "application/json").body(body);
+    }
+    let resp = req.send().await.map_err(classify_tcp)?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.bytes().await.map_err(classify_tcp)?))
+}
+
+/// reqwest hides the reason ("connection refused") in its source chain.
+fn classify_tcp(e: reqwest::Error) -> ReachProblem {
+    let mut deepest = e.to_string();
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+    while let Some(c) = cause {
+        if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            return ReachProblem::from_io(io);
+        }
+        deepest = c.to_string();
+        cause = c.source();
+    }
+    ReachProblem::Other(deepest)
+}
+
+#[cfg(unix)]
 async fn uds_request(
     sock_path: &str,
     method: &str,
     path: &str,
-    body: Bytes,
-    content_type: Option<&str>,
-) -> Result<(StatusCode, Bytes), String> {
-    #[cfg(unix)]
-    {
-        let stream = UnixStream::connect(sock_path)
-            .await
-            .map_err(|e| format!("cannot reach dds-node at unix:{sock_path}: {e}"))?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = http1::handshake::<_, Full<Bytes>>(io)
-            .await
-            .map_err(|e| format!("HTTP handshake over UDS failed: {e}"))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+    json: Option<Bytes>,
+) -> Result<(u16, Bytes), ReachProblem> {
+    use http_body_util::{BodyExt, Full};
+    use hyper::client::conn::http1;
+    use hyper_util::rt::TokioIo;
 
-        let mut req = hyper::Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", "localhost");
-        if let Some(ct) = content_type {
-            req = req.header("content-type", ct);
-        }
-        req = req.header("content-length", body.len().to_string());
-        let req = req
-            .body(Full::new(body))
-            .map_err(|e| format!("build request: {e}"))?;
-
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| format!("cannot reach dds-node at unix:{sock_path}: {e}"))?;
-        let status = StatusCode::from_u16(resp.status().as_u16())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let collected = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| format!("read response body: {e}"))?;
-        Ok((status, collected.to_bytes()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (sock_path, method, path, body, content_type);
-        Err("UDS transport is only supported on Unix platforms".to_string())
-    }
-}
-
-#[derive(Deserialize)]
-struct ErrorEnvelope {
-    error: String,
-}
-
-fn error_message(status: StatusCode, body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
-    let msg = serde_json::from_str::<ErrorEnvelope>(&text)
-        .map(|e| e.error)
-        .unwrap_or_else(|_| text.into_owned());
-    format!("HTTP {status} — {msg}")
-}
-
-async fn get_raw(base: &str, path: &str) -> Result<(StatusCode, Bytes), String> {
-    if let Some(sock) = base.strip_prefix("unix:") {
-        return uds_request(sock, "GET", path, Bytes::new(), None).await;
-    }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("build HTTP client: {e}"))?;
-    let resp = client
-        .get(format!("{base}{path}"))
-        .send()
+    let other = |e: hyper::Error| ReachProblem::Other(e.to_string());
+    let stream = tokio::net::UnixStream::connect(sock_path)
         .await
-        .map_err(|e| format!("cannot reach dds-node at {base}: {e}"))?;
-    let status = resp.status();
-    let bytes = resp
-        .bytes()
+        .map_err(|e| ReachProblem::from_io(&e))?;
+    let (mut sender, conn) = http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream))
         .await
-        .map_err(|e| format!("read response body: {e}"))?;
-    Ok((status, bytes))
+        .map_err(other)?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut req = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost");
+    if json.is_some() {
+        req = req.header("content-type", "application/json");
+    }
+    let req = req
+        .body(Full::new(json.unwrap_or_default()))
+        .map_err(|e| ReachProblem::Other(e.to_string()))?;
+    let resp = sender.send_request(req).await.map_err(other)?;
+    let status = resp.status().as_u16();
+    let body = resp.into_body().collect().await.map_err(other)?;
+    Ok((status, body.to_bytes()))
 }
 
-async fn post_raw(base: &str, path: &str, body_json: &[u8]) -> Result<(StatusCode, Bytes), String> {
-    if let Some(sock) = base.strip_prefix("unix:") {
-        return uds_request(
-            sock,
-            "POST",
-            path,
-            Bytes::copy_from_slice(body_json),
-            Some("application/json"),
-        )
-        .await;
-    }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("build HTTP client: {e}"))?;
-    let resp = client
-        .post(format!("{base}{path}"))
-        .header("content-type", "application/json")
-        .body(body_json.to_vec())
-        .send()
-        .await
-        .map_err(|e| format!("cannot reach dds-node at {base}: {e}"))?;
-    let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("read response body: {e}"))?;
-    Ok((status, bytes))
-}
-
-pub async fn get_json<T: DeserializeOwned>(base: &str, path: &str) -> Result<T, String> {
-    let (status, body) = get_raw(base, path).await?;
-    if !status.is_success() {
-        return Err(error_message(status, &body));
-    }
-    serde_json::from_slice(&body).map_err(|e| format!("invalid JSON response: {e}"))
-}
-
-pub async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
-    base: &str,
-    path: &str,
-    req: &Req,
-) -> Result<Resp, String> {
-    let json = serde_json::to_vec(req).map_err(|e| format!("serialize request: {e}"))?;
-    let (status, body) = post_raw(base, path, &json).await?;
-    if !status.is_success() {
-        return Err(error_message(status, &body));
-    }
-    serde_json::from_slice(&body).map_err(|e| format!("invalid JSON response: {e}"))
+// Windows CI type-checks this crate as a workspace member.
+#[cfg(not(unix))]
+async fn uds_request(
+    _sock_path: &str,
+    _method: &str,
+    _path: &str,
+    _json: Option<Bytes>,
+) -> Result<(u16, Bytes), ReachProblem> {
+    Err(ReachProblem::Other(
+        "unix: addresses work only on macOS and Linux".to_string(),
+    ))
 }
 
 // ---- Wire types — mirror dds-node/src/http.rs byte-for-byte. ----
@@ -199,6 +203,24 @@ pub struct EnrollUserRequest {
     pub client_data_json_b64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub challenge_id: Option<String>,
+    /// Register a key that is registered already.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_duplicate: bool,
+}
+
+/// Whether other machines heard about a change. Part of every answer to one.
+#[derive(Deserialize)]
+pub struct Sharing {
+    /// False when the node could not hand the change to other machines.
+    #[serde(default = "default_true")]
+    pub published: bool,
+    /// Machines connected at that moment; missing on nodes up to 1.8.4.
+    #[serde(default)]
+    pub peers_reached: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Shared response shape for both endpoints above — the server's
@@ -209,8 +231,8 @@ pub struct EnrollmentResponse {
     pub jti: String,
     #[allow(dead_code)]
     pub token_cbor_b64: String,
-    #[serde(default)]
-    pub published: bool,
+    #[serde(flatten)]
+    pub sharing: Sharing,
 }
 
 /// `GET /v1/admin/challenge` response — the server's `ChallengeResponse`.
@@ -242,8 +264,37 @@ pub struct AdminVouchResponse {
     pub subject_urn: String,
     #[allow(dead_code)]
     pub admin_urn: String,
+    #[serde(flatten)]
+    pub sharing: Sharing,
+}
+
+#[derive(Serialize)]
+pub struct AdminRenewRequest {
+    pub credential_id: String,
+    pub challenge_id: String,
+    pub authenticator_data: String,
+    pub client_data_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_data_json_b64: Option<String>,
+    pub signature: String,
+}
+
+#[derive(Deserialize)]
+pub struct ApprovalToRepeat {
+    pub purpose: String,
+    pub approved_by: String,
+    pub ends_at: u64,
+}
+
+#[derive(Deserialize)]
+pub struct AdminRenewResponse {
+    pub admin_urn: String,
+    pub registration_expires_at: u64,
+    pub can_approve_until: u64,
     #[serde(default)]
-    pub published: bool,
+    pub approvals_to_repeat: Vec<ApprovalToRepeat>,
+    #[serde(flatten)]
+    pub sharing: Sharing,
 }
 
 #[derive(Serialize)]
@@ -280,8 +331,13 @@ pub struct AdminRevokeVouchResponse {
     #[allow(dead_code)]
     pub admin_urn: String,
     pub revoked: Vec<RevokedVouchInfo>,
-    pub foreign: Vec<ForeignVouchInfo>,
-    pub demoted_from_trusted_roots: bool,
     #[serde(default)]
-    pub published: bool,
+    pub foreign: Vec<ForeignVouchInfo>,
+    #[serde(default)]
+    pub demoted_from_trusted_roots: bool,
+    /// What is still open, in sentences.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(flatten)]
+    pub sharing: Sharing,
 }

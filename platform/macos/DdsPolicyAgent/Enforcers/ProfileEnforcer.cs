@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using DDS.PolicyAgent.MacOS.Config;
 using DDS.PolicyAgent.MacOS.Runtime;
+using DDS.PolicyAgent.MacOS.State;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -34,14 +35,26 @@ public sealed class HostProfileOperations : IProfileOperations
 {
     private readonly ICommandRunner _runner;
     private readonly AgentConfig _config;
+    private readonly Version _osVersion;
 
     public HostProfileOperations(
         ICommandRunner runner,
-        IOptions<AgentConfig> config)
+        IOptions<AgentConfig> config,
+        Version? osVersion = null)
     {
         _runner = runner;
         _config = config.Value;
+        _osVersion = osVersion ?? Environment.OSVersion.Version;
     }
+
+    // Apple removed `profiles -I` in macOS 11. macOS 11 calls itself
+    // 10.16 to some older programs.
+    private bool CanInstall => _osVersion < new Version(10, 16);
+
+    private static DirectiveRefusedException InstallNotPossible(string displayName)
+        => new($"Profile {displayName} was not installed: macOS no longer allows configuration profiles "
+            + "to be installed from the command line. Use an MDM, or set the same values with the "
+            + "preferences section of this policy.");
 
     public bool IsInstalled(string identifier, string payloadSha256)
     {
@@ -58,6 +71,9 @@ public sealed class HostProfileOperations : IProfileOperations
 
     public void Install(string identifier, string displayName, string payloadSha256, byte[] payloadBytes)
     {
+        if (!CanInstall)
+            throw InstallNotPossible(displayName);
+
         PrivilegeGuard.DemandRoot("configuration profile installation");
         Directory.CreateDirectory(_config.ResolveProfileStateDir());
 
@@ -68,7 +84,14 @@ public sealed class HostProfileOperations : IProfileOperations
         File.WriteAllBytes(payloadPath, payloadBytes);
         try
         {
-            _runner.RunChecked("/usr/bin/profiles", ["-I", "-F", payloadPath, "-f"]);
+            string[] arguments = ["-I", "-F", payloadPath, "-f"];
+            var result = _runner.Run("/usr/bin/profiles", arguments);
+            if ($"{result.StandardOutput}\n{result.StandardError}"
+                .Contains("no longer supports installs", StringComparison.OrdinalIgnoreCase))
+                throw InstallNotPossible(displayName);
+            if (!result.Succeeded)
+                throw new CommandExecutionException(
+                    CommandRunnerExtensions.BuildFailureMessage("/usr/bin/profiles", arguments, result));
         }
         finally
         {
@@ -107,8 +130,10 @@ public sealed class HostProfileOperations : IProfileOperations
 
         try
         {
-            var result = _runner.Run("/usr/bin/profiles", ["-C", "-o", outputPath]);
-            if (!result.Succeeded || !File.Exists(outputPath))
+            // A list that cannot be read is not "not installed": the
+            // clean-up would then forget a profile that is still there.
+            _runner.RunChecked("/usr/bin/profiles", ["-C", "-o", outputPath]);
+            if (!File.Exists(outputPath))
                 return false;
 
             var json = _runner.RunChecked("/usr/bin/plutil", ["-convert", "json", "-o", "-", outputPath]);
@@ -217,32 +242,37 @@ public sealed class ProfileEnforcer : IEnforcer
     public Task<EnforcementOutcome> ApplyAsync(
         JsonElement directive,
         EnforcementMode mode,
+        IManagedInventory inventory,
         CancellationToken ct = default)
     {
         if (directive.ValueKind != JsonValueKind.Array)
             return Task.FromResult(new EnforcementOutcome(EnforcementStatus.Skipped));
 
-        var changes = new List<string>();
-        string? firstError = null;
-        var overallStatus = EnforcementStatus.Ok;
+        var section = new SectionResult();
 
         foreach (var item in directive.EnumerateArray())
         {
             try
             {
-                changes.Add(ApplyOne(item, mode));
+                section.Applied(ApplyOne(item, mode));
+                if (mode == EnforcementMode.Enforce && ExtractManagedKey(item) is { } key)
+                    inventory.AddManagedItem(ManagedCategory.Profiles, key);
+            }
+            catch (DirectiveRefusedException ex)
+            {
+                var desc = DescribeDirective(item);
+                _log.LogWarning("Profile: {Directive} not carried out: {Reason}", desc, ex.Message);
+                section.Refused(desc, ex.Message);
             }
             catch (Exception ex)
             {
                 var desc = DescribeDirective(item);
                 _log.LogError(ex, "Profile enforcer failed on {Directive}", desc);
-                changes.Add($"FAILED: {desc} — {ex.Message}");
-                firstError ??= ex.Message;
-                overallStatus = EnforcementStatus.Failed;
+                section.Failed(desc, ex.Message);
             }
         }
 
-        return Task.FromResult(new EnforcementOutcome(overallStatus, firstError, changes));
+        return Task.FromResult(section.ToOutcome());
     }
 
     private string ApplyOne(JsonElement item, EnforcementMode mode)
@@ -313,7 +343,12 @@ public sealed class ProfileEnforcer : IEnforcer
     /// Remove configuration profiles that were previously managed by DDS
     /// but are no longer present in the current policy.
     /// </summary>
-    public List<string> ReconcileStaleProfiles(IReadOnlySet<string> staleKeys, EnforcementMode mode)
+    /// <param name="failedKeys">
+    /// Receives the profiles that could not be removed; the caller keeps
+    /// them in the inventory so the next poll tries again.
+    /// </param>
+    public List<string> ReconcileStaleProfiles(
+        IReadOnlySet<string> staleKeys, EnforcementMode mode, ICollection<string>? failedKeys = null)
     {
         var changes = new List<string>();
         foreach (var identifier in staleKeys)
@@ -337,6 +372,7 @@ public sealed class ProfileEnforcer : IEnforcer
             {
                 _log.LogError(ex, "Profile reconcile failed for {Identifier}", identifier);
                 changes.Add($"FAILED: Reconcile-Remove profile {identifier} — {ex.Message}");
+                failedKeys?.Add(identifier);
             }
         }
         return changes;

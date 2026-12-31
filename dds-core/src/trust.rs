@@ -182,26 +182,48 @@ impl TrustGraph {
                     }
                 }
             }
-            TokenKind::Burn => {
-                // Burn the issuer's identity
-                self.burned.insert(iss.clone());
-                // Also revoke all vouches issued by this identity. Walk the
-                // issuer index rather than every vouch in the graph: burns
-                // are self-signed and unlimited, so this path must stay
-                // O(k) in the burned identity's own vouch count.
-                let iss_owned = iss.clone();
-                let to_revoke: Vec<String> = self
-                    .vouches_by_issuer
-                    .get(&iss_owned)
-                    .map(|jtis| jtis.iter().cloned().collect())
-                    .unwrap_or_default();
-                for jti in to_revoke {
-                    self.revoked_at.insert(jti.clone(), token.payload.iat);
-                    self.revocations.insert(jti, iss_owned.clone());
-                }
-            }
+            TokenKind::Burn => self.burn_identity(iss.clone(), Some(token.payload.iat)),
         }
         Ok(())
+    }
+
+    /// Burn an identity and revoke every vouch it issued. Walks the issuer
+    /// index rather than every vouch in the graph: burns are self-signed
+    /// and unlimited, so this must stay O(k) in the burned identity's own
+    /// vouch count.
+    fn burn_identity(&mut self, urn: String, at: Option<u64>) {
+        let to_revoke: Vec<String> = self
+            .vouches_by_issuer
+            .get(&urn)
+            .map(|jtis| jtis.iter().cloned().collect())
+            .unwrap_or_default();
+        for jti in to_revoke {
+            if let Some(at) = at {
+                self.revoked_at.insert(jti.clone(), at);
+            }
+            self.revocations.insert(jti, urn.clone());
+        }
+        self.burned.insert(urn);
+    }
+
+    /// Apply the revocations and burns a node wrote down when it accepted
+    /// them. Normally the revocation and burn tokens say the same; when one
+    /// of them can no longer be read, what it took away must stay away.
+    pub fn restore_marks(&mut self, revoked: &BTreeSet<String>, burned: &BTreeSet<String>) {
+        for jti in revoked {
+            if self.revocations.contains_key(jti) {
+                continue;
+            }
+            let target = self.attestations.get(jti).or_else(|| self.vouches.get(jti));
+            if let Some(issuer) = target.map(|t| t.payload.iss.clone()) {
+                self.revocations.insert(jti.clone(), issuer);
+            }
+        }
+        for urn in burned {
+            if !self.burned.contains(urn) {
+                self.burn_identity(urn.clone(), None);
+            }
+        }
     }
 
     /// Check if a JTI has been revoked by an authorized revoker.
@@ -418,6 +440,61 @@ impl TrustGraph {
                 expired: Self::is_expired(t),
             })
             .collect()
+    }
+
+    /// The vouches in [`Self::vouch_summaries_for_subject`] that are, or
+    /// were, real approvals: given by somebody else who had the right to
+    /// give that purpose, also when that person has lost it since. Vouches
+    /// are accepted on their signature alone, so anybody can publish one
+    /// about themselves or others, and revoke it again.
+    pub fn approvals_for_subject(
+        &self,
+        subject_urn: &str,
+        trusted_roots: &BTreeSet<String>,
+    ) -> Vec<VouchSummary> {
+        let mut out = self.vouch_summaries_for_subject(subject_urn);
+        out.retain(|v| {
+            v.issuer != subject_urn
+                && self.once_could_grant(&v.issuer, v.purpose.as_deref(), trusted_roots)
+        });
+        out
+    }
+
+    /// Whether `issuer` has ever had a chain of vouches to a trusted root
+    /// that let it grant `purpose`: the rules of [`Self::has_purpose`]
+    /// without looking at what was revoked or has expired since.
+    fn once_could_grant(
+        &self,
+        issuer: &str,
+        purpose: Option<&str>,
+        trusted_roots: &BTreeSet<String>,
+    ) -> bool {
+        use crate::token::purpose::ADMIN;
+        // `None`: any purpose will do.
+        let needed = purpose.filter(|p| Self::is_privileged_capability(p));
+        let mut seen: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
+        let mut open = alloc::vec![(issuer, needed)];
+        while let Some((urn, needed)) = open.pop() {
+            if trusted_roots.contains(urn) {
+                return true;
+            }
+            if !seen.insert((urn, needed)) {
+                continue;
+            }
+            for v in self.vouches_for_subject(urn) {
+                let given = v.payload.purpose.as_deref();
+                // An admin is a trusted root and may grant everything, but
+                // only another admin can make one.
+                let needed = match needed {
+                    _ if given == Some(ADMIN) => given,
+                    None => None,
+                    Some(p) if given == Some(p) => needed,
+                    Some(_) => continue,
+                };
+                open.push((v.payload.iss.as_str(), needed));
+            }
+        }
+        false
     }
 
     /// Look up an attestation by issuer URN that is **active** —
@@ -658,6 +735,31 @@ impl TrustGraph {
             .collect()
     }
 
+    /// When `subject_urn` stops holding `purpose`: the latest moment at
+    /// which a vouch for it and the attestation that vouch pins are both
+    /// still valid. `None` when the subject does not hold the purpose, or
+    /// holds it without an end. A vouch for oneself does not prolong what
+    /// somebody else granted, except for a trusted root.
+    pub fn purpose_expiry(
+        &self,
+        subject_urn: &str,
+        purpose: &str,
+        trusted_roots: &BTreeSet<String>,
+    ) -> Option<u64> {
+        let end = |t: &Token| t.payload.exp.unwrap_or(u64::MAX);
+        self.vouches_for_subject(subject_urn)
+            .filter(|t| t.payload.purpose.as_deref() == Some(purpose))
+            .filter(|t| t.payload.iss != subject_urn || trusted_roots.contains(subject_urn))
+            .filter(|t| self.vouch_is_effective(t, subject_urn, trusted_roots))
+            .filter_map(|t| {
+                let pinned = t.payload.vch_sum.as_deref();
+                let attestation = self.active_attestation_for_iss(subject_urn, pinned)?;
+                Some(end(t).min(end(attestation)))
+            })
+            .max()
+            .filter(|end| *end != u64::MAX)
+    }
+
     /// **F1 (2026-09-07 security review).** Whether the attestation with
     /// payload hash `attest_hash` is the one an effective vouch for
     /// `subject_urn` pins through `vch_sum`. The FIDO2 session path uses
@@ -875,6 +977,16 @@ impl TrustGraph {
     /// demotes its subject from the trusted roots).
     pub fn vouch_by_jti(&self, jti: &str) -> Option<&Token> {
         self.vouches.get(jti)
+    }
+
+    /// Whether the graph holds an attestation or vouch with exactly this
+    /// content. `false` when another token took its JTI.
+    pub fn holds_token(&self, token: &Token) -> bool {
+        let jti = &token.payload.jti;
+        self.attestations
+            .get(jti)
+            .or_else(|| self.vouches.get(jti))
+            .is_some_and(|held| held.payload == token.payload)
     }
 
     // ---- identity-level queries (single-node review 2026-10-13, R1) ----
@@ -1151,6 +1263,47 @@ mod tests {
     /// subject with its issuer and revocation status — the input the
     /// offboarding wizard uses to split "vouches I can revoke" (issuer
     /// == me) from "vouches another admin must revoke".
+    /// The rules of `has_purpose`, but for approvals of the past.
+    #[test]
+    fn approvals_leave_out_vouches_of_people_without_the_right() {
+        use crate::token::purpose::{ADMIN, POLICY_PUBLISHER_LINUX as PUBLISH};
+        let [root, admin, member, stranger, user] = ["root", "admin", "member", "stranger", "user"]
+            .map(|n| Identity::generate(n, &mut OsRng));
+        let roots = BTreeSet::from([root.id.to_urn()]);
+        let mut g = TrustGraph::new();
+        let attests = [&admin, &member, &stranger, &user].map(|i| {
+            let t = make_attest(i);
+            g.add_token(t.clone()).unwrap();
+            t
+        });
+        for (by, to, attest, purpose, jti) in [
+            (&root, &admin, &attests[0], ADMIN, "admin"),
+            (&admin, &member, &attests[1], "dds:session", "member"),
+            // Real ones.
+            (&root, &user, &attests[3], "dds:session", "by-root"),
+            (&admin, &user, &attests[3], PUBLISH, "by-admin"),
+            (&member, &user, &attests[3], "dds:session", "by-member"),
+            // A member may not give this, a stranger and oneself nothing.
+            (&member, &user, &attests[3], PUBLISH, "no-right"),
+            (&member, &stranger, &attests[2], ADMIN, "no-admin"),
+            (&stranger, &user, &attests[3], PUBLISH, "by-stranger"),
+            (&user, &user, &attests[3], "dds:session", "own"),
+        ] {
+            g.add_token(make_vouch(by, to, attest, purpose, jti))
+                .unwrap();
+        }
+        let approvals = |g: &TrustGraph| -> BTreeSet<String> {
+            let all = g.approvals_for_subject(&user.id.to_urn(), &roots);
+            all.into_iter().map(|v| v.jti).collect()
+        };
+        let real: BTreeSet<String> = ["by-root", "by-admin", "by-member"]
+            .map(String::from)
+            .into();
+        assert_eq!(approvals(&g), real);
+        g.burn_identity(admin.id.to_urn(), None);
+        assert_eq!(approvals(&g), real, "what an admin did before stays true");
+    }
+
     #[test]
     fn vouch_summaries_report_issuer_and_revocation_status() {
         let admin_a = Identity::generate("admin-a", &mut OsRng);
@@ -2210,6 +2363,42 @@ mod tests {
         // purposes_for is empty.
         let roots = roots_with(&root.id.to_urn());
         assert!(graph.purposes_for(&user.id.to_urn(), &roots).is_empty());
+    }
+
+    /// A vouch is worth nothing without the attestation it pins, so the
+    /// earlier of the two ends counts, and of several vouches the last.
+    #[test]
+    fn purpose_expiry_is_the_end_of_the_longest_grant() {
+        let root = Identity::generate("root", &mut OsRng);
+        let who = Identity::generate("who", &mut OsRng);
+        let urn = who.id.to_urn();
+        let roots = roots_with(&root.id.to_urn());
+        let end = |t: Token, exp: Option<u64>, by: &Identity| {
+            let payload = TokenPayload { exp, ..t.payload };
+            Token::sign(payload, &by.signing_key).unwrap()
+        };
+        let year = 4_000_000_000;
+        let mut g = TrustGraph::new();
+        let attest = end(make_attest(&who), Some(year + 5), &who);
+        g.add_token(attest.clone()).unwrap();
+        assert_eq!(g.purpose_expiry(&urn, "p", &roots), None);
+
+        let grant = |g: &mut TrustGraph, jti: &str, by: &Identity, exp: Option<u64>| {
+            g.add_token(end(make_vouch(by, &who, &attest, "p", jti), exp, by))
+                .unwrap();
+        };
+        grant(&mut g, "v1", &root, Some(year));
+        assert_eq!(g.purpose_expiry(&urn, "p", &roots), Some(year));
+        assert_eq!(g.purpose_expiry(&urn, "q", &roots), None);
+        grant(&mut g, "v2", &root, None);
+        assert_eq!(g.purpose_expiry(&urn, "p", &roots), Some(year + 5));
+        g.add_token(make_revoke(&root, "v2")).unwrap();
+        grant(&mut g, "v3", &who, None);
+        assert_eq!(
+            g.purpose_expiry(&urn, "p", &roots),
+            Some(year),
+            "neither a revoked grant nor somebody's own counts"
+        );
     }
 
     /// Regression gate for B5 (the 2026-04-09 chaos soak finding):

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Text;
 
 namespace DDS.PolicyAgent.Linux.Runtime;
 
@@ -20,11 +22,22 @@ public interface ICommandRunner
 
 public readonly record struct CommandResult(int ExitCode, string Stdout, string Stderr)
 {
+    /// Exit code used when the command itself is missing (same convention as a shell).
+    public const int NotInstalledExitCode = 127;
+
     public bool Success => ExitCode == 0;
+    public bool NotInstalled => ExitCode == NotInstalledExitCode;
 }
 
 public sealed class ProcessCommandRunner : ICommandRunner
 {
+    private const int FileNotFoundErrno = 2; // ENOENT
+
+    /// A command may leave a program running that keeps its output open, such as a service
+    /// that the script of a package starts. Once the command itself is done, wait only this
+    /// long for the rest.
+    internal TimeSpan OutputGrace { get; init; } = TimeSpan.FromSeconds(10);
+
     public async Task<CommandResult> RunAsync(
         string fileName, IReadOnlyList<string> arguments, CancellationToken ct = default)
     {
@@ -45,17 +58,57 @@ public sealed class ProcessCommandRunner : ICommandRunner
             psi.ArgumentList.Add(arg);
 
         using var proc = new Process { StartInfo = psi };
-        proc.Start();
+        try
+        {
+            proc.Start();
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == FileNotFoundErrno)
+        {
+            // A missing tool is an ordinary failed command, not a crash: the raw
+            // exception text ("No such file or directory") does not name the tool.
+            return new CommandResult(CommandResult.NotInstalledExitCode, string.Empty, string.Empty);
+        }
 
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        var stdout = new Output(proc.StandardOutput);
+        var stderr = new Output(proc.StandardError);
 
         await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+        await Task.WhenAny(
+            Task.WhenAll(stdout.AtEnd, stderr.AtEnd), Task.Delay(OutputGrace, ct)).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
 
-        var stdout = await stdoutTask.ConfigureAwait(false);
-        var stderr = await stderrTask.ConfigureAwait(false);
+        return new CommandResult(proc.ExitCode, stdout.Take().Trim(), stderr.Take().Trim());
+    }
 
-        return new CommandResult(proc.ExitCode, stdout.Trim(), stderr.Trim());
+    /// Collects what a command prints until somebody takes it. After that it still reads,
+    /// so that a program left running is not blocked, but keeps nothing.
+    private sealed class Output
+    {
+        private readonly StringBuilder _text = new();
+        private bool _taken;
+
+        public Task AtEnd { get; }
+
+        public Output(StreamReader reader) => AtEnd = ReadAsync(reader);
+
+        public string Take()
+        {
+            lock (_text)
+            {
+                _taken = true;
+                return _text.ToString();
+            }
+        }
+
+        private async Task ReadAsync(StreamReader reader)
+        {
+            var buffer = new char[4096];
+            int read;
+            while ((read = await reader.ReadAsync(buffer).ConfigureAwait(false)) > 0)
+                lock (_text)
+                    if (!_taken)
+                        _text.Append(buffer, 0, read);
+        }
     }
 }
 

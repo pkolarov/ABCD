@@ -13,6 +13,7 @@ on:
       - 'dds-net/**'
       - 'dds-cli/**'
       - 'dds-fido2-test/**'
+      - 'dds-fido2-cli/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'VERSION'
@@ -27,6 +28,7 @@ on:
       - 'dds-net/**'
       - 'dds-cli/**'
       - 'dds-fido2-test/**'
+      - 'dds-fido2-cli/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'VERSION'
@@ -106,10 +108,14 @@ jobs:
         run: |
           which cargo
           cargo --version
-          cargo build --release \
-            -p dds-node --features fido2 \
+          # --target must match what the Makefile uses: without it cargo
+          # builds for the arm64 runner, also in the x86_64 leg.
+          cargo build --release --target ${{ matrix.rust_target }} \
+            -p dds-node \
             -p dds-cli \
-            -p dds-fido2-test
+            -p dds-fido2-test \
+            -p dds-fido2-cli \
+            --features dds-node/fido2,dds-cli/fido2
 
       # ── .NET ─────────────────────────────────────────────────────
       - uses: actions/setup-dotnet@v4
@@ -135,6 +141,9 @@ jobs:
             platform/macos/DdsPolicyAgent.Tests/DdsPolicyAgent.MacOS.Tests.csproj \
             --verbosity minimal
 
+      - name: Run operator script tests
+        run: platform/macos/tests/wizards/run.zsh
+
       # ── Assemble payload + build .pkg ─────────────────────────────
       - name: Build .pkg
         working-directory: platform/macos/packaging
@@ -152,6 +161,12 @@ jobs:
           echo ""
           echo "=== Payload files ==="
           pkgutil --payload-files "$PKG" | grep -v '^\._'
+
+      - name: Verify every program is ${{ matrix.arch }}
+        run: |
+          platform/macos/packaging/verify-pkg-arch.sh \
+            "platform/macos/packaging/build/DDS-Platform-macOS-${{ steps.version.outputs.version }}-${{ matrix.arch }}.pkg" \
+            "${{ matrix.arch }}"
 
       # ── Upload artifact ──────────────────────────────────────────
       - name: Upload .pkg
@@ -295,7 +310,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that CI passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/require-green-ci.sh
+
       - name: Download all .pkg artifacts
         uses: actions/download-artifact@v4
         with:

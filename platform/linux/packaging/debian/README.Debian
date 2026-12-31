@@ -1,54 +1,47 @@
 # DDS Linux Debian Package
 
-This package is an L-1 runtime package. It installs:
+After the installation nothing runs yet. Choose one:
 
-- `/usr/bin/dds-node`
-- `/usr/bin/dds-cli`
-- `/usr/local/lib/dds/DdsPolicyAgent.Linux/`
-- `dds-node.service`
-- `dds-policy-agent.service`
-- example config under `/usr/share/doc/dds-linux/examples/`
+    sudo dds-bootstrap-domain                        start a new domain
+    sudo dds-node provision /path/to/provision.dds   join an existing domain
 
-The package does not enable or start services automatically. A node cannot
-join or anchor a DDS network until it has been provisioned. `dds-node
-provision` writes its config at `<data_dir>/../dds.toml` (so
-`--data-dir /var/lib/dds/node` produces `/var/lib/dds/dds.toml`) and a
-local API UDS at `<data_dir>/../dds.sock`. The shipped service unit and
-OpenRC script point at `/var/lib/dds/dds.toml` to match.
+Both start the services and configure the policy agent. No file has to be
+edited by hand.
 
-## First Anchor
+## Commands
 
-```sh
-sudo cp /usr/share/doc/dds-linux/examples/node.anchor.toml /var/lib/dds/dds.toml
-sudo editor /var/lib/dds/dds.toml
-sudo install -m 0600 admission.cbor /var/lib/dds/node/admission.cbor
-sudo systemctl enable --now dds-node.service
-```
+    sudo dds-status              is this machine healthy, what was applied
+    sudo dds-domain              start, join, extend or leave a domain (menu)
+    sudo dds-user                enrol, approve and offboard people (menu)
+    sudo dds-account             accounts on the machines of the domain (menu)
+    sudo dds-enroll-admin        create the first admin of a new domain
+    sudo dds-verify-replication  do the machines share their data
 
-Then check:
+`dds` and `dds-fido2` are the programs behind the menus, for scripts. `dds` was
+called `dds-cli` up to version 1.8.4; that name still works.
 
-```sh
-sudo systemctl status dds-node.service
-sudo ls -l /var/lib/dds/dds.sock
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/readyz
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/status
-```
+## Files
 
-## Policy Agent
+    /var/lib/dds/dds.toml        configuration of dds-node
+    /var/lib/dds/node/           identity of this machine, and on the first
+                                 machine the root key of the domain
+    /var/lib/dds/dds.sock        local API, for root only
+    /etc/dds/policy-agent.json   configuration of the policy agent
+    /usr/share/doc/dds-linux/examples/
 
-```sh
-sudo cp /usr/share/doc/dds-linux/examples/policy-agent.json /etc/dds/policy-agent.json
-sudo editor /etc/dds/policy-agent.json
-sudo systemctl enable --now dds-policy-agent.service
-```
+"AuditOnly": true in policy-agent.json makes the policy agent only write down
+what it would change, whatever a policy says. Machines set up by hand with
+version 1.8.4 often have it. To let such a machine apply policies, write
+"AuditOnly": false and run: sudo systemctl restart dds-policy-agent
 
-`PinnedNodePubkeyB64` should come from:
+Services: dds-node, dds-policy-agent and dds-watchdog.timer. Their messages are
+in the journal, for example: sudo journalctl -u dds-node -n 20
 
-```sh
-curl --unix-socket /var/lib/dds/dds.sock http://localhost/v1/node/info
-```
+## Updates and removal
 
-## Identity Preservation
+An update restarts the services, also those that start at boot but had stopped. Removing the package, also with
+purge, keeps /var/lib/dds/node. To take a machine out of its domain run
+sudo dds-purge-node-identity before removing the package.
 
-Do not delete `/var/lib/dds/node/node_key.bin` during routine repair. Removing
-it creates a new peer identity and should be treated as node replacement.
+Do not delete /var/lib/dds/node/node_key.bin during repair. Without it the
+machine is a different one for the domain.

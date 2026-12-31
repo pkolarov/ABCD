@@ -19,6 +19,8 @@ namespace DDS.PolicyAgent.Linux.Enforcers;
 public sealed class SysctlEnforcer
 {
     private const string DefaultDropinPath = "/etc/sysctl.d/60-dds-managed.conf";
+    // Encoding.UTF8 would write a byte order mark, which sysctl reads as part of line 1.
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly ICommandRunner _runner;
     private readonly bool _auditOnly;
@@ -34,77 +36,139 @@ public sealed class SysctlEnforcer
         _dropinPath = dropinPath ?? DefaultDropinPath;
     }
 
-    public async Task<List<string>> ApplyAsync(
+    public async Task<List<DirectiveResult>> ApplyAsync(
         IReadOnlyList<JsonElement> directives, CancellationToken ct)
     {
         if (directives.Count == 0)
             return [];
 
         // Load the current managed drop-in (if any) into a mutable dictionary.
-        var current = LoadDropin();
-        var applied  = new List<string>();
-        var changed  = false;
+        var before  = LoadDropin();
+        var current = new Dictionary<string, string>(before, StringComparer.Ordinal);
 
-        foreach (var d in directives)
-        {
-            var key    = d.TryGetProperty("key",    out var k) ? k.GetString() : null;
-            var value  = d.TryGetProperty("value",  out var v) ? v.GetString() : null;
-            var action = d.TryGetProperty("action", out var a) ? a.GetString() : null;
+        var results = await DirectiveLoop.RunAsync(
+            directives,
+            Identify,
+            (d, r) => { r.Add(Stage(d, current)); return Task.CompletedTask; },
+            ct).ConfigureAwait(false);
 
-            if (string.IsNullOrWhiteSpace(key))
-            {
-                _log.LogWarning("SysctlEnforcer: directive missing key; skipping");
-                continue;
-            }
+        // A file from an agent version up to 1.8.4 starts with a byte order mark, and that
+        // version did not notice a failed reload: treat every value in it as not loaded.
+        var removed = before.Keys.Any(k => !current.ContainsKey(k));
+        if (StartsWithBom(_dropinPath))
+            before.Clear();
 
-            if (!IsValidKey(key))
-            {
-                _log.LogWarning("SysctlEnforcer: unsafe key {K}; skipping", key);
-                continue;
-            }
-
-            switch (action)
-            {
-                case "Set":
-                    if (string.IsNullOrEmpty(value))
-                    {
-                        _log.LogWarning("SysctlEnforcer: Set directive for {K} missing value; skipping", key);
-                        continue;
-                    }
-
-                    if (!IsValidValue(value))
-                    {
-                        _log.LogWarning("SysctlEnforcer: unsafe value for {K}; skipping", key);
-                        continue;
-                    }
-
-                    if (!current.TryGetValue(key, out var existing) || existing != value)
-                    {
-                        current[key] = value;
-                        changed = true;
-                    }
-
-                    applied.Add(_auditOnly ? $"[AUDIT] sysctl:set:{key}" : $"sysctl:set:{key}");
-                    break;
-
-                case "Delete":
-                    if (current.Remove(key))
-                        changed = true;
-                    applied.Add(_auditOnly ? $"[AUDIT] sysctl:delete:{key}" : $"sysctl:delete:{key}");
-                    break;
-
-                default:
-                    _log.LogWarning("SysctlEnforcer: unknown action {A} for {K}; skipping", action, key);
-                    continue;
-            }
-        }
-
-        if (!changed)
-            return applied;
+        var newlySet = current
+            .Where(e => !before.TryGetValue(e.Key, out var old) || old != e.Value)
+            .Select(e => e.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        if (newlySet.Count == 0 && !removed)
+            return results;
 
         await WriteDropinAsync(current, ct).ConfigureAwait(false);
-        await ReloadAsync(ct).ConfigureAwait(false);
-        return applied;
+        CommandResult? error;
+        try
+        {
+            error = await ReloadAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Never leave values in the file that were not loaded: the next poll would
+            // take them for applied.
+            await WriteDropinAsync(before, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+        if (error is null)
+        {
+            if (!_auditOnly)
+                _log.LogInformation("SysctlEnforcer: wrote {Path} ({N} entries)", _dropinPath, current.Count);
+            return results;
+        }
+
+        // The drop-in is also the record of what is set. Take the keys the kernel refused
+        // out again, so the next poll sees them as not applied and tries once more.
+        var refused = newlySet.Where(k => Mentions(error.Value, k)).ToHashSet(StringComparer.Ordinal);
+        if (refused.Count == 0)
+            refused = newlySet;
+        if (refused.Count == 0)
+        {
+            _log.LogWarning("The kernel settings could not be reloaded: {Error}",
+                PlainText.Describe("sysctl", error.Value));
+            return results;
+        }
+
+        foreach (var key in refused)
+        {
+            if (before.TryGetValue(key, out var old)) current[key] = old;
+            else current.Remove(key);
+        }
+        await WriteDropinAsync(current, ct).ConfigureAwait(false);
+
+        return results.ConvertAll(r =>
+            r.Status == DirectiveStatus.Applied && r.Tag.StartsWith(SetPrefix, StringComparison.Ordinal)
+                && refused.Contains(r.Tag[SetPrefix.Length..])
+                ? DirectiveResult.Failed(r.Tag,
+                    $"Could not set the kernel setting {r.Tag[SetPrefix.Length..]}: {PlainText.Describe("sysctl", error.Value)}.")
+                : r);
+    }
+
+    private static bool StartsWithBom(string path)
+    {
+        if (!File.Exists(path)) return false;
+        using var stream = File.OpenRead(path);
+        Span<byte> head = stackalloc byte[3];
+        return stream.ReadAtLeast(head, 3, throwOnEndOfStream: false) == 3
+            && head.SequenceEqual(Encoding.UTF8.Preamble);
+    }
+
+    private const string SetPrefix = "sysctl:set:";
+
+    private static (string Tag, string Problem) Identify(JsonElement d)
+    {
+        var key    = PlainText.OneLine(DirectiveJson.Str(d, "key"));
+        var action = PlainText.OneLine(DirectiveJson.Str(d, "action")).ToLowerInvariant();
+        return ($"sysctl:{action}:{key}", $"Could not {action} the kernel setting {key}");
+    }
+
+    /// Validates one directive and applies it to the in-memory copy of the drop-in.
+    private DirectiveResult Stage(JsonElement d, Dictionary<string, string> current)
+    {
+        var key   = DirectiveJson.Str(d, "key");
+        var value = DirectiveJson.Str(d, "value");
+        var (tag, problem) = Identify(d);
+
+        if (string.IsNullOrWhiteSpace(key) || !IsValidKey(key))
+            return DirectiveResult.Failed(tag,
+                $"{problem}: the name is missing or not valid (expected something like net.ipv4.ip_forward). Correct the policy.");
+
+        switch (DirectiveJson.Str(d, "action"))
+        {
+            case "Set":
+                if (string.IsNullOrEmpty(value))
+                    return DirectiveResult.Failed(tag, $"{problem}: the policy gives no value. Correct the policy.");
+                if (!IsValidValue(value))
+                    return DirectiveResult.Failed(tag, $"{problem}: the value contains characters that are not allowed. Correct the policy.");
+                current[key] = value;
+                break;
+
+            case "Delete":
+                current.Remove(key);
+                break;
+
+            default:
+                return DirectiveResult.Failed(tag,
+                    $"{problem}: this agent does not know that action. Update the agent or correct the policy.");
+        }
+
+        return _auditOnly ? DirectiveResult.Audited(tag) : DirectiveResult.Applied(tag);
+    }
+
+    /// sysctl names a key either as net.ipv4.x or as /proc/sys/net/ipv4/x.
+    private static bool Mentions(CommandResult error, string key)
+    {
+        var text = error.Stderr + "\n" + error.Stdout;
+        return text.Contains(key, StringComparison.Ordinal)
+            || text.Contains(key.Replace('.', '/'), StringComparison.Ordinal);
     }
 
     private Dictionary<string, string> LoadDropin()
@@ -156,58 +220,75 @@ public sealed class SysctlEnforcer
         Directory.CreateDirectory(dir);
 
         var tmp = _dropinPath + ".dds-tmp";
-        await File.WriteAllTextAsync(tmp, content, Encoding.UTF8, ct).ConfigureAwait(false);
+        await File.WriteAllTextAsync(tmp, content, Utf8NoBom, ct).ConfigureAwait(false);
         File.SetUnixFileMode(tmp,
             UnixFileMode.UserRead | UnixFileMode.UserWrite |
             UnixFileMode.GroupRead | UnixFileMode.OtherRead);
         File.Move(tmp, _dropinPath, overwrite: true);
-        _log.LogInformation("SysctlEnforcer: wrote {Path} ({N} entries)", _dropinPath, entries.Count);
     }
 
-    private async Task ReloadAsync(CancellationToken ct)
+    /// Loads the settings into the kernel. Returns null when the DDS settings are active,
+    /// otherwise the failed command.
+    private async Task<CommandResult?> ReloadAsync(CancellationToken ct)
     {
         if (_auditOnly)
         {
             _log.LogInformation("[AUDIT] would run: sysctl --system");
-            return;
+            return null;
         }
 
-        var result = await _runner.RunAsync("sysctl", ["--system"], ct).ConfigureAwait(false);
-        if (!result.Success)
-            _log.LogWarning("sysctl --system exited {Code}: {Err}",
-                result.ExitCode, result.Stderr);
+        var all = await _runner.RunAsync("sysctl", ["--system"], ct).ConfigureAwait(false);
+        if (all.Success) return null;
+        if (all.NotInstalled) return all;
+
+        // `--system` also fails for a mistake in somebody else's file. Only the DDS file
+        // decides whether the DDS settings failed.
+        var own = await _runner.RunAsync("sysctl", ["-p", _dropinPath], ct).ConfigureAwait(false);
+        if (!own.Success) return own;
+        _log.LogDebug("sysctl --system reported a problem outside the DDS file: {Error}",
+            PlainText.Describe("sysctl", all));
+        return null;
     }
 
     /// Remove sysctl keys that are no longer declared in any applicable policy.
     ///
     /// Loads the current drop-in, computes the stale set (current keys minus
     /// <paramref name="desiredKeys"/>), removes them, and rewrites the file.
-    /// Returns the directive tags for each removed key (e.g. "sysctl:delete:...").
     /// Returns empty if the drop-in does not exist or no keys are stale.
-    public async Task<List<string>> ReconcileStaleKeysAsync(
+    public async Task<List<DirectiveResult>> ReconcileStaleKeysAsync(
         IReadOnlySet<string> desiredKeys, CancellationToken ct)
     {
         var current = LoadDropin();
-        if (current.Count == 0)
-            return [];
-
         var stale = current.Keys.Where(k => !desiredKeys.Contains(k)).ToList();
         if (stale.Count == 0)
             return [];
 
-        _log.LogInformation(
+        _log.LogDebug(
             "SysctlEnforcer reconciliation: {Count} stale key(s) to remove", stale.Count);
 
-        var applied = new List<string>(stale.Count);
         foreach (var k in stale)
-        {
-            applied.Add(_auditOnly ? $"[AUDIT] sysctl:delete:{k}" : $"sysctl:delete:{k}");
             current.Remove(k);
+
+        try
+        {
+            await WriteDropinAsync(current, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return stale.ConvertAll(k => DirectiveResult.Failed($"sysctl:delete:{k}",
+                $"Could not remove the kernel setting {k}: {PlainText.Sentence(ex.Message)}"));
         }
 
-        await WriteDropinAsync(current, ct).ConfigureAwait(false);
-        await ReloadAsync(ct).ConfigureAwait(false);
-        return applied;
+        // The keys are out of the file, which is the clean-up. A failed reload only
+        // concerns the settings that stay.
+        var error = await ReloadAsync(ct).ConfigureAwait(false);
+        if (error is not null)
+            _log.LogWarning("The kernel settings could not be reloaded: {Error}",
+                PlainText.Describe("sysctl", error.Value));
+
+        return stale.ConvertAll(k => _auditOnly
+            ? DirectiveResult.Audited($"sysctl:delete:{k}")
+            : DirectiveResult.Applied($"sysctl:delete:{k}"));
     }
 
     // Valid sysctl key: one or more dotted segments of [a-zA-Z0-9_], e.g. "net.ipv4.ip_forward".

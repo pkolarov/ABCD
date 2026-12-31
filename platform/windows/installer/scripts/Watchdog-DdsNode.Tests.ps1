@@ -22,6 +22,9 @@
         logs EventId 1001; 'capped' logs EventId 1002 and does NOT restart;
         'none' does neither.
 
+      * Select-ServicesToStart and Start-FailedServices: which services that
+        ended with an error are started again, with the start action MOCKED.
+
     Run:  powershell -NoProfile -ExecutionPolicy Bypass -File Watchdog-DdsNode.Tests.ps1
     Exit code is 0 iff every assertion passed.
 #>
@@ -264,6 +267,36 @@ Assert-Equal 1    $script:restartCalls               '(xii) restart action attem
 Assert-Equal 1    $script:events.Count             '(xii) exactly one event logged'
 Assert-Equal 1001 $script:events[0].Id               '(xii) event id 1001'
 Assert-True  ($script:events[0].Type -eq [System.Diagnostics.EventLogEntryType]::Error) '(xii) event type Error'
+
+# -------------------------------------------------------------------------
+# Services that ended with an error
+# -------------------------------------------------------------------------
+function New-ServiceRow {
+    param([string]$Name, [string]$State, [int]$ExitCode, [string]$StartMode = 'Auto')
+    [pscustomobject]@{ Name = $Name; State = $State; ExitCode = $ExitCode; StartMode = $StartMode }
+}
+function ToStart { param([object[]]$Services) @(Select-ServicesToStart -Services $Services) -join ',' }
+
+Section "(xiii) which services are started again"
+$waiting = @((New-ServiceRow 'DdsAuthBridge' 'Stopped' 1068), (New-ServiceRow 'DdsPolicyAgent' 'Stopped' 1068))
+Assert-Equal 'DdsNode,DdsAuthBridge,DdsPolicyAgent' (ToStart ($waiting + (New-ServiceRow 'DdsNode' 'Stopped' 1066))) '(xiii) the node failed at boot: all three, the node first'
+Assert-Equal 'DdsAuthBridge,DdsPolicyAgent' (ToStart ($waiting + (New-ServiceRow 'DdsNode' 'Running' 0))) '(xiii) the node came up later: the two that waited for it'
+Assert-Equal '' (ToStart ($waiting + (New-ServiceRow 'DdsNode' 'Stopped' 0))) '(xiii) a person stopped the node: nothing'
+Assert-Equal '' (ToStart ($waiting + (New-ServiceRow 'DdsNode' 'Stopped' 1066 'Disabled'))) '(xiii) the node is disabled: nothing'
+Assert-Equal '' (ToStart @((New-ServiceRow 'DdsNode' 'Running' 0), (New-ServiceRow 'DdsAuthBridge' 'Stopped' 0), (New-ServiceRow 'DdsPolicyAgent' 'Running' 0))) '(xiii) a person stopped the bridge: nothing'
+Assert-Equal '' (ToStart @()) '(xiii) DDS is not installed: nothing'
+
+Section "(xiv) starting them"
+Reset-Mocks
+$script:tried = @()
+Start-FailedServices -Names @('DdsNode', 'DdsAuthBridge') -StartAction { param($svc) $script:tried += $svc } -EventWriter $eventMock
+Assert-Equal 'DdsNode,DdsAuthBridge' ($script:tried -join ',') '(xiv) each is started'
+Assert-Equal '1003,1003' (@($script:events | ForEach-Object { $_.Id }) -join ',') '(xiv) each start is logged'
+Reset-Mocks
+$script:tried = @()
+Start-FailedServices -Names @('DdsNode', 'DdsAuthBridge') -StartAction { param($svc) $script:tried += $svc; throw 'still broken' } -EventWriter $eventMock
+Assert-Equal 'DdsNode' ($script:tried -join ',') '(xiv) the node still fails: the others are not tried'
+Assert-Equal 0 $script:events.Count '(xiv) a failed start is not logged as a start'
 
 # -- Report ---------------------------------------------------------------
 $script:messages.Add("")

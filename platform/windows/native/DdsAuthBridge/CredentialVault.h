@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <vector>
 #include <string>
+#include <optional>
 #include <cstdint>
 
 // One enrolled credential entry
@@ -36,13 +37,20 @@ struct VaultEntry
     uint32_t            authMethod;             // 1=FIDO2, 2=PIV
 };
 
+// All methods may be called from several threads. Lookups return copies: the
+// bridge reloads the vault for every request while a sign-in is still using the
+// entries it found.
 class CCredentialVault
 {
 public:
     CCredentialVault();
     ~CCredentialVault();
+    CCredentialVault(const CCredentialVault&) = delete;
+    CCredentialVault& operator=(const CCredentialVault&) = delete;
 
-    // Load vault from disk. Creates empty vault if file doesn't exist.
+    // Load vault from disk. Empty when the file does not exist. FALSE when the
+    // file exists but cannot be read; the entries in memory stay as they were,
+    // and the caller must not save.
     bool Load();
 
     // Save vault to disk.
@@ -50,8 +58,19 @@ public:
 
     // --- Enrollment ---
 
-    // Add or update a vault entry for a user.
+    // Add or update a vault entry for a user and save.
     bool EnrollUser(const VaultEntry& entry);
+
+    // Same, and drop every other entry of this user: their password is no
+    // longer the account's password.
+    bool EnrollUserExclusive(const VaultEntry& entry);
+
+    // Remove one key of a user and save.
+    bool RemoveCredential(const std::wstring& userSid, const std::vector<uint8_t>& credId);
+
+    // Tell the tray, which cannot open the vault in a normal session, which
+    // accounts have an entry; see PublicState.h. Done after every change too.
+    void PublishAccounts() const;
 
     // Remove a user's enrollment.
     bool UnenrollUser(const std::wstring& userSid);
@@ -59,16 +78,16 @@ public:
     // --- Lookup ---
 
     // Get all enrolled entries.
-    const std::vector<VaultEntry>& GetEntries() const { return m_entries; }
+    std::vector<VaultEntry> GetEntries() const;
 
     // Find entries for a specific user SID.
-    std::vector<const VaultEntry*> FindByUserSid(const std::wstring& userSid) const;
+    std::vector<VaultEntry> FindByUserSid(const std::wstring& userSid) const;
 
     // Find entry matching a credential ID.
-    const VaultEntry* FindByCredentialId(const std::vector<uint8_t>& credId) const;
+    std::optional<VaultEntry> FindByCredentialId(const std::vector<uint8_t>& credId) const;
 
     // Get count of enrolled users.
-    size_t GetUserCount() const { return m_entries.size(); }
+    size_t GetUserCount() const;
 
     // --- Crypto ---
 
@@ -93,15 +112,19 @@ public:
     );
 
 private:
+    mutable CRITICAL_SECTION m_cs; // guards m_entries and the file
     std::vector<VaultEntry> m_entries;
     std::wstring m_vaultPath;
 
     // Vault file path: %ProgramData%\DDS\vault.dat
     std::wstring GetVaultFilePath();
 
+    // Save `entries`; m_entries becomes the new list only when that worked.
+    bool Commit(std::vector<VaultEntry>& entries);
+
     // Serialize/deserialize vault to/from DPAPI-protected blob
     bool SerializeToBlob(std::vector<uint8_t>& outBlob) const;
-    bool DeserializeFromBlob(const std::vector<uint8_t>& blob);
+    static bool DeserializeFromBlob(const std::vector<uint8_t>& blob, std::vector<VaultEntry>& outEntries);
 
     // DPAPI wrappers
     static bool DpapiEncrypt(const std::vector<uint8_t>& plaintext, std::vector<uint8_t>& outCiphertext);

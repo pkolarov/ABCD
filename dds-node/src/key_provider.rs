@@ -53,9 +53,9 @@ impl SoftwareKeyfile {
 
         tracing::warn!(
             path = %path.display(),
-            "admission key is software-resident; hardware backend (TPM 2.0 or \
-             Apple Secure Enclave) is recommended for production — see \
-             docs/hardware-bound-admission-plan.md §7"
+            "the admission key is a file on this machine; on a Mac, \
+             \"dds-node provision-admission-key --backend secure-enclave\" \
+             keeps it in the Secure Enclave instead"
         );
 
         Ok(Self {

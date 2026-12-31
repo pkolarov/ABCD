@@ -7,13 +7,11 @@ Build a Debian package for the DDS Linux L-1 runtime.
 
 Required:
   --node PATH        Path to built dds-node binary
-  --cli PATH         Path to built dds-cli binary
+  --cli PATH         Path to built dds binary (crate dds-cli)
+  --fido2 PATH       Path to built dds-fido2 binary (crate dds-fido2-cli)
   --agent-dir PATH   Path to published DdsPolicyAgent.Linux directory
 
 Optional:
-  --fido2 PATH       Path to built dds-fido2 binary (dds-fido2-cli crate).
-                    Enables dds-bootstrap-domain/dds-enroll-admin's admin
-                    ceremony; omit to package without it.
   --version VERSION  Package version (default: 0.1.0)
   --arch ARCH        Debian architecture, e.g. arm64 or amd64
                     (default: dpkg --print-architecture)
@@ -24,6 +22,9 @@ Optional:
                     self-contained agent publish.
 
 Example:
+  cargo build --release -p dds-node -p dds-cli -p dds-fido2-cli \
+    --features dds-node/fido2
+
   dotnet publish platform/linux/DdsPolicyAgent/DdsPolicyAgent.Linux.csproj \
     -c Release -r linux-arm64 --self-contained true /p:UseAppHost=true \
     -o artifacts/debian-arm64/DdsPolicyAgent.Linux
@@ -31,7 +32,8 @@ Example:
   platform/linux/packaging/debian/build-deb.sh \
     --arch arm64 \
     --node target/release/dds-node \
-    --cli target/release/dds-cli \
+    --cli target/release/dds \
+    --fido2 target/release/dds-fido2 \
     --agent-dir artifacts/debian-arm64/DdsPolicyAgent.Linux
 USAGE
 }
@@ -98,25 +100,22 @@ if [[ -z "$arch" ]]; then
   arch="$(dpkg --print-architecture)"
 fi
 
-if [[ -z "$node_bin" || -z "$cli_bin" || -z "$agent_dir" ]]; then
-  usage >&2
-  exit 2
+for pair in "--node:$node_bin" "--cli:$cli_bin" "--fido2:$fido2_bin" "--agent-dir:$agent_dir"; do
+  [[ -n "${pair#*:}" ]] || { echo "Error: ${pair%%:*} is missing. See: $0 --help" >&2; exit 2; }
+done
+for file in "$node_bin" "$cli_bin" "$fido2_bin"; do
+  [[ -f "$file" && -x "$file" ]] || { echo "Error: $file does not exist or is not executable. Build it first, see: $0 --help" >&2; exit 1; }
+done
+[[ -d "$agent_dir" ]] || { echo "Error: agent directory is missing: $agent_dir" >&2; exit 1; }
+
+# Without security-key support the default answer in dds-bootstrap-domain and
+# joining a domain with a key-protected domain key both fail.
+if [[ "$("$node_bin" --version 2>/dev/null || true)" == *"security keys: no"* ]]; then
+  echo "Error: $node_bin has no security-key support. Build it with --features dds-node/fido2." >&2
+  exit 1
 fi
 
-node_bin="$(cd "$(dirname "$node_bin")" && pwd)/$(basename "$node_bin")"
-cli_bin="$(cd "$(dirname "$cli_bin")" && pwd)/$(basename "$cli_bin")"
-agent_dir="$(cd "$agent_dir" && pwd)"
 out_dir="$(mkdir -p "$out_dir" && cd "$out_dir" && pwd)"
-if [[ -n "$fido2_bin" ]]; then
-  fido2_bin="$(cd "$(dirname "$fido2_bin")" && pwd)/$(basename "$fido2_bin")"
-fi
-
-[[ -x "$node_bin" ]] || { echo "dds-node is missing or not executable: $node_bin" >&2; exit 1; }
-[[ -x "$cli_bin" ]] || { echo "dds-cli is missing or not executable: $cli_bin" >&2; exit 1; }
-[[ -d "$agent_dir" ]] || { echo "agent directory is missing: $agent_dir" >&2; exit 1; }
-if [[ -n "$fido2_bin" ]]; then
-  [[ -x "$fido2_bin" ]] || { echo "dds-fido2 is missing or not executable: $fido2_bin" >&2; exit 1; }
-fi
 
 pkg="dds-linux"
 work="$(mktemp -d)"
@@ -125,77 +124,17 @@ root="$work/${pkg}_${version}_${arch}"
 debian="$root/DEBIAN"
 
 install -d -m 0755 "$debian"
-install -d -m 0755 "$root/usr/bin"
-install -d -m 0755 "$root/usr/local/sbin"
-install -d -m 0755 "$root/usr/local/lib/dds/DdsPolicyAgent.Linux"
-install -d -m 0755 "$root/lib/systemd/system"
-install -d -m 0755 "$root/etc/dds"
-install -d -m 0755 "$root/usr/share/doc/dds-linux/examples"
-
-install -m 0755 "$node_bin" "$root/usr/bin/dds-node"
-install -m 0755 "$cli_bin" "$root/usr/bin/dds-cli"
-if [[ -n "$fido2_bin" ]]; then
-  install -m 0755 "$fido2_bin" "$root/usr/bin/dds-fido2"
-fi
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-tpm-seal.sh" \
-  "$root/usr/local/sbin/dds-tpm-seal"
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-tpm-unseal.sh" \
-  "$root/usr/local/sbin/dds-tpm-unseal"
-# Bootstrap/admit/enroll scripts — Linux port of the macOS packaging
-# scripts. dds-enroll-admin needs --fido2 to have been supplied (it
-# shells out to /usr/bin/dds-fido2 admin-setup).
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-bootstrap-domain.sh" \
-  "$root/usr/bin/dds-bootstrap-domain"
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-admit-node.sh" \
-  "$root/usr/bin/dds-admit-node"
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-enroll-admin.sh" \
-  "$root/usr/bin/dds-enroll-admin"
-# CRUD wizard entry points (domain/user/account).
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-domain.sh" \
-  "$root/usr/bin/dds-domain"
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-user.sh" \
-  "$root/usr/bin/dds-user"
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-account.sh" \
-  "$root/usr/bin/dds-account"
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-purge-node-identity.sh" \
-  "$root/usr/local/sbin/dds-purge-node-identity"
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-verify-replication.sh" \
-  "$root/usr/bin/dds-verify-replication"
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-status.sh" \
-  "$root/usr/bin/dds-status"
-# Admission watchdog (0c41536 port) — timer-driven external backstop.
-install -m 0755 "$repo_root/platform/linux/packaging/scripts/dds-watchdog.sh" \
-  "$root/usr/bin/dds-watchdog"
-cp -R "$agent_dir"/. "$root/usr/local/lib/dds/DdsPolicyAgent.Linux/"
-find "$root/usr/local/lib/dds/DdsPolicyAgent.Linux" -type d -exec chmod 0755 {} +
-find "$root/usr/local/lib/dds/DdsPolicyAgent.Linux" -type f -exec chmod 0644 {} +
-if [[ -f "$root/usr/local/lib/dds/DdsPolicyAgent.Linux/DdsPolicyAgent.Linux" ]]; then
-  chmod 0755 "$root/usr/local/lib/dds/DdsPolicyAgent.Linux/DdsPolicyAgent.Linux"
-fi
-
-install -m 0644 "$repo_root/platform/linux/packaging/systemd/dds-node.service" \
-  "$root/lib/systemd/system/dds-node.service"
-install -m 0644 "$repo_root/platform/linux/packaging/systemd/dds-policy-agent.service" \
-  "$root/lib/systemd/system/dds-policy-agent.service"
-install -m 0644 "$repo_root/platform/linux/packaging/systemd/dds-watchdog.service" \
-  "$root/lib/systemd/system/dds-watchdog.service"
-install -m 0644 "$repo_root/platform/linux/packaging/systemd/dds-watchdog.timer" \
-  "$root/lib/systemd/system/dds-watchdog.timer"
-sed -i 's#ExecStart=/usr/local/bin/dds-node run /var/lib/dds/dds.toml#ExecStart=/usr/bin/dds-node run /var/lib/dds/dds.toml#' \
-  "$root/lib/systemd/system/dds-node.service"
-if [[ "$framework_dependent" -eq 0 ]]; then
-  sed -i 's#ExecStart=/usr/bin/dotnet /usr/local/lib/dds/DdsPolicyAgent.Linux/DdsPolicyAgent.Linux.dll#ExecStart=/usr/local/lib/dds/DdsPolicyAgent.Linux/DdsPolicyAgent.Linux#' \
+sh "$repo_root/platform/linux/packaging/install-files.sh" --root "$root" --init systemd \
+  --node "$node_bin" --cli "$cli_bin" --fido2 "$fido2_bin" --agent-dir "$agent_dir"
+if [[ "$framework_dependent" -eq 1 ]]; then
+  # Run the .dll with the system's dotnet even when a program file is there.
+  install -m 0644 "$repo_root/platform/linux/packaging/systemd/dds-policy-agent.service" \
     "$root/lib/systemd/system/dds-policy-agent.service"
+elif [[ ! -f "$root/usr/local/lib/dds/DdsPolicyAgent.Linux/DdsPolicyAgent.Linux" ]]; then
+  echo "Error: $agent_dir has no DdsPolicyAgent.Linux program. Publish it self-contained, or add --framework-dependent." >&2
+  exit 1
 fi
 
-install -m 0644 "$repo_root/platform/linux/packaging/config/node.anchor.toml" \
-  "$root/usr/share/doc/dds-linux/examples/node.anchor.toml"
-install -m 0644 "$repo_root/platform/linux/packaging/config/node.member.toml" \
-  "$root/usr/share/doc/dds-linux/examples/node.member.toml"
-install -m 0644 "$repo_root/platform/linux/packaging/config/policy-agent.json" \
-  "$root/usr/share/doc/dds-linux/examples/policy-agent.json"
-install -m 0644 "$repo_root/platform/linux/packaging/examples/account-create.json" \
-  "$root/usr/share/doc/dds-linux/examples/account-create.json"
 install -m 0644 "$repo_root/platform/linux/packaging/debian/README.Debian" \
   "$root/usr/share/doc/dds-linux/README.Debian"
 
@@ -204,10 +143,42 @@ install -m 0644 "$repo_root/platform/linux/packaging/debian/README.Debian" \
 # and the dds-watchdog service shell out to `curl --unix-socket` for the
 # node API and to `python3` for JSON parsing. Without them the wizards fail
 # with a bare "command not found" on a minimal/server install.
-depends="systemd, ca-certificates, curl, python3"
+#
+# The binaries are linked against the build machine's C library, and
+# dds-node and dds-fido2 against libudev (security keys).
+glibc="$(for file in "$node_bin" "$cli_bin" "$fido2_bin"; do
+  grep -aoE 'GLIBC_2\.[0-9]+' "$file" || true
+done | sed 's/GLIBC_//' | sort -t. -k2,2n | tail -n 1)"
+depends="systemd, ca-certificates, curl, python3, libc6${glibc:+ (>= $glibc)}, libgcc-s1, libstdc++6, libudev1"
 if [[ "$framework_dependent" -eq 1 ]]; then
   depends="$depends, dotnet-runtime-9.0"
 fi
+
+# Every library a program is linked to has to come from a package in Depends,
+# or the program does not start on a small server. (Not with ldd: it also
+# lists what the libraries need themselves, and that is up to their packages.)
+package_of() { # LIBRARY FILE-THAT-NEEDS-IT
+  case "$1" in
+    ld-linux*.so.* | libc.so.* | libm.so.* | libdl.so.* | libpthread.so.* | librt.so.* | libresolv.so.*) echo libc6 ;;
+    libgcc_s.so.1) echo libgcc-s1 ;;
+    libstdc++.so.6) echo libstdc++6 ;;
+    libudev.so.1) echo libudev1 ;;
+    liblttng-ust.so.*) echo optional ;; # .NET works without it, it is for tracing
+    *) if [[ -f "$(dirname "$2")/$1" ]]; then echo included; else echo unknown; fi ;;
+  esac
+}
+command -v readelf >/dev/null || { echo "Error: readelf is missing. Install binutils." >&2; exit 1; }
+missing=0
+while IFS= read -r file; do
+  while IFS= read -r library; do
+    package="$(package_of "$library" "$file")"
+    case "$package" in optional | included) continue ;; esac
+    [[ " $depends," == *" $package"[,\ ]* ]] && continue
+    echo "Error: ${file#"$root"} needs $library, but its package is not in Depends. Correct that in $0." >&2
+    missing=1
+  done < <(readelf -d "$file" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')
+done < <(find "$root/usr" -type f \( -perm -u+x -o -name '*.so' \))
+[[ "$missing" -eq 0 ]] || exit 1
 
 installed_size="$(du -ks "$root" | awk '{print $1}')"
 cat > "$debian/control" <<CONTROL
@@ -220,12 +191,12 @@ Maintainer: DDS Maintainers <maintainers@example.invalid>
 Depends: $depends
 Installed-Size: $installed_size
 Description: DDS Linux node and policy agent
- Linux runtime package for DDS. Installs dds-node, dds-cli, the Linux
+ Linux runtime package for DDS. Installs dds-node, dds, dds-fido2, the Linux
  policy agent (users/groups, sudoers, files, systemd, packages, sysctl
  and sshd enforcers), systemd units, operator wizards, and example
  configuration. Services are not enabled or started automatically because
  domain bootstrap values and admission certificates must be provisioned
- first (run dds-bootstrap-domain).
+ first (run dds-bootstrap-domain or dds-node provision).
 CONTROL
 
 cat > "$debian/postinst" <<'POSTINST'
@@ -233,7 +204,7 @@ cat > "$debian/postinst" <<'POSTINST'
 set -e
 
 install -d -m 0755 -o root -g root /etc/dds
-install -d -m 0700 -o root -g root /var/lib/dds/node
+install -d -m 0700 -o root -g root /var/lib/dds /var/lib/dds/node
 install -d -m 0700 -o root -g root /var/lib/dds/policy-agent
 install -d -m 0750 -o root -g root /var/log/dds
 
@@ -241,20 +212,54 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload || true
 fi
 
-cat <<'NOTE'
-dds-linux installed.
+# On an upgrade dpkg passes the version that was installed before. Without
+# the restart the old program, with its old bugs, would go on running. It
+# also passes it when the package was removed and is installed again: then
+# prerm had stopped the services.
+if [ "$1" = "configure" ] && [ -n "${2:-}" ]; then
+  restarted=""
+  if command -v systemctl >/dev/null 2>&1; then
+    for unit in dds-node.service dds-policy-agent.service dds-watchdog.timer; do
+      if systemctl is-active --quiet "$unit"; then
+        action=try-restart
+      elif systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+        action=start
+        systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+      else
+        continue
+      fi
+      if systemctl "$action" "$unit" && systemctl is-active --quiet "$unit"; then
+        restarted=" and restarted"
+      else
+        echo "WARNING: $unit did not start again. See: sudo journalctl -u $unit -n 20" >&2
+      fi
+    done
+  fi
+  echo "DDS updated to @VERSION@$restarted. Check it with: sudo dds-status"
+  # The example settings of version 1.8.4 had AuditOnly switched on. It is the
+  # owner's setting, so it is only pointed out here.
+  if [ "$(python3 -I /usr/share/dds/dds-helper.py agent-mode /etc/dds/policy-agent.json 2>/dev/null)" = audit ]; then
+    cat <<'NOTE'
 
-Before starting services:
-  1. Copy /usr/share/doc/dds-linux/examples/node.anchor.toml or node.member.toml
-     to /var/lib/dds/dds.toml and replace placeholders.
-  2. Place the admission certificate at /var/lib/dds/node/admission.cbor.
-  3. Copy /usr/share/doc/dds-linux/examples/policy-agent.json to
-     /etc/dds/policy-agent.json and replace placeholders.
-  4. Start with: systemctl enable --now dds-node
+IMPORTANT: DDS changes NOTHING on this machine, whatever a policy says, because
+"AuditOnly" is not set to false in /etc/dds/policy-agent.json.
+To let it apply policies, write "AuditOnly": false in that file and run:
+  sudo systemctl restart dds-policy-agent
 NOTE
+  fi
+else
+  cat <<'NOTE'
+DDS is installed. Next, one of these:
+  Start a new domain:        sudo dds-bootstrap-domain
+  Join an existing domain:   sudo dds-node provision /path/to/provision.dds
+Check this machine at any time with: sudo dds-status
+NOTE
+fi
 
 exit 0
 POSTINST
+sed "s/@VERSION@/$version/" "$debian/postinst" > "$debian/postinst.new"
+mv "$debian/postinst.new" "$debian/postinst"
 
 cat > "$debian/prerm" <<'PRERM'
 #!/bin/sh
@@ -282,7 +287,8 @@ fi
 if [ "$1" = "purge" ]; then
   rm -rf /var/lib/dds/policy-agent
   # Preserve /var/lib/dds/node by default because it contains node identity.
-  # Operators who intentionally replace the node can remove it manually.
+  # Operators who intentionally replace the node run
+  # dds-purge-node-identity before they remove the package.
 fi
 
 exit 0

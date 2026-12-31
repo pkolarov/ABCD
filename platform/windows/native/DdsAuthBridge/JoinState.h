@@ -1,26 +1,16 @@
 // JoinState.h
 // Five-state classification of the Windows host's directory join.
 //
-// Numeric values must match the managed
-// DDS.PolicyAgent.HostState.JoinState enum
-// (DdsPolicyAgent/HostState/JoinState.cs). The contract is in
+// The enum itself is in DdsCommon/JoinStateKind.h. The contract is in
 // docs/windows-ad-coexistence-spec.md §2.
 
 #pragma once
 
 #include <cstdint>
 #include <windows.h>
+#include "../DdsCommon/JoinStateKind.h"
 
 namespace dds {
-
-enum class JoinState : uint32_t
-{
-    Workgroup       = 0,
-    AdJoined        = 1,
-    HybridJoined    = 2,
-    EntraOnlyJoined = 3,
-    Unknown         = 4,
-};
 
 // Human-readable name for logs / diagnostics.
 const wchar_t* JoinStateName(JoinState state);

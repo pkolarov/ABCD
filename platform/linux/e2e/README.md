@@ -1,66 +1,51 @@
-# Linux Anchor Smoke Runbook
+# Linux Smoke Runbooks
 
-This L-1 smoke proves Linux can run `dds-node` with stable identity and serve as
-a network anchor. It does not validate Linux policy enforcement.
+Check on real machines what the automated tests cannot reach: services, security
+keys and two machines that find each other.
 
-For Alpine in UTM, use the OpenRC-specific runbook:
-[ALPINE-UTM.md](ALPINE-UTM.md).
+- Debian and the package itself: [DEBIAN.md](DEBIAN.md)
+- Ubuntu 24.04 as a build machine: [UBUNTU.md](UBUNTU.md)
+- Alpine with OpenRC: [ALPINE-UTM.md](ALPINE-UTM.md)
 
-For Debian package validation, use:
-[DEBIAN.md](DEBIAN.md).
-
-For Ubuntu 24.04 LTS package validation, use:
-[UBUNTU.md](UBUNTU.md).
-
-## Build
+The operator commands have automated tests that need no root, network or security
+key:
 
 ```bash
-cargo build -p dds-node -p dds-cli
-dotnet build platform/linux/DdsPolicyAgent/DdsPolicyAgent.Linux.csproj -c Debug
+bash platform/linux/tests/run-tests.sh
 ```
 
-## Anchor
-
-1. Install or stage `dds-node` at `/usr/local/bin/dds-node`.
-2. Install `platform/linux/packaging/systemd/dds-node.service` on systemd
-   distributions, or `platform/linux/packaging/openrc/dds-node` on Alpine.
-3. Write `/var/lib/dds/dds.toml` from
-   `platform/linux/packaging/config/node.anchor.toml`.
-4. Bootstrap the domain and place the admission certificate at
-   `/var/lib/dds/node/admission.cbor`.
-5. Start the node:
+One test runs them against real nodes: a second admin is made on a second
+machine, promoted, and demoted again. Then the first machine is lost, and the
+domain goes on with the backup of `domain_key.bin` and `domain.toml`. It takes
+about 5 minutes, needs `python3` and `curl`, and ends with `OK (linux)`:
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now dds-node.service
-sudo systemctl status dds-node.service
+cargo build --release -p dds-node -p dds-cli
+platform/linux/e2e/two-admins-test.sh
 ```
 
-On Alpine/OpenRC:
+## Machines that cannot find each other by themselves
 
-```sh
-sudo rc-update add dds-node default
-sudo rc-service dds-node start
-sudo rc-service dds-node status
-```
+Machines on one local network usually find each other (mDNS). If they do not, and
+across networks, a machine needs the address of another one:
 
-6. Record the node peer ID and advertised `/ip4/.../tcp/4001/p2p/...`
-   multiaddr from `/v1/status` or node logs.
+1. On the first machine note the peer id from `sudo dds-status`.
+2. On the other machine put the address into `/var/lib/dds/dds.toml`, section
+   `[network]`, for example
+   `bootstrap_peers = ["/ip4/203.0.113.10/tcp/4001/p2p/12D3KooW..."]`.
+3. Restart it with `sudo systemctl restart dds-node`, or
+   `sudo rc-service dds-node restart` on Alpine.
+4. TCP port 4001 has to be open towards the first machine.
 
-## Member
+`platform/linux/packaging/config/node.anchor.toml` and `node.member.toml` show a
+complete configuration for each side.
 
-1. Write `/var/lib/dds/dds.toml` from
-   `platform/linux/packaging/config/node.member.toml`.
-2. Replace `bootstrap_peers` with the anchor multiaddr.
-3. Install the member admission certificate at
-   `/var/lib/dds/node/admission.cbor`.
-4. Start `dds-node.service`.
+## Checks on two machines
 
-## Checks
-
-- `GET /readyz` is ready on both nodes.
-- `GET /v1/status` shows at least one connected peer.
-- Restarting the anchor keeps the same peer ID.
-- `/var/lib/dds/dds.sock` exists while `dds-node.service` is running.
-- The Linux policy agent can fetch `/v1/linux/policies` through
-  `unix:/var/lib/dds/dds.sock` and post an empty applied report.
+- `sudo dds-verify-replication` ends with `Replication: OK` on both, with the same
+  number of connected and admitted machines.
+- After restarting one machine its peer id is unchanged.
+- A person approved on one machine shows as approved in `sudo dds-user`, choice 6,
+  on the other within about a minute.
+- An account policy published on one machine is listed by `sudo dds-status` on the
+  other.

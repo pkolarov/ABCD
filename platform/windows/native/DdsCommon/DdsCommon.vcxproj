@@ -137,6 +137,21 @@
     <ClInclude Include="..\DdsAuthBridge\DdsNodeHttpClient.h" />
     <ClInclude Include="..\DdsAuthBridge\Configuration.h" />
     <ClInclude Include="..\DdsAuthBridge\FileLog.h" />
+    <ClInclude Include="..\DdsAuthBridge\PublicState.h" />
+    <ClInclude Include="Base64Url.h" />
+    <ClInclude Include="EnrollArgs.h" />
+    <ClInclude Include="IpcErrorCodes.h" />
+    <ClInclude Include="JoinStateKind.h" />
+    <ClInclude Include="JsonLite.h" />
+    <ClInclude Include="KeyRules.h" />
+    <ClInclude Include="NodeAddress.h" />
+    <ClInclude Include="SignInRules.h" />
+    <ClInclude Include="StaleCooldown.h" />
+    <ClInclude Include="TextUtil.h" />
+    <ClInclude Include="TrayRules.h" />
+    <ClInclude Include="UserListRules.h" />
+    <ClInclude Include="UserMessages.h" />
+    <ClInclude Include="VaultRules.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

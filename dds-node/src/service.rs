@@ -11,8 +11,10 @@ use base64::Engine;
 use dds_core::audit::AuditLogEntry;
 use dds_core::identity::Identity;
 use dds_core::policy::{PolicyEngine, PolicyRule};
+use dds_core::text::can_forge;
 use dds_core::token::{Token, TokenKind, TokenPayload};
-use dds_core::trust::TrustGraph;
+use dds_core::trust::{TrustError, TrustGraph};
+use dds_domain::local_node::HostOs;
 use dds_domain::{
     AccountAction, AccountDirective, DeviceJoinDocument, DomainDocument, Enforcement,
     LinuxPolicyDocument, MacOsPolicyDocument, PolicyScope, SessionDocument, SoftwareAssignment,
@@ -25,6 +27,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeroize::Zeroize;
+
+use crate::log_text::log_safe;
 
 /// Request to enroll a user via FIDO2 attestation.
 #[derive(Debug, Clone)]
@@ -103,6 +107,45 @@ pub struct AssertionSessionRequest {
 /// Reuses the same fields as EnrollUserRequest — the only difference is
 /// that the generated signing key is persisted for future vouch operations.
 pub type AdminSetupRequest = EnrollUserRequest;
+
+/// Request of an administrator to renew their own registration: the
+/// ceremony of [`AdminVouchRequest`] without a subject.
+#[derive(Debug, Clone)]
+pub struct AdminRenewRequest {
+    pub credential_id: String,
+    /// Server-issued challenge ID from `GET /v1/admin/challenge`.
+    pub challenge_id: String,
+    pub client_data_hash: Vec<u8>,
+    pub client_data_json: Option<Vec<u8>>,
+    pub authenticator_data: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+/// An approval somebody else gave the renewing administrator. It belongs
+/// to the registration that is being replaced, so it has to be given again.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApprovalToRepeat {
+    pub purpose: String,
+    pub approved_by: String,
+    /// When it stops to count, in Unix seconds.
+    pub ends_at: u64,
+}
+
+/// What [`LocalService::admin_renew`] did.
+#[derive(Debug)]
+pub struct AdminRenewResult {
+    pub admin_urn: String,
+    /// When the new registration ends.
+    pub registration_expires_at: u64,
+    /// Until when they can approve. Earlier than the registration ends for
+    /// an administrator whom another one approved.
+    pub can_approve_until: u64,
+    /// Rights the administrator had given themselves, signed again.
+    pub renewed_rights: Vec<String>,
+    pub approvals_to_repeat: Vec<ApprovalToRepeat>,
+    /// The new registration, then the new rights: for replication.
+    pub tokens_cbor: Vec<Vec<u8>>,
+}
 
 /// Request for an admin to vouch for (approve) an enrolled user.
 #[derive(Debug, Clone)]
@@ -184,6 +227,17 @@ pub struct AdminRevokeVouchResult {
     /// The signed Revoke tokens, for the HTTP layer to gossip via
     /// [`crate::node::PublishCommand`] so peers apply the revocations.
     pub revoke_tokens: Vec<dds_core::token::Token>,
+    /// Other enrollments of the same security key that can still sign in
+    /// after this call. The person is not locked out until they are
+    /// revoked as well.
+    pub same_key_still_approved: Vec<StillApproved>,
+}
+
+/// See [`AdminRevokeVouchResult::same_key_still_approved`].
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct StillApproved {
+    pub subject_urn: String,
+    pub display_name: String,
 }
 
 /// One trusted-root entry for `GET /v1/admin/roots`.
@@ -197,6 +251,12 @@ pub struct AdminRootInfo {
     /// Whether a live (non-revoked, non-expired) `dds:admin` vouch for
     /// this root exists in the graph. The bootstrap admin needs none.
     pub has_active_admin_vouch: bool,
+    /// Unix seconds at which this admin stops being able to approve
+    /// anybody: when their registration or the approval that made them an
+    /// admin runs out, whichever is first. `None` when neither is known to
+    /// this node or neither expires.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
 }
 
 /// Internal output of the shared FIDO2 assertion verifier.
@@ -256,6 +316,14 @@ pub struct EnrolledUser {
     /// for them explicitly with `?include_revoked=1`.
     #[serde(default)]
     pub revoked: bool,
+    /// True when this person is one of the admins this node trusts. An
+    /// approved user who is not an admin cannot approve anybody.
+    #[serde(default)]
+    pub is_admin: bool,
+    /// Unix seconds at which this person's access runs out, or `None` when
+    /// they have none or it does not expire.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
 }
 
 /// One enrolled device, for `GET /v1/devices`.
@@ -293,10 +361,14 @@ pub struct EnrolledDevice {
     /// what distinguishes them.
     #[serde(default)]
     pub enrolled_at: u64,
-    /// True for the node answering this request.
+    /// Unix seconds at which this registration runs out.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    /// True for the machine answering this request.
     ///
-    /// The one URN a listing can identify with certainty. Everything else
-    /// has to be confirmed on the machine itself (`/v1/node/info`).
+    /// Enrolling mints a separate identity for the device, so this is
+    /// *not* the node URN: the node remembers which device identity it
+    /// enrolled for itself (see [`LocalService::remember_self_device`]).
     #[serde(default)]
     pub is_self: bool,
 }
@@ -318,6 +390,16 @@ pub struct EnrollmentResult {
     pub urn: String,
     pub jti: String,
     pub token_cbor: Vec<u8>,
+}
+
+/// What [`LocalService::admin_request`] made: a registration that gives no
+/// power until an administrator approves it.
+#[derive(Debug)]
+pub struct AdminRequestResult {
+    pub registration: EnrollmentResult,
+    /// The approval rights the new key wrote down for itself. They count
+    /// only while an administrator approves this ID.
+    pub rights_cbor: Vec<Vec<u8>>,
 }
 
 /// Session issuance result.
@@ -374,6 +456,16 @@ pub struct NodeStatus {
     /// field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_admission_failure_ts: Option<u64>,
+    /// Unix seconds at which this node's admission certificate runs out
+    /// and other nodes stop talking to it. `None` when it does not expire
+    /// or the process runs without a swarm.
+    #[serde(default)]
+    pub admission_expires_at: Option<u64>,
+    /// Plain sentences about things that need somebody's attention soon.
+    /// This endpoint is readable by every local account, so they carry
+    /// dates and counts but no names or URNs.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Policy evaluation result.
@@ -648,6 +740,11 @@ pub struct LocalService<
     pub trust_graph: Arc<RwLock<TrustGraph>>,
     /// Trusted root URNs.
     trusted_roots: BTreeSet<String>,
+    /// The trusted roots that are roots because an administrator made them
+    /// one, not because the config file names them. Written to the config
+    /// file, so that it is still known after the approval has run out and
+    /// its record was removed.
+    promoted_roots: BTreeSet<String>,
     /// **H-8 (security review)**: the URN of the bootstrap admin (the
     /// first principal added to `trusted_roots` via `admin_setup`).
     /// Bootstrap admin can vouch for any purpose; non-bootstrap admins
@@ -697,6 +794,19 @@ pub struct LocalService<
     /// and validates the chain to one of the listed roots. Loaded at
     /// startup from `NodeConfig.domain.fido2_attestation_roots`.
     fido2_attestation_roots: BTreeMap<[u8; 16], Vec<Vec<u8>>>,
+    /// Which identities were created on this machine; see
+    /// [`LocalIdentities`].
+    local_identities: LocalIdentities,
+    /// Expiry of this node's admission certificate, for the status report.
+    admission_expires_at: Option<u64>,
+    /// See [`LocalService::set_config_warning`].
+    config_warning: Option<String>,
+    /// Stored tokens this build could not read at the start; see
+    /// [`LocalService::unreadable_records`].
+    skipped_records: BTreeSet<String>,
+    /// Whether the node records events in its audit log, so that an empty
+    /// listing can be told apart from "nothing happened".
+    audit_log_enabled: bool,
 }
 
 impl<
@@ -725,17 +835,35 @@ impl<
     /// previous "rebuild trust graph from store on every query" pattern
     /// turned this hidden assumption into a 10-ms `evaluate_policy`
     /// p99 — a 10× §10 budget violation. See B5b in STATUS.md.
+    ///
+    /// Panics when the store cannot be read; the node itself uses
+    /// [`Self::try_new`].
     pub fn new(
         node_identity: Identity,
         trust_graph: Arc<RwLock<TrustGraph>>,
         trusted_roots: BTreeSet<String>,
         store: S,
     ) -> Self {
+        Self::try_new(node_identity, trust_graph, trusted_roots, store)
+            .expect("the store can be read")
+    }
+
+    /// [`Self::new`] for a store that may be damaged. An error means that
+    /// its contents cannot be listed. The node must not run then: with an
+    /// empty trust graph it would sign empty policy lists, and every policy
+    /// agent would undo what it has applied.
+    pub fn try_new(
+        node_identity: Identity,
+        trust_graph: Arc<RwLock<TrustGraph>>,
+        trusted_roots: BTreeSet<String>,
+        store: S,
+    ) -> Result<Self, ServiceError> {
         let mut svc = Self {
             node_identity,
             policy_engine: PolicyEngine::new(),
             trust_graph,
             trusted_roots,
+            promoted_roots: BTreeSet::new(),
             bootstrap_admin_urn: None,
             store,
             data_dir: None,
@@ -748,41 +876,45 @@ impl<
             enforce_device_scope_vouch: false,
             fido2_allowed_aaguids: BTreeSet::new(),
             fido2_attestation_roots: BTreeMap::new(),
+            local_identities: LocalIdentities::default(),
+            admission_expires_at: None,
+            config_warning: None,
+            skipped_records: BTreeSet::new(),
+            audit_log_enabled: true,
         };
-        // Best-effort rehydration: pull any pre-existing tokens from the
-        // store into the in-memory graph. Only relevant when the store
-        // already contains state from a prior run or external seeding
-        // (e.g. http_binary_e2e's `seed_store`). Errors are logged via
-        // the returned `ServiceError` form, but `new` is infallible by
-        // contract — bad tokens in the store would also have failed the
-        // old per-query rebuild, so we drop them silently here too.
-        let _ = svc.rehydrate_from_store();
-        svc
+        svc.rehydrate_from_store()?;
+        Ok(svc)
     }
 
-    /// Rehydrate the in-memory trust graph from the store. Called from
-    /// `new()` and exposed for tests / future use cases that need to
+    /// Fill the in-memory trust graph from the store. Called from
+    /// `try_new()` and exposed for tests / future use cases that need to
     /// re-sync after external store mutations. Returns the number of
-    /// tokens absorbed, or an error if the store cannot be read.
+    /// tokens absorbed, or an error if the store cannot be listed.
+    ///
+    /// One token that cannot be read does not stop the others. It is left
+    /// out, named in the log, and remembered: until it can be read,
+    /// [`Self::refuse_incomplete_lists`] applies.
     pub fn rehydrate_from_store(&mut self) -> Result<usize, ServiceError> {
-        let store_has_state = self.store.count_tokens(None).unwrap_or(0) > 0
-            || !self.store.revoked_set().unwrap_or_default().is_empty()
-            || !self.store.burned_set().unwrap_or_default().is_empty();
-        if !store_has_state {
-            return Ok(0);
-        }
+        let cannot_list = |e: StoreError| ServiceError::Store(e.to_string());
+        let jtis = self.store.list_tokens(None).map_err(cannot_list)?;
+        let revoked = self.store.revoked_set().map_err(cannot_list)?;
+        let burned = self.store.burned_set().map_err(cannot_list)?;
 
-        let jtis = self
-            .store
-            .list_tokens(None)
-            .map_err(|e| ServiceError::Store(e.to_string()))?;
         let mut tokens = Vec::with_capacity(jtis.len());
+        let mut skipped = BTreeSet::new();
         for jti in jtis {
-            let token = self
-                .store
-                .get_token(&jti)
-                .map_err(|e| ServiceError::Store(e.to_string()))?;
-            tokens.push(token);
+            match self.store.get_token(&jti) {
+                Ok(token) => tokens.push(token),
+                // Removed by the other half of the node since the listing.
+                Err(StoreError::NotFound(_)) => {}
+                Err(e) => {
+                    tracing::warn!(jti = %log_safe(&jti), "a stored record cannot be read: {e}");
+                    // One that was revoked gave nothing anyway.
+                    if !revoked.contains(&jti) {
+                        skipped.insert(jti);
+                    }
+                }
+            }
         }
         // Sort by kind so attestations are inserted before vouches
         // (vouches with vch_sum need their target attestation present),
@@ -800,6 +932,12 @@ impl<
             .write()
             .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
         for token in tokens {
+            // An older version stored what a peer sent. It is refused now
+            // and removed from the store by `seed_dag_from_store`.
+            if let Err(e) = token.payload.check_ids() {
+                tracing::warn!(jti = %log_safe(&token.payload.jti), "ignoring a stored record: {e}");
+                continue;
+            }
             // The graph's add_token re-validates signatures; duplicate
             // inserts are a no-op. We log and skip on rejection rather
             // than failing the whole rehydrate — bad tokens in the store
@@ -808,21 +946,103 @@ impl<
             // node may have stored; it must never re-enter the graph.
             if !dds_domain::user_auth_attestation_is_self_issued(&token.payload) {
                 tracing::warn!(
-                    jti = %token.payload.jti,
-                    issuer = %token.payload.iss,
-                    subject = %token.payload.sub,
+                    jti = %log_safe(&token.payload.jti),
+                    issuer = %log_safe(&token.payload.iss),
+                    subject = %log_safe(&token.payload.sub),
                     "rehydrate_from_store: skipping user-auth attestation that is not self-issued (iss != sub)"
                 );
                 continue;
             }
+            let jti = token.payload.jti.clone();
             if let Err(e) = g.add_token(token) {
-                tracing::warn!("rehydrate_from_store: skipping token: {e}");
+                tracing::warn!(jti = %log_safe(&jti), "rehydrate_from_store: skipping token: {e}");
+                // It was valid when it was stored, so its row is damaged.
+                if matches!(e, TrustError::TokenValidation(_)) && !revoked.contains(&jti) {
+                    skipped.insert(jti);
+                }
                 continue;
             }
             absorbed += 1;
         }
+        // The record of a revocation or a burn may be among the skipped
+        // ones, or have been removed as unreadable since.
+        g.restore_marks(&revoked, &burned);
+        if !skipped.is_empty() {
+            tracing::warn!(
+                skipped = skipped.len(),
+                loaded = absorbed,
+                "some stored records cannot be read by this version of DDS; the policy agents get \
+                 no lists until they can be. `dds status` says what to do"
+            );
+        }
+        // Look before the sweep: an approval that ran out while the node
+        // was off is the only record of how its subject became a root.
+        note_promotions(
+            &g,
+            &self.trusted_roots,
+            self.bootstrap_admin_urn.as_deref(),
+            &mut self.promoted_roots,
+        );
         let _ = g.sweep_expired();
+        drop(g);
+        self.skipped_records = skipped;
         Ok(absorbed)
+    }
+
+    /// The IDs of stored tokens that cannot be read: the row is damaged, or
+    /// a newer version of DDS wrote it. One is gone from here as soon as it
+    /// arrives again from another machine.
+    pub fn unreadable_records(&self) -> Vec<&str> {
+        let Ok(g) = self.trust_graph.read() else {
+            return self.skipped_records.iter().map(String::as_str).collect();
+        };
+        self.skipped_records
+            .iter()
+            .filter(|jti| is_unreadable(&self.store, &g, jti))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// A policy agent undoes whatever is missing from a list this node
+    /// signs, while an error makes it keep what it has. So there is no list
+    /// when a policy, or the right to publish it, may be among the records
+    /// that cannot be read, or when the node knows nothing at all, as after
+    /// its store was lost and before the other machines sent it again.
+    fn refuse_incomplete_lists(&self, g: &TrustGraph) -> Result<(), ServiceError> {
+        let unreadable = self
+            .skipped_records
+            .iter()
+            .filter(|jti| is_unreadable(&self.store, g, jti))
+            .count();
+        let (code, message, detail) = if unreadable > 0 {
+            (
+                RefusalCode::RecordsUnreadable,
+                format!(
+                    "The DDS node on this machine cannot read {}, so it cannot say which policies \
+                     and software apply here. Everything that is applied stays as it is. `{}` says \
+                     what to do.",
+                    counted(unreadable, "stored record", "stored records"),
+                    if cfg!(windows) {
+                        "dds status"
+                    } else {
+                        "sudo dds status"
+                    },
+                ),
+                format!("{unreadable} unreadable record(s) in the store"),
+            )
+        } else if g.attestation_count() == 0 {
+            (
+                RefusalCode::NothingKnownYet,
+                "The DDS node on this machine has no data of the domain yet, so it cannot say \
+                 which policies and software apply here. Everything that is applied stays as it \
+                 is. The data arrives when another machine of the domain is connected."
+                    .to_string(),
+                "the trust graph is empty".to_string(),
+            )
+        } else {
+            return Ok(());
+        };
+        Err(Refusal::error(code, message, detail))
     }
 
     /// Disable FIDO2 attestation verification (for test scenarios that
@@ -987,9 +1207,182 @@ impl<
         Ok(())
     }
 
-    /// Set the data directory for admin key storage.
+    /// Set the data directory for admin key storage and for the record of
+    /// identities created on this machine.
     pub fn set_data_dir(&mut self, path: PathBuf) {
+        self.local_identities = LocalIdentities::load(&path);
         self.data_dir = Some(path);
+    }
+
+    /// Tell the service when this node's admission certificate expires.
+    pub fn set_admission_expires_at(&mut self, expires_at: Option<u64>) {
+        self.admission_expires_at = expires_at;
+    }
+
+    /// Something in the config that weakens this node without stopping it.
+    /// The status reports it for as long as the node runs.
+    pub fn set_config_warning(&mut self, warning: Option<String>) {
+        self.config_warning = warning;
+    }
+
+    /// Tell the service whether audit logging is switched on
+    /// (`NodeConfig.domain.audit_log_enabled`).
+    pub fn set_audit_log_enabled(&mut self, enabled: bool) {
+        self.audit_log_enabled = enabled;
+    }
+
+    /// See [`Self::set_audit_log_enabled`].
+    pub fn audit_log_enabled(&self) -> bool {
+        self.audit_log_enabled
+    }
+
+    /// Record that `device_urn` is the identity of the machine this node
+    /// runs on, so `/v1/devices` can point at it.
+    pub fn remember_self_device(&mut self, device_urn: &str) {
+        if self.local_identities.device_urn.as_deref() == Some(device_urn) {
+            return;
+        }
+        self.local_identities.device_urn = Some(device_urn.to_string());
+        self.save_local_identities();
+    }
+
+    /// Find the identity this machine registered with a version that kept
+    /// no record of it, so that nothing registers the machine again.
+    ///
+    /// Every administrator of every machine can publish a device with this
+    /// host name, so the name proves nothing. Only this node's own signed
+    /// audit log says which registrations were made here.
+    pub fn recognise_self_device(&mut self, own_hostname: &str) {
+        if self.local_identities.device_urn.is_some() {
+            return;
+        }
+        let (Ok(devices), Ok(log)) = (self.list_devices(), self.store.list_audit_entries()) else {
+            return;
+        };
+        let node_urn = self.node_urn();
+        let made_here: BTreeSet<String> = log
+            .iter()
+            .filter(|e| e.action == "enroll.device" && e.node_urn == node_urn)
+            .filter(|e| e.verify().is_ok())
+            .filter_map(|e| Token::from_cbor(&e.token_bytes).ok())
+            .map(|t| t.payload.sub)
+            .collect();
+        let mut own = devices.iter().filter(|d| {
+            made_here.contains(&d.device_urn)
+                && !is_replication_test(&d.device_id, &d.tags)
+                && same_host(own_hostname, &d.hostname)
+        });
+        // With several, only the policy agent knows which one is in use.
+        if let (Some(device), None) = (own.next(), own.next()) {
+            tracing::info!(device = %device.device_urn, "recognised this machine's registration");
+            let urn = device.device_urn.clone();
+            self.remember_self_device(&urn);
+        }
+    }
+
+    /// The policy agent that reports to this node runs on this machine.
+    /// Machines enrolled before this was recorded are recognised by that.
+    pub fn note_reporting_device(&mut self, device_urn: &str) {
+        if self.local_identities.device_urn.is_none()
+            && self
+                .list_devices()
+                .is_ok_and(|all| all.iter().any(|d| d.device_urn == device_urn))
+        {
+            self.remember_self_device(device_urn);
+        }
+    }
+
+    fn remember_local_user(&mut self, urn: &str) {
+        if self.local_identities.user_urns.insert(urn.to_string()) {
+            self.save_local_identities();
+        }
+    }
+
+    /// Losing this file costs a marker in a list, never access, so a
+    /// failed write is logged and does not fail the request.
+    fn save_local_identities(&self) {
+        let Some(dir) = &self.data_dir else { return };
+        if let Err(e) = self.local_identities.save(dir) {
+            tracing::warn!(error = %e, "could not record which identities were created on this machine");
+        }
+    }
+
+    /// Make a token this node just signed live. The trust graph goes
+    /// first because it is what validates the token: storing one the graph
+    /// refuses reports success for something that never appears anywhere.
+    fn admit_local_token(&mut self, token: &Token) -> Result<(), ServiceError> {
+        {
+            let mut g = self
+                .trust_graph
+                .write()
+                .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
+            g.add_token(token.clone())
+                .map_err(|e| ServiceError::Store(format!("new token rejected: {e}")))?;
+        }
+        if let Err(e) = self.store.put_token(token) {
+            if let Ok(mut g) = self.trust_graph.write() {
+                g.remove_token(&token.payload.jti);
+            }
+            return Err(ServiceError::Store(e.to_string()));
+        }
+        Ok(())
+    }
+
+    /// The live enrollment of this security key, if there is one that
+    /// should stop a second registration.
+    ///
+    /// Any admitted peer can publish a copy of somebody's public
+    /// `credential_id`, so an entry counts only when an administrator
+    /// approved it or it was registered on this machine. Otherwise a peer
+    /// could block people from enrolling. One that runs out soon does not
+    /// count either: registering again is how it is renewed.
+    fn enrolment_of_key(
+        &self,
+        rp_id: &str,
+        credential_id: &str,
+    ) -> Result<Option<ExistingEnrolment>, ServiceError> {
+        let g = self
+            .trust_graph
+            .read()
+            .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
+        let mut pending = None;
+        for (token, doc) in live_user_enrolments(&g) {
+            if doc.rp_id != rp_id || !credential_ids_eq(&doc.credential_id, credential_id) {
+                continue;
+            }
+            if runs_out_soon(token.payload.exp) {
+                continue;
+            }
+            let urn = &token.payload.sub;
+            let approved = self.trusted_roots.contains(urn)
+                || g.attestation_is_vouched(urn, &token.payload_hash(), &self.trusted_roots);
+            let existing = ExistingEnrolment {
+                urn: urn.clone(),
+                display_name: doc.user_display_name,
+                enrolled_at: token.payload.iat,
+                approved,
+            };
+            if approved {
+                return Ok(Some(existing));
+            }
+            // Somebody whose approvals were all removed was offboarded and
+            // may be registered afresh.
+            let offboarded = !self.approvals(&g, urn).is_empty();
+            if !offboarded && self.local_identities.user_urns.contains(urn) {
+                pending = Some(existing);
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Add what the config file says about which roots were promoted.
+    pub fn set_promoted_roots(&mut self, urns: BTreeSet<String>) {
+        self.promoted_roots.extend(urns);
+    }
+
+    /// The trusted roots, and those of them an administrator promoted.
+    pub fn root_sets(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        (self.trusted_roots.clone(), self.promoted_roots.clone())
     }
 
     /// Set the config file path so trusted_roots changes can be persisted.
@@ -1030,6 +1423,13 @@ impl<
             arr.push(r.to_string());
         }
         doc["trusted_roots"] = toml_edit::value(arr);
+
+        if self.promoted_roots.is_empty() {
+            doc.remove("promoted_roots");
+        } else {
+            let promoted: toml_edit::Array = self.promoted_roots.iter().cloned().collect();
+            doc["promoted_roots"] = toml_edit::value(promoted);
+        }
 
         match &self.bootstrap_admin_urn {
             Some(urn) => {
@@ -1186,11 +1586,32 @@ impl<
         self.policy_engine.add_rule(rule);
     }
 
-    /// Enroll a user with FIDO2 attestation.
+    /// Enroll a user with FIDO2 attestation. Refuses a security key that
+    /// is already enrolled, because two entries for one key look the same
+    /// in every list and removing one leaves the other able to sign in.
     pub fn enroll_user(
         &mut self,
         req: EnrollUserRequest,
     ) -> Result<EnrollmentResult, ServiceError> {
+        self.enroll_user_inner(req, false)
+    }
+
+    /// [`Self::enroll_user`] for a deliberate second registration of the
+    /// same security key.
+    pub fn enroll_user_allowing_duplicate(
+        &mut self,
+        req: EnrollUserRequest,
+    ) -> Result<EnrollmentResult, ServiceError> {
+        self.enroll_user_inner(req, true)
+    }
+
+    fn enroll_user_inner(
+        &mut self,
+        req: EnrollUserRequest,
+        allow_duplicate: bool,
+    ) -> Result<EnrollmentResult, ServiceError> {
+        validate_label(&req.label)?;
+        validate_name("display_name", "a name to show in lists", &req.display_name)?;
         let mut credential_id = req.credential_id.clone();
         if self.verify_fido2 {
             // A-1 step-3: when the caller supplies raw clientDataJSON,
@@ -1205,9 +1626,7 @@ impl<
                 Some(id) => Some(
                     self.store
                         .consume_challenge(id, now_epoch())
-                        .map_err(|e| {
-                            ServiceError::Fido2(format!("enrollment challenge invalid: {e}"))
-                        })?
+                        .map_err(|e| challenge_error("enrollment challenge invalid", e))?
                         .to_vec(),
                 ),
                 None => None,
@@ -1257,6 +1676,13 @@ impl<
             credential_id =
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&parsed.credential_id);
         }
+        // After the attestation check, so only somebody holding the key
+        // learns whether it is enrolled.
+        if !allow_duplicate {
+            if let Some(existing) = self.enrolment_of_key(&req.rp_id, &credential_id)? {
+                return Err(existing.into_refusal());
+            }
+        }
         let user_ident = Identity::generate(&req.label, &mut rand::rngs::OsRng);
         let doc = UserAuthAttestation {
             credential_id,
@@ -1275,16 +1701,8 @@ impl<
         let cbor = token
             .to_cbor()
             .map_err(|e| ServiceError::Token(e.to_string()))?;
-        self.store
-            .put_token(&token)
-            .map_err(|e| ServiceError::Store(e.to_string()))?;
-        {
-            let mut g = self
-                .trust_graph
-                .write()
-                .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
-            let _ = g.add_token(token.clone());
-        }
+        self.admit_local_token(&token)?;
+        self.remember_local_user(&user_ident.id.to_urn());
 
         // Z-3 Phase A.1: user enrollment is a state-mutating action; record it.
         self.emit_local_audit("enroll.user", cbor.clone(), None);
@@ -1306,26 +1724,34 @@ impl<
         &mut self,
         req: EnrollDeviceRequest,
     ) -> Result<EnrollmentResult, ServiceError> {
+        validate_label(&req.label)?;
+        validate_name("hostname", "the name of the computer", &req.hostname)?;
         // Validate tags: reject empty, overly long, or control-char tags.
         for tag in &req.tags {
-            if tag.is_empty() || tag.len() > 128 || tag.chars().any(|c| c.is_control()) {
-                return Err(ServiceError::Domain(format!(
-                    "invalid tag: must be 1-128 printable characters, got {:?}",
-                    tag
-                )));
+            if tag.is_empty() || tag.len() > 128 || tag.chars().any(can_forge) {
+                return Err(Refusal::error(
+                    RefusalCode::InvalidRequest,
+                    "A device tag must be 1 to 128 characters without line breaks. \
+                     Nothing was registered.",
+                    format!("invalid tag: must be 1-128 printable characters, got {tag:?}"),
+                ));
             }
         }
         if req.tags.len() > 32 {
-            return Err(ServiceError::Domain(
-                "too many tags: maximum 32".to_string(),
+            return Err(Refusal::error(
+                RefusalCode::InvalidRequest,
+                "A device can have at most 32 tags. Nothing was registered.",
+                "too many tags: maximum 32",
             ));
         }
         if let Some(ref ou) = req.org_unit {
-            if ou.is_empty() || ou.len() > 128 || ou.chars().any(|c| c.is_control()) {
-                return Err(ServiceError::Domain(format!(
-                    "invalid org_unit: must be 1-128 printable characters, got {:?}",
-                    ou
-                )));
+            if ou.is_empty() || ou.len() > 128 || ou.chars().any(can_forge) {
+                return Err(Refusal::error(
+                    RefusalCode::InvalidRequest,
+                    "The org_unit must be 1 to 128 characters without line breaks, or left out. \
+                     Nothing was registered.",
+                    format!("invalid org_unit: must be 1-128 printable characters, got {ou:?}"),
+                ));
             }
         }
 
@@ -1355,16 +1781,7 @@ impl<
         let cbor = token
             .to_cbor()
             .map_err(|e| ServiceError::Token(e.to_string()))?;
-        self.store
-            .put_token(&token)
-            .map_err(|e| ServiceError::Store(e.to_string()))?;
-        {
-            let mut g = self
-                .trust_graph
-                .write()
-                .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
-            let _ = g.add_token(token.clone());
-        }
+        self.admit_local_token(&token)?;
 
         // Z-3 Phase A.1: device enrollment is a state-mutating action; record it.
         self.emit_local_audit("enroll.device", cbor.clone(), None);
@@ -1408,8 +1825,8 @@ impl<
         };
 
         if granted.is_empty() {
-            return Err(ServiceError::Domain(
-                "subject has no granted purposes; cannot issue session".to_string(),
+            return Err(not_approved(
+                "subject has no granted purposes; cannot issue session",
             ));
         }
 
@@ -1476,6 +1893,14 @@ impl<
         resource: &str,
         action: &str,
     ) -> Result<PolicyResult, ServiceError> {
+        // Without rules the engine denies everybody, which reads like an
+        // answer about this person. Say that it is not one.
+        if self.policy_engine.rules().is_empty() {
+            return Ok(PolicyResult {
+                allowed: false,
+                reason: NO_ACCESS_RULES_REASON.to_string(),
+            });
+        }
         // Shared in-memory trust graph is the source of truth (see B5b
         // note on `LocalService::new`); take a read lock for the eval.
         let g = self
@@ -1507,8 +1932,8 @@ impl<
     // (C-3). Two ways that capability is established:
     //   * the node is a domain trusted root -> it can self-vouch the
     //     capability inline (touchless), or
-    //   * an admin (a trusted root) vouches the node URN once via
-    //     `dds admin vouch` (FIDO2).
+    //   * an admin (a trusted root) vouches the node URN once with their
+    //     security key (see [`grant_command`]).
     // `plan_policy_publish` picks the right ordered token batch, or fails
     // closed with the exact grant command when neither applies.
 
@@ -1529,6 +1954,129 @@ impl<
         )
     }
 
+    /// When this node's permission to publish under `purpose` runs out,
+    /// and with it everything it published. `None` when there is no end to
+    /// warn about: a trusted root renews it while publishing.
+    pub fn publishing_ends(&self, purpose: &str) -> Option<u64> {
+        if self.node_is_trusted_root() {
+            return None;
+        }
+        self.publishing_right_expiry(purpose)
+    }
+
+    fn publishing_right_expiry(&self, purpose: &str) -> Option<u64> {
+        let g = self.trust_graph.read().ok()?;
+        g.purpose_expiry(&self.node_urn(), purpose, &self.trusted_roots)
+    }
+
+    /// Refuse unless this node may publish documents that need `purpose`.
+    pub fn require_publisher(&self, purpose: &str) -> Result<(), ServiceError> {
+        if self.node_has_publisher_capability(purpose) || self.node_is_trusted_root() {
+            return Ok(());
+        }
+        Err(self.publisher_refusal(purpose))
+    }
+
+    /// The revision of a policy (or software assignment) that is current as
+    /// far as this node knows, whoever published it: also when it is
+    /// Disabled and whatever machines it is scoped to. Anything published
+    /// below its version can never take effect.
+    pub fn current_policy(
+        &self,
+        platform: PolicyPlatform,
+        policy_id: &str,
+    ) -> Result<Option<CurrentPolicy>, ServiceError> {
+        let g = self
+            .trust_graph
+            .read()
+            .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
+        let to_json = |v: serde_json::Result<serde_json::Value>| {
+            v.map_err(|e| ServiceError::Store(format!("policy to JSON: {e}")))
+        };
+        let expires_at = |jti: &str, issuer: &str| {
+            let signature = g
+                .attestations_iter()
+                .find(|t| t.payload.jti == jti)
+                .and_then(|t| t.payload.exp);
+            let permission = g.purpose_expiry(issuer, platform.purpose(), &self.trusted_roots);
+            signature.into_iter().chain(permission).min()
+        };
+        macro_rules! find {
+            ($list:expr) => {
+                match $list
+                    .into_iter()
+                    .find(|p| p.document.policy_id == policy_id)
+                {
+                    None => None,
+                    Some(mut p) => Some(CurrentPolicy {
+                        iat: p.iat,
+                        published_at: p.document.published_at.take().unwrap_or(p.iat),
+                        expires_at: expires_at(&p.jti, &p.issuer),
+                        version: p.document.version.into(),
+                        enforcement: p.document.enforcement.clone(),
+                        document: to_json(serde_json::to_value(&p.document))?,
+                        jti: p.jti,
+                        issuer_urn: p.issuer,
+                    }),
+                }
+            };
+        }
+        Ok(match platform {
+            PolicyPlatform::Windows => find!(self.current_windows_policies(&g)),
+            PolicyPlatform::MacOs => find!(self.current_macos_policies(&g)),
+            PolicyPlatform::Linux => find!(self.current_linux_policies(&g)),
+            PolicyPlatform::Software => {
+                let of_package = self
+                    .authorized_software(&g)
+                    .into_iter()
+                    .filter(|s| s.document.package_id == policy_id)
+                    .collect();
+                match supersede_software(of_package).pop() {
+                    None => None,
+                    Some(mut p) => Some(CurrentPolicy {
+                        iat: p.iat,
+                        published_at: p.document.published_at.take().unwrap_or(p.iat),
+                        expires_at: expires_at(&p.jti, &p.issuer),
+                        version: p.document.version.clone().into(),
+                        enforcement: p.document.enforcement.clone(),
+                        document: to_json(serde_json::to_value(&p.document))?,
+                        jti: p.jti,
+                        issuer_urn: p.issuer,
+                    }),
+                }
+            }
+        })
+    }
+
+    /// Enrolled machines a document for `platform` with this scope reaches
+    /// today, by the same rules the agent listings use.
+    pub fn devices_in_scope(
+        &self,
+        platform: PolicyPlatform,
+        scope: &PolicyScope,
+    ) -> Result<Vec<EnrolledDevice>, ServiceError> {
+        let devices = self.list_devices()?;
+        let g = self
+            .trust_graph
+            .read()
+            .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
+        Ok(devices
+            .into_iter()
+            .filter(|d| platform.may_run_on(&d.os))
+            .filter(|d| {
+                let (tags, ou) = self.device_targeting_facts_gated(&g, &d.device_urn);
+                scope_matches(scope, &d.device_urn, &tags, ou.as_deref())
+            })
+            .collect())
+    }
+
+    /// Whether anybody with this URN is enrolled as a user.
+    pub fn is_enrolled_user(&self, urn: &str) -> bool {
+        self.trust_graph
+            .read()
+            .is_ok_and(|g| live_user_enrolments(&g).any(|(t, _)| t.payload.sub == urn))
+    }
+
     /// Report the node's publish authorization for `purpose`.
     pub fn publisher_status(&self, purpose: &str) -> PublisherStatus {
         let has_capability = self.node_has_publisher_capability(purpose);
@@ -1541,11 +2089,7 @@ impl<
             // A root can bootstrap the capability inline on first publish;
             // a non-root that already holds it can publish directly.
             can_publish: has_capability || is_trusted_root,
-            grant_command: format!(
-                "dds admin vouch --subject-urn {} --purpose {}",
-                self.node_identity.id.to_urn(),
-                purpose
-            ),
+            grant_command: grant_command(&self.node_identity.id.to_urn(), purpose),
         }
     }
 
@@ -1595,7 +2139,19 @@ impl<
         &self,
         doc: &D,
     ) -> Result<Token, ServiceError> {
+        self.build_attestation_after(doc, 0)
+    }
+
+    /// [`Self::build_policy_attestation`] with an issue time later than
+    /// `previous_iat`. Among software assignments the newest one wins, and
+    /// two made within one second would be decided by chance.
+    pub fn build_attestation_after<D: DomainDocument>(
+        &self,
+        doc: &D,
+        previous_iat: u64,
+    ) -> Result<Token, ServiceError> {
         let mut payload = self.make_attest_payload(&self.node_identity);
+        payload.iat = payload.iat.max(previous_iat.saturating_add(1));
         doc.embed(&mut payload)
             .map_err(|e| ServiceError::Domain(e.to_string()))?;
         Token::sign(payload, &self.node_identity.signing_key)
@@ -1607,29 +2163,54 @@ impl<
     ///   * capability already held  -> `[policy_token]`
     ///   * node is a trusted root   -> `[self_attest, self_vouch, policy_token]`
     ///   * otherwise                -> fail closed with the grant command.
+    ///
+    /// A trusted root whose capability runs out soon gives itself a new
+    /// one: the policy would stop applying together with the capability,
+    /// long before its own signature runs out.
     pub fn plan_policy_publish(
         &self,
         policy_token: Token,
         purpose: &str,
     ) -> Result<Vec<Token>, ServiceError> {
-        if self.node_has_publisher_capability(purpose) {
+        let is_root = self.node_is_trusted_root();
+        if self.node_has_publisher_capability(purpose)
+            && !(is_root && runs_out_soon(self.publishing_right_expiry(purpose)))
+        {
             return Ok(vec![policy_token]);
         }
-        if self.node_is_trusted_root() {
+        if is_root {
             let attest = self.build_node_self_attestation()?;
             let attest_hash = attest.payload_hash();
             let vouch = self.build_node_self_vouch(&attest_hash, purpose)?;
             return Ok(vec![attest, vouch, policy_token]);
         }
-        Err(ServiceError::Trust(format!(
-            "node '{}' is not authorized to publish policy (purpose {}). One-time setup: \
-             (1) run `dds policy publisher-init` to publish this node's identity, then \
-             (2) an admin runs `dds admin vouch --subject-urn {} --purpose {}`.",
-            self.node_identity.id.to_urn(),
-            purpose,
-            self.node_identity.id.to_urn(),
-            purpose
-        )))
+        Err(self.publisher_refusal(purpose))
+    }
+
+    /// The refusal for publishing `purpose` from a node that may not, with
+    /// commands that can be pasted as they are.
+    fn publisher_refusal(&self, purpose: &str) -> ServiceError {
+        let urn = self.node_identity.id.to_urn();
+        let command = grant_command(&urn, purpose);
+        let platform = PolicyPlatform::for_purpose(purpose)
+            .map(PolicyPlatform::as_str)
+            .unwrap_or("windows");
+        let sudo = if cfg!(windows) { "" } else { "sudo " };
+        let what = match platform {
+            "software" => "software assignments".to_string(),
+            p => format!("{p} policies"),
+        };
+        Refusal::with_facts(
+            RefusalCode::PublisherNotAuthorized,
+            format!(
+                "This machine is not allowed to publish {what} yet. One-time setup: \
+                 1) On this machine run: {sudo}dds policy publisher-init --platform {platform}. \
+                 2) An administrator approves it with their security key: {command}. \
+                 Then publish again."
+            ),
+            format!("node '{urn}' is not authorized to publish policy (purpose {purpose})"),
+            vec![("grant_command", command.into())],
+        )
     }
 
     /// True iff `admin_setup` would currently pass its C-2 gate:
@@ -1792,15 +2373,47 @@ impl<
             .read()
             .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
 
+        self.refuse_incomplete_lists(&g)?;
         let (device_tags, device_ou) = self.device_targeting_facts_gated(&g, device_urn);
+        let out = self.current_windows_policies(&g);
+        // **S2 (2026-09-08 follow-up review)**: only now, after the true
+        // current revision per `policy_id` has been picked, drop winners
+        // that are `Disabled` or that don't target this device. Doing
+        // this filtering before supersession let an old Enforce/in-scope
+        // revision keep applying after a newer Disabled or out-of-scope
+        // revision of the same `policy_id` was published, because the
+        // newer revision never reached supersession to displace it.
+        let out: Vec<ApplicableWindowsPolicy> = out
+            .into_iter()
+            .filter(|p| !matches!(p.document.enforcement, Enforcement::Disabled))
+            .filter(|p| {
+                scope_matches(
+                    &p.document.scope,
+                    device_urn,
+                    &device_tags,
+                    device_ou.as_deref(),
+                )
+            })
+            .collect();
+        Ok(out)
+    }
 
+    /// The current revision of every windows policy this node would honour:
+    /// signed by an authorized publisher, one winner per `policy_id`,
+    /// *before* the Disabled and scope filters. Shared by the agent
+    /// listing above and by the publish path, so "which version is
+    /// current" has one answer.
+    fn current_windows_policies(&self, g: &TrustGraph) -> Vec<ApplicableWindowsPolicy> {
         let mut out = Vec::new();
         for token in g.attestations_iter() {
             if g.is_revoked(&token.payload.jti) || g.is_burned(&token.payload.iss) {
                 continue;
             }
             let doc = match WindowsPolicyDocument::extract(&token.payload) {
-                Ok(Some(d)) => d,
+                Ok(Some(mut d)) => {
+                    not_after(&mut d.published_at, token.payload.iat);
+                    d
+                }
                 Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!(jti = %token.payload.jti, "policy decode failed: {e}");
@@ -1821,7 +2434,7 @@ impl<
             // candidate: an unauthorized publisher's token must never be
             // able to compete for "current revision" status.
             if !self.has_purpose_observed(
-                &g,
+                g,
                 &token.payload.iss,
                 dds_core::token::purpose::POLICY_PUBLISHER_WINDOWS,
             ) {
@@ -1854,27 +2467,7 @@ impl<
         }
         // B-4: collapse duplicates by `policy_id`, keep the winner,
         // emit in stable (policy_id-sorted) order.
-        let out = supersede_windows_policies(out);
-        // **S2 (2026-09-08 follow-up review)**: only now, after the true
-        // current revision per `policy_id` has been picked, drop winners
-        // that are `Disabled` or that don't target this device. Doing
-        // this filtering before supersession let an old Enforce/in-scope
-        // revision keep applying after a newer Disabled or out-of-scope
-        // revision of the same `policy_id` was published, because the
-        // newer revision never reached supersession to displace it.
-        let out: Vec<ApplicableWindowsPolicy> = out
-            .into_iter()
-            .filter(|p| !matches!(p.document.enforcement, Enforcement::Disabled))
-            .filter(|p| {
-                scope_matches(
-                    &p.document.scope,
-                    device_urn,
-                    &device_tags,
-                    device_ou.as_deref(),
-                )
-            })
-            .collect();
-        Ok(out)
+        supersede_windows_policies(out)
     }
 
     /// List every `MacOsPolicyDocument` whose scope matches the given
@@ -1894,15 +2487,42 @@ impl<
             .read()
             .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
 
+        self.refuse_incomplete_lists(&g)?;
         let (device_tags, device_ou) = self.device_targeting_facts_gated(&g, device_urn);
+        let out = self.current_macos_policies(&g);
+        // **S2 (2026-09-08 follow-up review)**: filter the picked winners
+        // — not the pre-supersession candidates — for Disabled and scope.
+        let out: Vec<ApplicableMacOsPolicy> = out
+            .into_iter()
+            .filter(|p| !matches!(p.document.enforcement, Enforcement::Disabled))
+            .filter(|p| {
+                scope_matches(
+                    &p.document.scope,
+                    device_urn,
+                    &device_tags,
+                    device_ou.as_deref(),
+                )
+            })
+            .collect();
+        Ok(out)
+    }
 
+    /// The current revision of every macos policy this node would honour:
+    /// signed by an authorized publisher, one winner per `policy_id`,
+    /// *before* the Disabled and scope filters. Shared by the agent
+    /// listing above and by the publish path, so "which version is
+    /// current" has one answer.
+    fn current_macos_policies(&self, g: &TrustGraph) -> Vec<ApplicableMacOsPolicy> {
         let mut out = Vec::new();
         for token in g.attestations_iter() {
             if g.is_revoked(&token.payload.jti) || g.is_burned(&token.payload.iss) {
                 continue;
             }
             let doc = match MacOsPolicyDocument::extract(&token.payload) {
-                Ok(Some(d)) => d,
+                Ok(Some(mut d)) => {
+                    not_after(&mut d.published_at, token.payload.iat);
+                    d
+                }
                 Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!(jti = %token.payload.jti, "macos policy decode failed: {e}");
@@ -1914,7 +2534,7 @@ impl<
             // stay HERE, before a token is even considered a supersession
             // candidate — see **S2 (2026-09-08 follow-up review)** below.
             if !self.has_purpose_observed(
-                &g,
+                g,
                 &token.payload.iss,
                 dds_core::token::purpose::POLICY_PUBLISHER_MACOS,
             ) {
@@ -1939,22 +2559,7 @@ impl<
                 document: doc,
             });
         }
-        let out = supersede_macos_policies(out);
-        // **S2 (2026-09-08 follow-up review)**: filter the picked winners
-        // — not the pre-supersession candidates — for Disabled and scope.
-        let out: Vec<ApplicableMacOsPolicy> = out
-            .into_iter()
-            .filter(|p| !matches!(p.document.enforcement, Enforcement::Disabled))
-            .filter(|p| {
-                scope_matches(
-                    &p.document.scope,
-                    device_urn,
-                    &device_tags,
-                    device_ou.as_deref(),
-                )
-            })
-            .collect();
-        Ok(out)
+        supersede_macos_policies(out)
     }
 
     /// List every `LinuxPolicyDocument` whose scope matches the given
@@ -1970,15 +2575,42 @@ impl<
             .read()
             .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
 
+        self.refuse_incomplete_lists(&g)?;
         let (device_tags, device_ou) = self.device_targeting_facts_gated(&g, device_urn);
+        let out = self.current_linux_policies(&g);
+        // **S2 (2026-09-08 follow-up review)**: filter the picked winners
+        // — not the pre-supersession candidates — for Disabled and scope.
+        let out: Vec<ApplicableLinuxPolicy> = out
+            .into_iter()
+            .filter(|p| !matches!(p.document.enforcement, Enforcement::Disabled))
+            .filter(|p| {
+                scope_matches(
+                    &p.document.scope,
+                    device_urn,
+                    &device_tags,
+                    device_ou.as_deref(),
+                )
+            })
+            .collect();
+        Ok(out)
+    }
 
+    /// The current revision of every linux policy this node would honour:
+    /// signed by an authorized publisher, one winner per `policy_id`,
+    /// *before* the Disabled and scope filters. Shared by the agent
+    /// listing above and by the publish path, so "which version is
+    /// current" has one answer.
+    fn current_linux_policies(&self, g: &TrustGraph) -> Vec<ApplicableLinuxPolicy> {
         let mut out = Vec::new();
         for token in g.attestations_iter() {
             if g.is_revoked(&token.payload.jti) || g.is_burned(&token.payload.iss) {
                 continue;
             }
             let doc = match LinuxPolicyDocument::extract(&token.payload) {
-                Ok(Some(d)) => d,
+                Ok(Some(mut d)) => {
+                    not_after(&mut d.published_at, token.payload.iat);
+                    d
+                }
                 Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!(jti = %token.payload.jti, "linux policy decode failed: {e}");
@@ -1990,7 +2622,7 @@ impl<
             // stay HERE, before a token is even considered a supersession
             // candidate — see **S2 (2026-09-08 follow-up review)** below.
             if !self.has_purpose_observed(
-                &g,
+                g,
                 &token.payload.iss,
                 dds_core::token::purpose::POLICY_PUBLISHER_LINUX,
             ) {
@@ -2015,22 +2647,7 @@ impl<
                 document: doc,
             });
         }
-        let out = supersede_linux_policies(out);
-        // **S2 (2026-09-08 follow-up review)**: filter the picked winners
-        // — not the pre-supersession candidates — for Disabled and scope.
-        let out: Vec<ApplicableLinuxPolicy> = out
-            .into_iter()
-            .filter(|p| !matches!(p.document.enforcement, Enforcement::Disabled))
-            .filter(|p| {
-                scope_matches(
-                    &p.document.scope,
-                    device_urn,
-                    &device_tags,
-                    device_ou.as_deref(),
-                )
-            })
-            .collect();
-        Ok(out)
+        supersede_linux_policies(out)
     }
 
     /// List every `SoftwareAssignment` whose scope matches the given
@@ -2056,15 +2673,43 @@ impl<
             .read()
             .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
 
+        self.refuse_incomplete_lists(&g)?;
         let (device_tags, device_ou) = self.device_targeting_facts_gated(&g, device_urn);
 
+        // Unlike policies, one package may be assigned to different groups
+        // of machines at the same time, so scope is applied first here.
+        let out = self
+            .authorized_software(&g)
+            .into_iter()
+            .filter(|s| {
+                scope_matches(
+                    &s.document.scope,
+                    device_urn,
+                    &device_tags,
+                    device_ou.as_deref(),
+                )
+            })
+            .collect();
+        // S2 as for policies: what is withdrawn is decided by the newest
+        // assignment. The agents would install a Disabled one.
+        let mut out = supersede_software(out);
+        out.retain(|s| !matches!(s.document.enforcement, Enforcement::Disabled));
+        Ok(out)
+    }
+
+    /// Every software assignment signed by an authorized publisher, for
+    /// any scope and with older ones still in the list.
+    fn authorized_software(&self, g: &TrustGraph) -> Vec<ApplicableSoftware> {
         let mut out = Vec::new();
         for token in g.attestations_iter() {
             if g.is_revoked(&token.payload.jti) || g.is_burned(&token.payload.iss) {
                 continue;
             }
             let doc = match SoftwareAssignment::extract(&token.payload) {
-                Ok(Some(d)) => d,
+                Ok(Some(mut d)) => {
+                    not_after(&mut d.published_at, token.payload.iat);
+                    d
+                }
                 Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!(jti = %token.payload.jti, "software decode failed: {e}");
@@ -2090,7 +2735,7 @@ impl<
             }
             // C-3: same publisher capability gate.
             if !self.has_purpose_observed(
-                &g,
+                g,
                 &token.payload.iss,
                 dds_core::token::purpose::SOFTWARE_PUBLISHER,
             ) {
@@ -2101,9 +2746,6 @@ impl<
                 );
                 continue;
             }
-            if !scope_matches(&doc.scope, device_urn, &device_tags, device_ou.as_deref()) {
-                continue;
-            }
             out.push(ApplicableSoftware {
                 jti: token.payload.jti.clone(),
                 issuer: token.payload.iss.clone(),
@@ -2111,8 +2753,7 @@ impl<
                 document: doc,
             });
         }
-        let out = supersede_software(out);
-        Ok(out)
+        out
     }
 
     /// Resolve the local Windows account a subject is allowed to claim on
@@ -2125,8 +2766,10 @@ impl<
         session_token_cbor: &[u8],
     ) -> Result<WindowsAccountClaim, ServiceError> {
         if device_urn.trim().is_empty() {
-            return Err(ServiceError::Domain(
-                "device_urn is required for windows account claim".into(),
+            return Err(Refusal::error(
+                RefusalCode::InvalidRequest,
+                "Missing field device_urn.",
+                "device_urn is required for windows account claim",
             ));
         }
 
@@ -2138,11 +2781,15 @@ impl<
 
         let session = self.validate_local_session_token(session_token_cbor)?;
         if self.require_uv_for_account_claim && !session.mfa_verified {
-            return Err(ServiceError::Trust(format!(
-                "windows account claim for subject '{}' requires user verification \
-                 (PIN / biometric); the session was minted from a presence-only assertion",
-                session.subject_urn
-            )));
+            return Err(Refusal::error(
+                RefusalCode::PinRequired,
+                SIGN_IN_NEEDS_PIN,
+                format!(
+                    "windows account claim for subject '{}' requires user verification \
+                     (PIN / biometric); the session was minted from a presence-only assertion",
+                    session.subject_urn
+                ),
+            ));
         }
         let subject_urn = session.subject_urn;
 
@@ -2175,18 +2822,28 @@ impl<
         }
 
         if matches.is_empty() {
-            return Err(ServiceError::Policy(format!(
-                "no claimable windows account for subject '{}' on device '{}'",
-                subject_urn, device_urn
-            )));
+            return Err(Refusal::error(
+                RefusalCode::NoAccountPolicy,
+                "You are approved, but no Windows account is set up for you on this computer. \
+                 Ask your administrator to publish an account policy for you that covers this \
+                 computer, wait a minute, then sign in again.",
+                format!(
+                    "no claimable windows account for subject '{subject_urn}' on device '{device_urn}'"
+                ),
+            ));
         }
 
         let claim = matches.remove(0);
         if matches.iter().any(|other| other != &claim) {
-            return Err(ServiceError::Policy(format!(
-                "multiple conflicting windows account claims for subject '{}' on device '{}'",
-                subject_urn, device_urn
-            )));
+            return Err(Refusal::error(
+                RefusalCode::AccountPolicyConflict,
+                "Two account policies for this computer give you different Windows accounts, so \
+                 DDS cannot tell which one to use. Ask your administrator to keep only one.",
+                format!(
+                    "multiple conflicting windows account claims for subject '{subject_urn}' on \
+                     device '{device_urn}'"
+                ),
+            ));
         }
 
         if claim.username.trim().is_empty() {
@@ -2264,8 +2921,10 @@ impl<
         username: &str,
     ) -> Result<LinuxAccountLoginOptions, ServiceError> {
         if device_urn.trim().is_empty() || username.trim().is_empty() {
-            return Err(ServiceError::Domain(
-                "device_urn and username are required".into(),
+            return Err(Refusal::error(
+                RefusalCode::InvalidRequest,
+                "Missing field: both device_urn and username are needed.",
+                "device_urn and username are required",
             ));
         }
         let subjects = self.linux_account_subjects(device_urn, username)?;
@@ -2317,18 +2976,24 @@ impl<
         username: &str,
     ) -> Result<LinuxAccountAuthorization, ServiceError> {
         if device_urn.trim().is_empty() || username.trim().is_empty() {
-            return Err(ServiceError::Domain(
-                "device_urn and username are required".into(),
+            return Err(Refusal::error(
+                RefusalCode::InvalidRequest,
+                "Missing field: both device_urn and username are needed.",
+                "device_urn and username are required",
             ));
         }
         self.reconcile_trusted_roots();
         let session = self.validate_local_session_token(session_token_cbor)?;
         if self.require_uv_for_account_claim && !session.mfa_verified {
-            return Err(ServiceError::Trust(format!(
-                "login as '{username}' for subject '{}' requires user verification \
-                 (PIN / biometric); the session was minted from a presence-only assertion",
-                session.subject_urn
-            )));
+            return Err(Refusal::error(
+                RefusalCode::PinRequired,
+                SIGN_IN_NEEDS_PIN,
+                format!(
+                    "login as '{username}' for subject '{}' requires user verification \
+                     (PIN / biometric); the session was minted from a presence-only assertion",
+                    session.subject_urn
+                ),
+            ));
         }
         let subject_urn = session.subject_urn;
         let subjects = self.linux_account_subjects(device_urn, username)?;
@@ -2338,9 +3003,15 @@ impl<
                 username: username.to_owned(),
                 policy_id,
             }),
-            None => Err(ServiceError::Policy(format!(
-                "subject '{subject_urn}' is not authorized to log in as '{username}' on device '{device_urn}'"
-            ))),
+            None => Err(Refusal::error(
+                RefusalCode::NoAccountPolicy,
+                "You are approved, but no policy lets you use this account on this computer. Ask \
+                 your administrator to publish an account policy that names you for it, wait a \
+                 minute, then sign in again.",
+                format!(
+                    "subject '{subject_urn}' is not authorized to log in as '{username}' on device '{device_urn}'"
+                ),
+            )),
         }
     }
 
@@ -2424,6 +3095,31 @@ impl<
     /// equivalent only if the client emits byte-identical JSON).
     fn verify_assertion_common(
         &mut self,
+        credential_id: &str,
+        challenge_id: &str,
+        client_data_hash: &[u8],
+        client_data_json: Option<&[u8]>,
+        authenticator_data: &[u8],
+        signature: &[u8],
+    ) -> Result<CommonAssertionOutput, ServiceError> {
+        self.verify_assertion_as(
+            false,
+            credential_id,
+            challenge_id,
+            client_data_hash,
+            client_data_json,
+            authenticator_data,
+            signature,
+        )
+    }
+
+    /// [`Self::verify_assertion_common`]; `as_admin` says that the person
+    /// is acting as an administrator, which decides whose entry is meant
+    /// when the credential ID occurs in several.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_assertion_as(
+        &mut self,
+        as_admin: bool,
         credential_id: &str,
         challenge_id: &str,
         client_data_hash: &[u8],
@@ -2566,12 +3262,23 @@ impl<
             // **S3 (2026-09-08 follow-up review)**: among the candidates,
             // prefer whichever is currently vouched over the (possibly
             // earlier-sorting) first match.
-            let mut vouched: Vec<&Candidate> = candidates
-                .iter()
-                .filter(|c| g.attestation_is_vouched(&c.sub, &c.attest_hash, &self.trusted_roots))
-                .collect();
-            vouched.sort_by(|a, b| a.jti.cmp(&b.jti));
-            let winner = vouched.into_iter().next().or(candidates.first());
+            //
+            // The first administrator is vouched for by nobody, so for an
+            // administrator's action the trusted list counts before that:
+            // otherwise a peer's copy of the credential ID, or an ordinary
+            // entry of the same person, would shut them out. Nobody can
+            // issue a registration under a trusted URN but its owner.
+            let winner = candidates.iter().min_by_key(|c| {
+                let is_first_admin = self.bootstrap_admin_urn.as_deref() == Some(c.sub.as_str());
+                let rank = if as_admin && self.trusted_roots.contains(&c.sub) {
+                    if is_first_admin { 0 } else { 1 }
+                } else if g.attestation_is_vouched(&c.sub, &c.attest_hash, &self.trusted_roots) {
+                    2
+                } else {
+                    3
+                };
+                (rank, c.jti.as_str())
+            });
 
             let (sub, rp_id, attest_hash, attestation_object, client_data_hash) = winner
                 .map(|c| {
@@ -2657,7 +3364,7 @@ impl<
             let challenge_bytes = self
                 .store
                 .consume_challenge(challenge_id, now)
-                .map_err(|e| ServiceError::Fido2(format!("challenge invalid: {e}")))?;
+                .map_err(|e| challenge_error("challenge invalid", e))?;
             let expected_challenge_b64url = URL_SAFE_NO_PAD.encode(challenge_bytes.as_slice());
             let expected_origin = format!("https://{enrolled_rp_id}");
 
@@ -2817,7 +3524,9 @@ impl<
                 &out.attestation_hash,
                 &self.trusted_roots,
             ) {
-                return Err(ServiceError::Trust(format!(
+                // The signature has verified by now, so the caller holds
+                // the key and may learn that it is not approved.
+                return Err(not_approved(format!(
                     "credential attestation for subject '{}' is not the enrollment \
                      referenced by any active vouch; refusing session",
                     out.subject_urn
@@ -2862,7 +3571,10 @@ impl<
             .read()
             .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
 
-        let mut users = Vec::new();
+        let mut users: Vec<EnrolledUser> = Vec::new();
+        // A renewed registration is listed once, with its newest end:
+        // the row of each person's key, and when its registration ends.
+        let mut rows: BTreeMap<(String, String), (usize, u64)> = BTreeMap::new();
         for token in g.attestations_iter() {
             if g.is_revoked(&token.payload.jti) || g.is_burned(&token.payload.iss) {
                 continue;
@@ -2879,21 +3591,37 @@ impl<
             let vouched = !g
                 .purposes_for(&token.payload.sub, &self.trusted_roots)
                 .is_empty();
-            // Offboarded = HAD a vouch, and no live one remains. A
-            // never-vouched (pending) user has an empty summary list
+            // Offboarded = HAD an approval, and no live one remains. A
+            // never-approved (pending) user has an empty summary list
             // and stays visible so the approval flow can find them.
-            let summaries = g.vouch_summaries_for_subject(&token.payload.sub);
+            let summaries = self.approvals(&g, &token.payload.sub);
             let revoked = !summaries.is_empty() && summaries.iter().all(|s| s.revoked || s.expired);
             if revoked && !include_revoked {
                 continue;
             }
-            users.push(EnrolledUser {
+            let row = EnrolledUser {
                 subject_urn: token.payload.sub.clone(),
                 display_name: doc.user_display_name.clone(),
                 credential_id: doc.credential_id.clone(),
                 vouched,
                 revoked,
-            });
+                is_admin: self.trusted_roots.contains(&token.payload.sub),
+                expires_at: self.access_expiry(&g, token),
+            };
+            let ends = token.payload.exp.unwrap_or(u64::MAX);
+            match rows.entry((row.subject_urn.clone(), row.credential_id.clone())) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert((users.len(), ends));
+                    users.push(row);
+                }
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    let (at, until) = *e.get();
+                    if ends > until {
+                        e.insert((at, ends));
+                        users[at] = row;
+                    }
+                }
+            }
         }
         Ok(users)
     }
@@ -2916,7 +3644,7 @@ impl<
         // newest `iat`, rather than once per historical token.
         let mut devices: std::collections::HashMap<String, (u64, EnrolledDevice)> =
             std::collections::HashMap::new();
-        let self_urn = self.node_urn();
+        let self_urn = self.local_identities.device_urn.as_deref();
         for token in g.attestations_iter() {
             if g.is_revoked(&token.payload.jti) || g.is_burned(&token.payload.iss) {
                 continue;
@@ -2936,7 +3664,7 @@ impl<
             let urn = token.payload.sub.clone();
             let iat = token.payload.iat;
             let entry = EnrolledDevice {
-                is_self: urn == self_urn,
+                is_self: self_urn == Some(urn.as_str()),
                 device_urn: urn.clone(),
                 device_id: doc.device_id,
                 hostname: doc.hostname,
@@ -2945,6 +3673,7 @@ impl<
                 org_unit: doc.org_unit,
                 tags: doc.tags,
                 enrolled_at: iat,
+                expires_at: token.payload.exp,
             };
             match devices.get(&urn) {
                 Some((seen_iat, _)) if *seen_iat >= iat => {}
@@ -2975,11 +3704,13 @@ impl<
         admitted_peers: usize,
         dag_ops: usize,
     ) -> Result<NodeStatus, ServiceError> {
-        let trust_graph_tokens = self
-            .trust_graph
-            .read()
-            .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?
-            .token_count();
+        let (trust_graph_tokens, warnings) = {
+            let g = self
+                .trust_graph
+                .read()
+                .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
+            (g.token_count(), self.status_warnings(&g, now_epoch()))
+        };
         Ok(NodeStatus {
             peer_id: peer_id.to_string(),
             connected_peers,
@@ -3001,27 +3732,478 @@ impl<
             // fixtures and harnesses without a telemetry install keep
             // this `None`.
             last_admission_failure_ts: None,
+            admission_expires_at: self.admission_expires_at,
+            warnings,
         })
     }
 
-    /// List audit log entries, optionally filtered by action and limited.
-    pub fn list_audit_entries(
+    /// What an operator should act on before it stops working. Identities,
+    /// approvals and policies run out one year after they were made, and
+    /// nothing else in the product says so in advance.
+    fn status_warnings(&self, g: &TrustGraph, now: u64) -> Vec<String> {
+        let mut out: Vec<String> = self.config_warning.iter().cloned().collect();
+        let soon = now + EXPIRY_WARNING_SECS;
+        if let Some(exp) = self.admission_expires_at {
+            let consequence = format!(
+                "it can no longer exchange data with the other machines. Copy the domain's bundle \
+                 file to this machine and renew the certificate with: {}",
+                crate::provision::RENEW_COMMAND
+            );
+            if exp < now {
+                out.push(format!(
+                    "This machine's membership in the domain ran out on {}, so {consequence}",
+                    utc_date(exp)
+                ));
+            } else if exp <= soon {
+                out.push(format!(
+                    "This machine's membership in the domain runs out on {}. After that {consequence}",
+                    utc_date(exp)
+                ));
+            }
+        }
+        if self.trusted_roots.is_empty() {
+            out.push(format!(
+                "This machine trusts no administrator yet, so nobody can be approved and no \
+                 sign-in will work. If the domain has none, set up the first one. {}",
+                HostOs::current().first_admin_setup()
+            ));
+        }
+        let node_urn = self.node_urn();
+        let mut unknown_admins = 0usize;
+        for urn in self.trusted_roots.iter().filter(|u| **u != node_urn) {
+            let Some(registration) = live_attestation_expiry(g, urn) else {
+                unknown_admins += 1;
+                continue;
+            };
+            let Some(exp) = self.admin_expiry(g, urn).filter(|exp| *exp <= soon) else {
+                continue;
+            };
+            out.push(if registration == Some(exp) {
+                format!(
+                    "The registration of an administrator of this domain runs out on {}. After \
+                     that they can no longer approve or remove anybody, and it cannot be renewed \
+                     any more. Before then, on the machine where that administrator was set up: \
+                     run `sudo dds-user` and choose \"Renew my administrator rights\" (Windows: \
+                     DDS Console, \"Manage people & admins\", \"Renew my admin rights\"). To see \
+                     which one it is, run: dds admin list",
+                    utc_date(exp)
+                )
+            } else {
+                format!(
+                    "An administrator of this domain can approve only until {}, when the approval \
+                     that made them one runs out. Before then another administrator has to make \
+                     them an admin again. To see which one it is, run: dds admin list",
+                    utc_date(exp)
+                )
+            });
+        }
+        if unknown_admins > 0 {
+            out.push(format!(
+                "This machine has no valid registration for {unknown_admins} of its {} \
+                 administrator(s), so it cannot accept their approvals. If this machine has just \
+                 joined, wait until it has caught up with the others. Otherwise the registration \
+                 has run out: an administrator can only renew it before that, so another one is \
+                 needed.",
+                self.trusted_roots.len()
+            ));
+        }
+        out.extend(self.unreadable_warning(g));
+        out.extend(self.people_warning(g, now, soon));
+        out.extend(self.device_warning(g, now, soon));
+        out.extend(self.policy_warning(g, now, soon));
+        out.extend(self.software_warning(g, now, soon));
+        out.extend(self.publisher_warnings(g, soon));
+        out
+    }
+
+    /// Stored records this version of DDS cannot read, and the way out.
+    fn unreadable_warning(&self, g: &TrustGraph) -> Option<String> {
+        let mut unreadable = self
+            .skipped_records
+            .iter()
+            .filter(|jti| is_unreadable(&self.store, g, jti));
+        let first = unreadable.next()?;
+        let more = unreadable.count();
+        let data_dir = match &self.data_dir {
+            Some(dir) => dir.display().to_string(),
+            None => "<DIR>".to_string(),
+        };
+        Some(format!(
+            "This machine cannot read {} in its own data ({}{}). They are damaged, or a newer \
+             version of DDS wrote them. Until they can be read, policies and software on this \
+             machine stay as they are, and changes do not arrive. If DDS was newer here before, \
+             install that version again. Otherwise connect this machine to another one of the \
+             domain, which sends them again. If there is no other machine, stop DDS and run: \
+             dds-node drop-unreadable-records --data-dir {data_dir}",
+            counted(more + 1, "record", "records"),
+            log_safe(first),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            },
+        ))
+    }
+
+    /// Approved people who lose access soon.
+    fn people_warning(&self, g: &TrustGraph, now: u64, soon: u64) -> Option<String> {
+        // Every local account may ask for the status as often as it likes,
+        // so look closer only at people for whom something runs out.
+        let runs_out = |t: &&Token| t.payload.exp.is_some_and(|e| e >= now && e <= soon);
+        let registrations = g
+            .attestations_iter()
+            .filter(runs_out)
+            .filter(|t| t.payload.body_type.as_deref() == Some(UserAuthAttestation::BODY_TYPE))
+            .map(|t| t.payload.sub.as_str());
+        let approvals = g
+            .vouches_iter()
+            .filter(runs_out)
+            .filter_map(|t| t.payload.vch_iss.as_deref());
+        let people: BTreeSet<&str> = registrations.chain(approvals).collect();
+        let expiries = people
+            .into_iter()
+            .filter(|urn| !self.trusted_roots.contains(*urn))
+            .filter_map(|urn| {
+                g.tokens_issued_by(urn)
+                    .into_iter()
+                    .filter(|t| {
+                        t.payload.body_type.as_deref() == Some(UserAuthAttestation::BODY_TYPE)
+                            && dds_domain::user_auth_attestation_is_self_issued(&t.payload)
+                            && !is_revoked_or_burned(g, t)
+                    })
+                    .filter_map(|t| self.access_expiry(g, t))
+                    .max()
+            });
+        let (count, first) = count_expiring(expiries, now, soon)?;
+        Some(format!(
+            "{} lose{} access by {}, because a registration or approval runs out one year after \
+             it was made. Register and approve them again before then. To see who it is, run: \
+             dds cp enrolled-users",
+            counted(count, "approved person", "approved people"),
+            if count == 1 { "s" } else { "" },
+            utc_date(first)
+        ))
+    }
+
+    /// Machines whose registration runs out soon.
+    fn device_warning(&self, g: &TrustGraph, now: u64, soon: u64) -> Option<String> {
+        let registrations: Vec<&Token> = g
+            .attestations_iter()
+            .filter(|t| t.payload.body_type.as_deref() == Some(DeviceJoinDocument::BODY_TYPE))
+            .filter(|t| t.payload.iss == t.payload.sub && !is_revoked_or_burned(g, t))
+            .collect();
+        // Status is polled, so the documents are read only when needed.
+        count_expiring(
+            registrations.iter().filter_map(|t| t.payload.exp),
+            now,
+            soon,
+        )?;
+        // A machine that was registered again has two; the longer one counts.
+        // Some setup scripts send the full host name, others the short one.
+        let mut ends: BTreeMap<(String, String), u64> = BTreeMap::new();
+        for t in registrations {
+            if let Ok(Some(d)) = DeviceJoinDocument::extract(&t.payload) {
+                let end = ends
+                    .entry((short_host(&d.hostname), d.device_id))
+                    .or_default();
+                *end = t.payload.exp.unwrap_or(u64::MAX).max(*end);
+            }
+        }
+        let (count, first) = count_expiring(ends.into_values(), now, soon)?;
+        Some(format!(
+            "The registration of {} runs out from {}. Policies for a tag or organization unit \
+             no longer reach such a machine. Register it again before then: run `sudo dds-node \
+             provision --resume` on it (on Windows: Enroll-DdsDevice.ps1).",
+            counted(count, "machine", "machines"),
+            utc_date(first)
+        ))
+    }
+
+    /// Policies in force whose signature runs out soon. Machines then act
+    /// as if the policy had been withdrawn.
+    fn policy_warning(&self, g: &TrustGraph, now: u64, soon: u64) -> Option<String> {
+        let expiring: BTreeMap<&str, u64> = g
+            .attestations_iter()
+            .filter(|t| {
+                matches!(
+                    t.payload.body_type.as_deref(),
+                    Some(WindowsPolicyDocument::BODY_TYPE)
+                        | Some(MacOsPolicyDocument::BODY_TYPE)
+                        | Some(LinuxPolicyDocument::BODY_TYPE)
+                )
+            })
+            .filter_map(|t| Some((t.payload.jti.as_str(), t.payload.exp?)))
+            .filter(|(_, exp)| *exp >= now && *exp <= soon)
+            .collect();
+        // Picking the revisions in force decodes every policy; status is
+        // polled, so only do it when something is about to expire.
+        if expiring.is_empty() {
+            return None;
+        }
+        let enabled = |e: &Enforcement| !matches!(e, Enforcement::Disabled);
+        let windows = self.current_windows_policies(g).into_iter();
+        let macos = self.current_macos_policies(g).into_iter();
+        let linux = self.current_linux_policies(g).into_iter();
+        let in_force = windows
+            .filter(|p| enabled(&p.document.enforcement))
+            .map(|p| p.jti)
+            .chain(
+                macos
+                    .filter(|p| enabled(&p.document.enforcement))
+                    .map(|p| p.jti),
+            )
+            .chain(
+                linux
+                    .filter(|p| enabled(&p.document.enforcement))
+                    .map(|p| p.jti),
+            );
+        let expiries = in_force.filter_map(|jti| expiring.get(jti.as_str()).copied());
+        let (count, first) = count_expiring(expiries, now, soon)?;
+        Some(format!(
+            "{} run{} out from {}. Machines then act as if {} had been withdrawn, which can \
+             disable the accounts {} created. Publish {} again with a higher version before then.",
+            counted(count, "policy", "policies"),
+            if count == 1 { "s" } else { "" },
+            utc_date(first),
+            if count == 1 { "it" } else { "they" },
+            if count == 1 { "it" } else { "they" },
+            if count == 1 { "it" } else { "them" },
+        ))
+    }
+
+    /// Software assignments in force whose signature runs out soon.
+    fn software_warning(&self, g: &TrustGraph, now: u64, soon: u64) -> Option<String> {
+        // See `policy_warning`: first the cheap question.
+        g.attestations_iter().find(|t| {
+            t.payload.body_type.as_deref() == Some(SoftwareAssignment::BODY_TYPE)
+                && t.payload.exp.is_some_and(|e| e >= now && e <= soon)
+        })?;
+        // Different groups of machines may have different assignments of
+        // one package; within a group the newest counts.
+        let mut in_force: BTreeMap<String, ApplicableSoftware> = BTreeMap::new();
+        for s in self.authorized_software(g) {
+            let group = format!("{}\n{:?}", s.document.package_id, s.document.scope);
+            match in_force.get(&group) {
+                Some(newer) if newer.iat >= s.iat => {}
+                _ => {
+                    in_force.insert(group, s);
+                }
+            }
+        }
+        in_force.retain(|_, s| !matches!(s.document.enforcement, Enforcement::Disabled));
+        let jtis: BTreeSet<&str> = in_force.values().map(|s| s.jti.as_str()).collect();
+        let expiries = g
+            .attestations_iter()
+            .filter(|t| jtis.contains(t.payload.jti.as_str()))
+            .filter_map(|t| t.payload.exp);
+        let (count, first) = count_expiring(expiries, now, soon)?;
+        Some(format!(
+            "{} run{} out from {}. Machines then act as if {} had been withdrawn, and Windows \
+             machines uninstall what DDS installed. Publish {} again before then.",
+            counted(count, "software assignment", "software assignments"),
+            if count == 1 { "s" } else { "" },
+            utc_date(first),
+            if count == 1 { "it" } else { "they" },
+            if count == 1 { "it" } else { "them" },
+        ))
+    }
+
+    /// This machine's own permissions to publish that run out soon, taking
+    /// everything it published with them.
+    fn publisher_warnings(&self, g: &TrustGraph, soon: u64) -> Vec<String> {
+        let node_urn = self.node_urn();
+        let own = g.tokens_issued_by(&node_urn);
+        // See `policy_warning`: first the cheap question. A permission ends
+        // with a vouch for this machine or with one of its registrations.
+        let runs_out = |t: &Token| t.payload.exp.is_some_and(|e| e <= soon);
+        let vouched = |t: &&Token| t.payload.vch_iss.as_deref() == Some(node_urn.as_str());
+        if !own.iter().any(|t| runs_out(t)) && !g.vouches_iter().filter(vouched).any(runs_out) {
+            return Vec::new();
+        }
+        let published = |platform: &PolicyPlatform| {
+            own.iter()
+                .any(|t| t.payload.body_type.as_deref() == Some(platform.body_type()))
+        };
+        PolicyPlatform::ALL
+            .into_iter()
+            .filter(published)
+            .filter_map(|p| self.publisher_warning(g, p, soon))
+            .collect()
+    }
+
+    fn publisher_warning(
         &self,
-        action: Option<&str>,
-        limit: Option<usize>,
-    ) -> Result<Vec<dds_core::audit::AuditLogEntry>, ServiceError> {
-        let entries = self
+        g: &TrustGraph,
+        platform: PolicyPlatform,
+        soon: u64,
+    ) -> Option<String> {
+        let node_urn = self.node_urn();
+        let purpose = platform.purpose();
+        let end = g
+            .purpose_expiry(&node_urn, purpose, &self.trusted_roots)
+            .filter(|end| *end <= soon)?;
+        let what = match platform {
+            PolicyPlatform::Windows => "Windows policies",
+            PolicyPlatform::MacOs => "macOS policies",
+            PolicyPlatform::Linux => "Linux policies",
+            PolicyPlatform::Software => "software",
+        };
+        let renew = if self.trusted_roots.contains(&node_urn) {
+            "Publish one of them again on this machine before then; that renews the permission \
+             for all of them."
+                .to_string()
+        } else {
+            format!(
+                "An administrator renews it with their security key: {}",
+                grant_command(&node_urn, purpose)
+            )
+        };
+        Some(format!(
+            "This machine's permission to publish {what} runs out on {}. Everything of that kind \
+             it published then stops applying, even what it published recently, and older \
+             versions published elsewhere count again. {renew}",
+            utc_date(end)
+        ))
+    }
+
+    /// [`Self::publisher_warning`] for somebody who has just published. A
+    /// trusted root has renewed its permission by doing so.
+    pub fn warning_after_publishing(&self, platform: PolicyPlatform) -> Option<String> {
+        if self.node_is_trusted_root() {
+            return None;
+        }
+        let g = self.trust_graph.read().ok()?;
+        self.publisher_warning(&g, platform, now_epoch() + EXPIRY_WARNING_SECS)
+    }
+
+    /// See [`TrustGraph::approvals_for_subject`]. The first admin counts
+    /// also when the config no longer trusts them.
+    fn approvals(&self, g: &TrustGraph, urn: &str) -> Vec<dds_core::trust::VouchSummary> {
+        match &self.bootstrap_admin_urn {
+            Some(first) if !self.trusted_roots.contains(first) => {
+                let mut roots = self.trusted_roots.clone();
+                roots.insert(first.clone());
+                g.approvals_for_subject(urn, &roots)
+            }
+            _ => g.approvals_for_subject(urn, &self.trusted_roots),
+        }
+    }
+
+    /// When the person behind this enrollment loses access: the earlier
+    /// of the registration's expiry and the last approval's. `None` for
+    /// somebody who has no access, or whose access does not expire.
+    fn access_expiry(&self, g: &TrustGraph, enrolment: &Token) -> Option<u64> {
+        let urn = &enrolment.payload.sub;
+        if g.purposes_for(urn, &self.trusted_roots).is_empty() {
+            return None;
+        }
+        let approval = self
+            .approvals(g, urn)
+            .into_iter()
+            .filter(|v| !v.revoked && !v.expired)
+            // Anybody can sign a vouch; only one from somebody with
+            // authority keeps this person approved.
+            .filter(|v| {
+                self.trusted_roots.contains(&v.issuer)
+                    || !g.purposes_for(&v.issuer, &self.trusted_roots).is_empty()
+            })
+            .filter_map(|v| approval_ends(g, g.vouch_by_jti(&v.jti)?))
+            .max();
+        match (enrolment.payload.exp, approval) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// When the admin `urn` stops being able to approve: the earlier of
+    /// their registration's expiry and, for everybody but the first admin,
+    /// the expiry of the approval that made them an admin.
+    fn admin_expiry(&self, g: &TrustGraph, urn: &str) -> Option<u64> {
+        let registration = live_attestation_expiry(g, urn).flatten();
+        let approval = if self.bootstrap_admin_urn.as_deref() == Some(urn) {
+            None
+        } else {
+            g.vouch_summaries_for_subject(urn)
+                .into_iter()
+                .filter(|v| {
+                    !v.revoked
+                        && !v.expired
+                        && v.purpose.as_deref() == Some(dds_core::token::purpose::ADMIN)
+                        && v.issuer != urn
+                        && self.trusted_roots.contains(&v.issuer)
+                })
+                .filter_map(|v| g.vouch_by_jti(&v.jti).and_then(|t| t.payload.exp))
+                .max()
+        };
+        match (registration, approval) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// One page of the audit log.
+    ///
+    /// The filters (`action`, `since`, `after`) are applied before the
+    /// limit. A query that says where to start (`since` or `after`), or
+    /// that has no limit of its own, is answered oldest first, so a client
+    /// reads the whole log by passing the last `chain_hash` it saw as
+    /// `after`. A bare limit asks "what happened last" and is answered
+    /// newest first.
+    ///
+    /// Only a query with `limit` or `after` is ever cut. One with neither
+    /// comes from a client that does not know about pages, such as `dds`
+    /// 1.8.4: it would report "verified" after the first page.
+    pub fn audit_page(&self, q: &AuditQuery<'_>) -> Result<AuditPage, ServiceError> {
+        let mut entries = self
             .store
             .list_audit_entries()
             .map_err(|e| ServiceError::Store(e.to_string()))?;
-        let filtered: Vec<_> = entries
-            .into_iter()
-            .filter(|e| action.is_none_or(|a| e.action == a))
-            .collect();
-        match limit {
-            Some(n) => Ok(filtered.into_iter().rev().take(n).collect()),
-            None => Ok(filtered),
+        let chain_length = entries.len();
+        let last_hash = match entries.last() {
+            Some(e) => e
+                .chain_hash()
+                .map(hex::encode)
+                .map_err(|e| ServiceError::Store(format!("audit chain hash: {e}")))?,
+            None => String::new(),
+        };
+        if let Some(after) = q.after.filter(|a| !a.is_empty()) {
+            // Every entry names the hash of the one before it, so the
+            // place to continue is found without hashing the whole log.
+            let after = after.to_ascii_lowercase();
+            let start = if after == last_hash {
+                chain_length
+            } else {
+                entries
+                    .iter()
+                    .position(|e| !e.prev_hash.is_empty() && hex::encode(&e.prev_hash) == after)
+                    .ok_or_else(|| {
+                        Refusal::error(
+                            RefusalCode::InvalidRequest,
+                            "The entry to continue from is not in this machine's audit log. It \
+                             may have been cleaned up. Read the log again from the start.",
+                            format!("audit page: no entry follows chain hash {after:?}"),
+                        )
+                    })?
+            };
+            entries.drain(..start);
         }
+        entries.retain(|e| {
+            q.action.is_none_or(|a| e.action == a) && q.since.is_none_or(|t| e.timestamp >= t)
+        });
+        let newest_first = q.limit.is_some() && q.since.is_none() && q.after.is_none();
+        if newest_first {
+            entries.reverse();
+        }
+        let limit = match (q.limit, q.after) {
+            (Some(limit), _) => limit,
+            (None, Some(_)) => AUDIT_PAGE_DEFAULT,
+            (None, None) => usize::MAX,
+        };
+        entries.truncate(limit);
+        Ok(AuditPage {
+            entries,
+            chain_length,
+        })
     }
 
     /// Number of entries currently in the local audit chain.
@@ -3169,27 +4351,398 @@ impl<
     /// vouched themselves arbitrary purposes.
     ///
     /// Subsequent admins MUST be added via `admin_vouch` from an
-    /// existing admin (which itself is capability-gated; see H-8).
+    /// existing admin (which itself is capability-gated; see H-8). One who
+    /// is to approve from another machine registers there first, with
+    /// [`Self::admin_request`].
     pub fn admin_setup(
         &mut self,
         req: AdminSetupRequest,
     ) -> Result<EnrollmentResult, ServiceError> {
         // C-2: gate.
         if !self.trusted_roots.is_empty() {
-            return Err(ServiceError::Trust(
+            return Err(Refusal::error(
+                RefusalCode::AdminExists,
+                format!(
+                    "This domain already has an administrator, so admin setup is closed. {}",
+                    HostOs::current().next_admin_setup()
+                ),
                 "admin_setup: a bootstrap admin already exists; \
-                 use admin_vouch to add additional admins"
-                    .to_string(),
+                 use admin_vouch to add additional admins",
             ));
         }
         let sentinel = self.bootstrap_sentinel_path()?;
         if !sentinel.exists() {
-            return Err(ServiceError::Trust(format!(
-                "admin_setup: bootstrap sentinel '{}' is absent — \
-                 the operator must `touch` it before the first admin_setup call",
-                sentinel.display()
-            )));
+            return Err(Refusal::error(
+                RefusalCode::SetupNotOpened,
+                format!(
+                    "Admin setup is locked on this machine. {}",
+                    HostOs::current().first_admin_setup()
+                ),
+                format!(
+                    "admin_setup: bootstrap sentinel '{}' is absent — \
+                     the operator must `touch` it before the first admin_setup call",
+                    sentinel.display()
+                ),
+            ));
         }
+        let credential_id = self.verify_admin_registration(&req)?;
+        let (admin_ident, token, cbor) = self.sign_admin_registration(req, credential_id)?;
+        let admin_urn = admin_ident.id.to_urn();
+
+        // Step 2: save everything a restart depends on, before anything
+        // becomes visible. An admin that exists only in memory is gone
+        // after a restart, and with the sentinel consumed the domain can
+        // then neither be set up nor administered.
+        if let Err(e) = self.establish_bootstrap_admin(&admin_urn, &admin_ident.signing_key, &token)
+        {
+            self.trusted_roots.remove(&admin_urn);
+            self.bootstrap_admin_urn = None;
+            self.remove_admin_key(&admin_urn);
+            // Undo the config write if that part had already succeeded.
+            if let Err(undo) = self.persist_trusted_roots() {
+                tracing::warn!(error = %undo, "admin_setup: config could not be rewritten during rollback");
+            }
+            return Err(Refusal::error(
+                RefusalCode::SetupNotSaved,
+                format!(
+                    "Admin setup was not completed: this machine could not save its settings{}. \
+                     Nothing was changed. Free some disk space or correct the file permissions, \
+                     then run admin setup again.",
+                    match &self.config_path {
+                        Some(p) => format!(" ({})", p.display()),
+                        None => String::new(),
+                    }
+                ),
+                format!("admin_setup rolled back: {e}"),
+            ));
+        }
+        // C-2: consume the sentinel atomically. If removal fails (read-only fs?)
+        // we still proceed — the trusted_roots non-empty check is a sufficient
+        // gate against a second admin_setup, and the operator can clean up
+        // the file out-of-band.
+        if let Err(e) = std::fs::remove_file(&sentinel) {
+            tracing::warn!(
+                path = %sentinel.display(),
+                error = %e,
+                "admin_setup succeeded but bootstrap sentinel removal failed; please remove manually"
+            );
+        }
+        tracing::info!(admin_urn = %admin_urn, "admin identity registered and added to trusted roots");
+
+        // Z-3 Phase A.1: bootstrap admin establishment is one of the
+        // most security-relevant events on a domain — record it.
+        self.emit_local_audit("admin.bootstrap", cbor.clone(), None);
+
+        Ok(EnrollmentResult {
+            urn: admin_urn,
+            jti: token.payload.jti.clone(),
+            token_cbor: cbor,
+        })
+    }
+
+    /// The part of [`Self::admin_setup`] that must happen completely or
+    /// not at all: signing key, trusted root, config file, then the token.
+    fn establish_bootstrap_admin(
+        &mut self,
+        admin_urn: &str,
+        signing_key: &ed25519_dalek::SigningKey,
+        token: &Token,
+    ) -> Result<(), ServiceError> {
+        self.store_admin_key(admin_urn, signing_key)?;
+        self.trusted_roots.insert(admin_urn.to_string());
+        // C-2 + H-8: this is THE bootstrap admin (we already refused if any
+        // admin existed). Record it so admin_vouch can let the bootstrap
+        // admin act unconstrained while constraining sub-admins.
+        self.bootstrap_admin_urn = Some(admin_urn.to_string());
+        self.persist_trusted_roots()?;
+        self.admit_local_token(token)
+    }
+
+    /// Resolve the path to the bootstrap sentinel file. Used by C-2:
+    /// the file must exist before `admin_setup` can succeed and is
+    /// consumed on success.
+    fn bootstrap_sentinel_path(&self) -> Result<PathBuf, ServiceError> {
+        let dir = self.data_dir.as_ref().ok_or_else(|| {
+            ServiceError::Store(
+                "admin_setup requires data_dir to be configured \
+                 (so the bootstrap sentinel can be located)"
+                    .to_string(),
+            )
+        })?;
+        Ok(dir.join(".bootstrap"))
+    }
+
+    /// Register a key on this machine for **another** administrator of a
+    /// domain that has one. The signing key stays here, so that this person
+    /// can approve from this machine.
+    ///
+    /// It gives no power by itself. The new ID is not a trusted root until
+    /// an administrator approves it with `dds:admin`, and the approval
+    /// rights written down here (H-8) are honoured only from a trusted
+    /// root: before that, and after a demotion, they count for nothing.
+    ///
+    /// Like first setup it needs the sentinel file. It is refused where the
+    /// key of an administrator who can still approve is already kept,
+    /// because the tools of a machine remember one admin key.
+    pub fn admin_request(
+        &mut self,
+        req: AdminSetupRequest,
+    ) -> Result<AdminRequestResult, ServiceError> {
+        self.reconcile_trusted_roots();
+        if self.trusted_roots.is_empty() {
+            return Err(Refusal::error(
+                RefusalCode::NoAdminYet,
+                format!(
+                    "This machine knows no administrator of the domain yet. {}",
+                    HostOs::current().first_admin_setup()
+                ),
+                "admin_request: trusted_roots is empty",
+            ));
+        }
+        if self.has_working_admin_here()? {
+            return Err(Refusal::error(
+                RefusalCode::AdminExists,
+                "An administrator who can approve is already set up on this machine. Set up \
+                 the next one on another machine of the domain.",
+                "admin_request: the signing key of a current administrator is kept here",
+            ));
+        }
+        let sentinel = self.bootstrap_sentinel_path()?;
+        if !sentinel.exists() {
+            return Err(Refusal::error(
+                RefusalCode::SetupNotOpened,
+                "Setting up another administrator was not started on this machine. Start it \
+                 from the DDS setup tools.",
+                format!(
+                    "admin_request: bootstrap sentinel '{}' is absent",
+                    sentinel.display()
+                ),
+            ));
+        }
+
+        let credential_id = self.verify_admin_registration(&req)?;
+        let (admin_ident, token, cbor) = self.sign_admin_registration(req, credential_id)?;
+        let admin_urn = admin_ident.id.to_urn();
+        let rights = self.sign_approval_rights(&admin_ident, &token)?;
+
+        // The key first: an approval for an ID whose key is gone would make
+        // an administrator nobody can use.
+        let saved = self
+            .store_admin_key(&admin_urn, &admin_ident.signing_key)
+            .and_then(|()| self.admit_local_token(&token))
+            .and_then(|()| rights.iter().try_for_each(|r| self.admit_local_token(r)));
+        if let Err(e) = saved {
+            self.remove_admin_key(&admin_urn);
+            return Err(Refusal::error(
+                RefusalCode::SetupNotSaved,
+                "The registration was not completed: this machine could not save it. Free some \
+                 disk space or correct the file permissions of the DDS folder, then try again.",
+                format!("admin_request rolled back: {e}"),
+            ));
+        }
+        if let Err(e) = std::fs::remove_file(&sentinel) {
+            tracing::warn!(path = %sentinel.display(), error = %e, "admin_request: the sentinel file could not be removed");
+        }
+        tracing::info!(admin_urn = %admin_urn, "another administrator registered; waiting for approval");
+        self.emit_local_audit("admin.request", cbor.clone(), None);
+
+        let rights_cbor = rights
+            .iter()
+            .map(|r| r.to_cbor().map_err(|e| ServiceError::Token(e.to_string())))
+            .collect::<Result<_, _>>()?;
+        Ok(AdminRequestResult {
+            registration: EnrollmentResult {
+                urn: admin_urn,
+                jti: token.payload.jti.clone(),
+                token_cbor: cbor,
+            },
+            rights_cbor,
+        })
+    }
+
+    /// Whether the signing key of an administrator whose registration is
+    /// still valid is kept on this machine.
+    fn has_working_admin_here(&self) -> Result<bool, ServiceError> {
+        let g = self
+            .trust_graph
+            .read()
+            .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
+        let now = now_epoch();
+        Ok(self.trusted_roots.iter().any(|urn| {
+            g.tokens_issued_by(urn).into_iter().any(|t| {
+                t.payload.kind == TokenKind::Attest
+                    && t.payload.sub == *urn
+                    && !is_revoked_or_burned(&g, t)
+                    && t.payload.exp.is_none_or(|exp| now <= exp)
+            }) && self.load_admin_key(urn).is_ok()
+        }))
+    }
+
+    /// The `dds:admin-vouch:*` rights (H-8) for every fixed purpose, so that
+    /// this administrator can do what the first one can once approved.
+    fn sign_approval_rights(
+        &self,
+        admin: &Identity,
+        registration: &Token,
+    ) -> Result<Vec<Token>, ServiceError> {
+        dds_core::token::purpose::KNOWN
+            .iter()
+            .map(|purpose| {
+                let right = format!("{}{purpose}", dds_core::token::purpose::ADMIN_VOUCH_PREFIX);
+                sign_self_vouch(registration, &admin.signing_key, right)
+            })
+            .collect()
+    }
+
+    /// Give the administrator who signs this another year: a new
+    /// registration of the same identity and security key, and the rights
+    /// they had given themselves, signed again for it. Approvals that
+    /// others gave belong to the old registration and are listed in the
+    /// result. Only while the old registration counts: it holds the public
+    /// key that the signature is checked with.
+    pub fn admin_renew(
+        &mut self,
+        req: AdminRenewRequest,
+    ) -> Result<AdminRenewResult, ServiceError> {
+        self.reconcile_trusted_roots();
+        let out = self.verify_assertion_as(
+            true,
+            &req.credential_id,
+            &req.challenge_id,
+            &req.client_data_hash,
+            req.client_data_json.as_deref(),
+            &req.authenticator_data,
+            &req.signature,
+        )?;
+        if !out.user_verified {
+            return Err(pin_required(
+                "Renewing",
+                "admin renew requires a user-verified (UV) assertion",
+            ));
+        }
+        let admin_urn = out.subject_urn;
+        if !self.trusted_roots.contains(&admin_urn) {
+            return Err(not_a_domain_admin(&admin_urn));
+        }
+        let key = self.load_admin_key(&admin_urn)?;
+
+        let now = now_epoch();
+        let registration_expires_at = now + 365 * 86400;
+        let (token, renewed_rights, rights) = {
+            let g = self
+                .trust_graph
+                .read()
+                .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
+            let current = live_user_enrolments(&g)
+                .filter(|(t, doc)| {
+                    t.payload.sub == admin_urn
+                        && credential_ids_eq(&doc.credential_id, &req.credential_id)
+                })
+                .max_by_key(|(t, _)| t.payload.exp.unwrap_or(u64::MAX))
+                .map(|(t, _)| t.payload.clone())
+                .ok_or_else(|| {
+                    subject_not_found(format!("no registration to renew for '{admin_urn}'"))
+                })?;
+            let label = admin_urn
+                .strip_prefix("urn:vouchsafe:")
+                .and_then(|rest| rest.rsplit_once('.'))
+                .map_or("admin", |(label, _)| label);
+            let token = Token::sign(
+                TokenPayload {
+                    jti: format!("attest-{label}-{}", Uuid::new_v4().simple()),
+                    iat: now,
+                    exp: Some(registration_expires_at),
+                    ..current
+                },
+                &key,
+            )
+            .map_err(|e| ServiceError::Token(e.to_string()))?;
+            let renewed_rights: BTreeSet<String> = g
+                .vouch_summaries_for_subject(&admin_urn)
+                .into_iter()
+                .filter(|v| v.issuer == admin_urn && !v.revoked && !v.expired)
+                .filter_map(|v| v.purpose)
+                .collect();
+            let rights = renewed_rights
+                .iter()
+                .map(|right| sign_self_vouch(&token, &key, right.clone()))
+                .collect::<Result<Vec<_>, _>>()?;
+            (token, renewed_rights, rights)
+        };
+
+        // The registration first: the rights are pinned to it. What was
+        // there before stays, so stopping half way takes nothing away.
+        let saved = self
+            .admit_local_token(&token)
+            .and_then(|()| rights.iter().try_for_each(|r| self.admit_local_token(r)));
+        if let Err(e) = saved {
+            return Err(Refusal::error(
+                RefusalCode::SetupNotSaved,
+                "The renewal was not completed: this machine could not save it. What you could \
+                 do before still works. Free some disk space or correct the file permissions of \
+                 the DDS folder, then renew again.",
+                format!("admin_renew: {e}"),
+            ));
+        }
+
+        let cbor = |t: &Token| t.to_cbor().map_err(|e| ServiceError::Token(e.to_string()));
+        let mut tokens_cbor = vec![cbor(&token)?];
+        for right in &rights {
+            tokens_cbor.push(cbor(right)?);
+        }
+        self.emit_local_audit("admin.renew", tokens_cbor[0].clone(), None);
+        tracing::info!(admin = %admin_urn, "administrator renewed their registration");
+
+        let g = self
+            .trust_graph
+            .read()
+            .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
+        let new_hash = token.payload_hash();
+        let mut repeat: BTreeMap<(String, String), u64> = BTreeMap::new();
+        for v in self.approvals(&g, &admin_urn) {
+            if v.revoked || v.expired {
+                continue;
+            }
+            let Some(vouch) = g.vouch_by_jti(&v.jti) else {
+                continue;
+            };
+            if vouch.payload.vch_sum.as_deref() == Some(new_hash.as_str()) {
+                continue;
+            }
+            let (Some(purpose), Some(ends_at)) = (v.purpose, approval_ends(&g, vouch)) else {
+                continue;
+            };
+            let latest = repeat.entry((purpose, v.issuer)).or_default();
+            *latest = ends_at.max(*latest);
+        }
+        let can_approve_until = self
+            .admin_expiry(&g, &admin_urn)
+            .unwrap_or(registration_expires_at);
+        Ok(AdminRenewResult {
+            admin_urn,
+            registration_expires_at,
+            can_approve_until,
+            renewed_rights: renewed_rights.into_iter().collect(),
+            approvals_to_repeat: repeat
+                .into_iter()
+                .map(|((purpose, approved_by), ends_at)| ApprovalToRepeat {
+                    purpose,
+                    approved_by,
+                    ends_at,
+                })
+                .collect(),
+            tokens_cbor,
+        })
+    }
+
+    /// The checks an administrator's key has to pass at registration.
+    /// Returns the credential ID to store.
+    fn verify_admin_registration(
+        &mut self,
+        req: &AdminSetupRequest,
+    ) -> Result<String, ServiceError> {
+        validate_label(&req.label)?;
+        validate_name("display_name", "a name to show in lists", &req.display_name)?;
 
         // Step 1: enroll the admin exactly like a normal user.
         // We need the generated identity to persist the signing key,
@@ -3206,9 +4759,7 @@ impl<
                 Some(id) => Some(
                     self.store
                         .consume_challenge(id, now_epoch())
-                        .map_err(|e| {
-                            ServiceError::Fido2(format!("enrollment challenge invalid: {e}"))
-                        })?
+                        .map_err(|e| challenge_error("enrollment challenge invalid", e))?
                         .to_vec(),
                 ),
                 None => None,
@@ -3258,10 +4809,16 @@ impl<
             credential_id =
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&parsed.credential_id);
         }
+        Ok(credential_id)
+    }
 
+    /// A new administrator identity and its registration, signed by itself.
+    fn sign_admin_registration(
+        &self,
+        req: AdminSetupRequest,
+        credential_id: String,
+    ) -> Result<(Identity, Token, Vec<u8>), ServiceError> {
         let admin_ident = Identity::generate(&req.label, &mut rand::rngs::OsRng);
-        let admin_urn = admin_ident.id.to_urn();
-
         let doc = UserAuthAttestation {
             credential_id,
             attestation_object: req.attestation_object,
@@ -3279,65 +4836,7 @@ impl<
         let cbor = token
             .to_cbor()
             .map_err(|e| ServiceError::Token(e.to_string()))?;
-        self.store
-            .put_token(&token)
-            .map_err(|e| ServiceError::Store(e.to_string()))?;
-        {
-            let mut g = self
-                .trust_graph
-                .write()
-                .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
-            let _ = g.add_token(token.clone());
-        }
-
-        // Step 2: persist the admin signing key (encrypted).
-        self.store_admin_key(&admin_urn, &admin_ident.signing_key)?;
-
-        // Step 3: add to trusted_roots in memory and persist to config.
-        self.trusted_roots.insert(admin_urn.clone());
-        // C-2 + H-8: this is THE bootstrap admin (we already refused if any
-        // admin existed). Record it so admin_vouch can let the bootstrap
-        // admin act unconstrained while constraining sub-admins.
-        self.bootstrap_admin_urn = Some(admin_urn.clone());
-        if let Err(e) = self.persist_trusted_roots() {
-            tracing::warn!(error = %e, "failed to persist trusted_roots to config file (in-memory update still applies)");
-        }
-        // C-2: consume the sentinel atomically. If removal fails (read-only fs?)
-        // we still proceed — the trusted_roots non-empty check is a sufficient
-        // gate against a second admin_setup, and the operator can clean up
-        // the file out-of-band.
-        if let Err(e) = std::fs::remove_file(&sentinel) {
-            tracing::warn!(
-                path = %sentinel.display(),
-                error = %e,
-                "admin_setup succeeded but bootstrap sentinel removal failed; please remove manually"
-            );
-        }
-        tracing::info!(admin_urn = %admin_urn, "admin identity registered and added to trusted roots");
-
-        // Z-3 Phase A.1: bootstrap admin establishment is one of the
-        // most security-relevant events on a domain — record it.
-        self.emit_local_audit("admin.bootstrap", cbor.clone(), None);
-
-        Ok(EnrollmentResult {
-            urn: admin_urn,
-            jti: token.payload.jti.clone(),
-            token_cbor: cbor,
-        })
-    }
-
-    /// Resolve the path to the bootstrap sentinel file. Used by C-2:
-    /// the file must exist before `admin_setup` can succeed and is
-    /// consumed on success.
-    fn bootstrap_sentinel_path(&self) -> Result<PathBuf, ServiceError> {
-        let dir = self.data_dir.as_ref().ok_or_else(|| {
-            ServiceError::Store(
-                "admin_setup requires data_dir to be configured \
-                 (so the bootstrap sentinel can be located)"
-                    .to_string(),
-            )
-        })?;
-        Ok(dir.join(".bootstrap"))
+        Ok((admin_ident, token, cbor))
     }
 
     /// Admin vouches for an enrolled user. The admin proves presence via
@@ -3350,13 +4849,22 @@ impl<
         &mut self,
         req: AdminVouchRequest,
     ) -> Result<AdminVouchResult, ServiceError> {
+        let requested_purpose = req
+            .purpose
+            .clone()
+            .unwrap_or_else(|| dds_core::token::purpose::SESSION.to_string());
+        // Before the ceremony is spent: a typing mistake should not cost
+        // the challenge.
+        validate_purpose(&requested_purpose)?;
+
         // Fold in any admin promotions/demotions that arrived via
         // gossip/sync since the last admin ceremony on this node.
         self.reconcile_trusted_roots();
 
         // 1–6. Shared assertion verifier: credential lookup, crypto, UP flag,
         //      RP-ID binding, challenge freshness, sign-count monotonicity.
-        let out = self.verify_assertion_common(
+        let out = self.verify_assertion_as(
+            true,
             &req.credential_id,
             &req.challenge_id,
             &req.client_data_hash,
@@ -3380,21 +4888,27 @@ impl<
         // it authenticates-and-reflects, surfacing UV downstream as the
         // session's `mfa_verified` property.)
         if !out.user_verified {
-            return Err(ServiceError::Fido2(
+            return Err(pin_required(
+                "Approving",
                 "admin vouch requires a user-verified (UV) assertion: \
                  user_verified flag not set — presence-only (UP) is \
-                 insufficient for privileged step-up"
-                    .into(),
+                 insufficient for privileged step-up",
             ));
         }
         let admin_urn = out.subject_urn;
 
         // 7. Check admin is a trusted root.
         if !self.trusted_roots.contains(&admin_urn) {
-            return Err(ServiceError::Trust(format!(
-                "identity '{}' is not a trusted root",
-                admin_urn
-            )));
+            return Err(not_a_domain_admin(&admin_urn));
+        }
+        // An admin's own `dds:admin` approval keeps nobody an admin, and
+        // would only make the date in the lists look later than it is.
+        if requested_purpose == dds_core::token::purpose::ADMIN && req.subject_urn == admin_urn {
+            return Err(Refusal::error(
+                RefusalCode::ApprovalRightMissing,
+                "You cannot make yourself an administrator: another administrator has to do it.",
+                format!("admin '{admin_urn}' tried to vouch dds:admin for itself"),
+            ));
         }
 
         // H-8 (security review): capability-gate the vouch.
@@ -3406,17 +4920,16 @@ impl<
         // composed attack from C-2 + previous behaviour where the first
         // local process to self-enroll as admin obtained unlimited
         // vouching power over the entire domain.
-        let requested_purpose = req
-            .purpose
-            .clone()
-            .unwrap_or_else(|| "dds:session".to_string());
         let is_bootstrap_admin = self
             .bootstrap_admin_urn
             .as_deref()
             .map(|b| b == admin_urn)
             .unwrap_or(false);
         if !is_bootstrap_admin {
-            let cap = format!("dds:admin-vouch:{requested_purpose}");
+            let cap = format!(
+                "{}{requested_purpose}",
+                dds_core::token::purpose::ADMIN_VOUCH_PREFIX
+            );
             let allowed = {
                 let g = self
                     .trust_graph
@@ -3425,11 +4938,19 @@ impl<
                 self.has_purpose_observed(&g, &admin_urn, &cap)
             };
             if !allowed {
-                return Err(ServiceError::Trust(format!(
-                    "admin '{admin_urn}' lacks capability '{cap}' to vouch for purpose \
-                     '{requested_purpose}' — only the bootstrap admin or an admin holding \
-                     this capability vouch may vouch for this purpose"
-                )));
+                return Err(Refusal::error(
+                    RefusalCode::ApprovalRightMissing,
+                    format!(
+                        "You are an administrator, but you may not grant '{requested_purpose}'. \
+                         Ask the first administrator of this domain to do it, or to give you \
+                         '{cap}'."
+                    ),
+                    format!(
+                        "admin '{admin_urn}' lacks capability '{cap}' to vouch for purpose \
+                         '{requested_purpose}' — only the bootstrap admin or an admin holding \
+                         this capability vouch may vouch for this purpose"
+                    ),
+                ));
             }
         }
 
@@ -3443,23 +4964,29 @@ impl<
                 .read()
                 .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
 
-            let mut found: Option<(String, String)> = None;
-            for token in g.attestations_iter() {
-                // F1: never pin a vouch to a forged (non-self-issued)
-                // user-auth attestation; see verify_assertion_common.
-                if token.payload.sub == req.subject_urn
-                    && dds_domain::user_auth_attestation_is_self_issued(&token.payload)
-                {
-                    found = Some((token.payload.iss.clone(), token.payload_hash()));
-                    break;
-                }
-            }
-            found.ok_or_else(|| {
-                ServiceError::Trust(format!(
-                    "no attestation found for subject '{}'",
-                    req.subject_urn
-                ))
-            })?
+            // The vouch follows whoever ISSUED the attestation it pins, so
+            // only one the subject issued itself may stand for the subject
+            // (F1). A revoked or expired one would give an approval that
+            // has no effect, and the approval ends with the one it pins: a
+            // publishing machine has many, so take the one that lasts
+            // longest.
+            let now = now_epoch();
+            g.tokens_issued_by(&req.subject_urn)
+                .into_iter()
+                .filter(|t| {
+                    t.payload.kind == TokenKind::Attest
+                        && t.payload.sub == req.subject_urn
+                        && !is_revoked_or_burned(&g, t)
+                        && t.payload.exp.is_none_or(|exp| now <= exp)
+                })
+                .max_by_key(|t| t.payload.exp.unwrap_or(u64::MAX))
+                .map(|t| (t.payload.iss.clone(), t.payload_hash()))
+                .ok_or_else(|| {
+                    subject_not_found(format!(
+                        "no attestation found for subject '{}'",
+                        req.subject_urn
+                    ))
+                })?
         };
 
         // 10. Build and sign the vouch token.
@@ -3491,19 +5018,6 @@ impl<
         let vouch_cbor = vouch_token
             .to_cbor()
             .map_err(|e| ServiceError::Token(e.to_string()))?;
-        self.store
-            .put_token(&vouch_token)
-            .map_err(|e| ServiceError::Store(e.to_string()))?;
-        {
-            let mut g = self
-                .trust_graph
-                .write()
-                .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
-            let _ = g.add_token(vouch_token);
-        }
-
-        // Z-3 Phase A.1: admin vouches are policy-relevant events.
-        self.emit_local_audit("admin.vouch", vouch_cbor.clone(), None);
 
         // **H-8 (security review)**: if the purpose is `dds:admin`,
         // promote the subject into `trusted_roots` and persist so the
@@ -3511,27 +5025,44 @@ impl<
         // "adding a second admin via admin_vouch" that was called out
         // as missing. The capability gate earlier in this function
         // (bootstrap admin OR holder of `dds:admin-vouch:dds:admin`)
-        // is what authorizes the promotion.
-        if requested_purpose == dds_core::token::purpose::ADMIN {
-            let promoted = self.trusted_roots.insert(req.subject_urn.clone());
+        // is what authorizes the promotion. The config is saved first: a
+        // promotion that a restart undoes must not be reported as done.
+        let promoted = requested_purpose == dds_core::token::purpose::ADMIN
+            && self.trusted_roots.insert(req.subject_urn.clone());
+        if promoted {
+            self.promoted_roots.insert(req.subject_urn.clone());
+        }
+        let saved = if promoted {
+            self.persist_trusted_roots()
+        } else {
+            Ok(())
+        };
+        if let Err(e) = saved.and_then(|()| self.admit_local_token(&vouch_token)) {
             if promoted {
-                if let Err(e) = self.persist_trusted_roots() {
-                    tracing::warn!(
-                        admin = %admin_urn,
-                        subject = %req.subject_urn,
-                        error = %e,
-                        "promoted subject to trusted_roots but persisting config failed; \
-                         promotion is effective in memory and will be lost on restart"
-                    );
-                } else {
-                    tracing::info!(
-                        admin = %admin_urn,
-                        subject = %req.subject_urn,
-                        "admin_vouch promoted subject to trusted_roots"
-                    );
+                self.trusted_roots.remove(&req.subject_urn);
+                self.promoted_roots.remove(&req.subject_urn);
+                if let Err(undo) = self.persist_trusted_roots() {
+                    tracing::warn!(error = %undo, "admin_vouch: config could not be rewritten during rollback");
                 }
             }
+            return Err(Refusal::error(
+                RefusalCode::SetupNotSaved,
+                "The approval was not completed: this machine could not save it. Nothing was \
+                 changed. Free some disk space or correct the file permissions of the DDS folder, \
+                 then approve again.",
+                format!("admin_vouch rolled back: {e}"),
+            ));
         }
+        if promoted {
+            tracing::info!(
+                admin = %admin_urn,
+                subject = %req.subject_urn,
+                "admin_vouch promoted subject to trusted_roots"
+            );
+        }
+
+        // Z-3 Phase A.1: admin vouches are policy-relevant events.
+        self.emit_local_audit("admin.vouch", vouch_cbor.clone(), None);
 
         // Zeroize the admin signing key bytes.
         drop(admin_signing_key);
@@ -3583,7 +5114,8 @@ impl<
         // gossip/sync since the last admin ceremony on this node.
         self.reconcile_trusted_roots();
 
-        let out = self.verify_assertion_common(
+        let out = self.verify_assertion_as(
+            true,
             &req.credential_id,
             &req.challenge_id,
             &req.client_data_hash,
@@ -3592,20 +5124,17 @@ impl<
             &req.signature,
         )?;
         if !out.user_verified {
-            return Err(ServiceError::Fido2(
+            return Err(pin_required(
+                "Removing an approval",
                 "admin revoke-vouch requires a user-verified (UV) assertion: \
                  user_verified flag not set — presence-only (UP) is \
-                 insufficient for privileged step-up"
-                    .into(),
+                 insufficient for privileged step-up",
             ));
         }
         let admin_urn = out.subject_urn;
 
         if !self.trusted_roots.contains(&admin_urn) {
-            return Err(ServiceError::Trust(format!(
-                "identity '{}' is not a trusted root",
-                admin_urn
-            )));
+            return Err(not_a_domain_admin(&admin_urn));
         }
 
         // The bootstrap admin is the domain's trust anchor: it holds no
@@ -3619,22 +5148,32 @@ impl<
             .map(|b| b == req.subject_urn)
             .unwrap_or(false)
         {
-            return Err(ServiceError::Trust(
+            return Err(Refusal::error(
+                RefusalCode::NothingToRevoke,
+                "This is the first administrator of the domain. Their authority does not come \
+                 from an approval, so there is nothing to remove and nothing was changed. To \
+                 replace them, the domain has to be set up again.",
                 "the bootstrap admin cannot be offboarded via revoke-vouch; \
                  its authority comes from trusted_roots, not from a vouch. \
-                 Decommission or re-bootstrap the domain to rotate the anchor."
-                    .to_string(),
+                 Decommission or re-bootstrap the domain to rotate the anchor.",
             ));
         }
 
         // Snapshot the subject's live vouches and split them into ones
         // this admin issued (revocable here) vs. foreign ones.
-        let summaries = {
+        let (summaries, approvals) = {
             let g = self
                 .trust_graph
                 .read()
                 .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
-            g.vouch_summaries_for_subject(&req.subject_urn)
+            let summaries = g.vouch_summaries_for_subject(&req.subject_urn);
+            if summaries.is_empty() && !g.knows_issuer(&req.subject_urn) {
+                return Err(subject_not_found(format!(
+                    "revoke-vouch: subject '{}' is not in the trust graph",
+                    req.subject_urn
+                )));
+            }
+            (summaries, self.approvals(&g, &req.subject_urn))
         };
         let purpose_matches = |p: &Option<String>| match req.purpose.as_deref() {
             Some(filter) => p.as_deref() == Some(filter),
@@ -3642,91 +5181,85 @@ impl<
         };
         let live: Vec<_> = summaries
             .into_iter()
-            .filter(|s| !s.revoked && purpose_matches(&s.purpose))
+            .filter(|s| !s.revoked && !s.expired && purpose_matches(&s.purpose))
             .collect();
-        if live.is_empty() {
-            return Err(ServiceError::Trust(format!(
-                "no active vouches found for subject '{}'{} — nothing to revoke",
-                req.subject_urn,
-                match req.purpose.as_deref() {
-                    Some(p) => format!(" with purpose '{p}'"),
-                    None => String::new(),
-                }
-            )));
-        }
         let (mine, foreign_raw): (Vec<_>, Vec<_>) =
             live.into_iter().partition(|s| s.issuer == admin_urn);
+        // Only approvals another admin can and has to remove. What the
+        // subject or a stranger signed gives nothing.
         let foreign: Vec<ForeignVouchInfo> = foreign_raw
             .into_iter()
+            .filter(|s| approvals.iter().any(|a| a.jti == s.jti))
             .map(|s| ForeignVouchInfo {
                 target_jti: s.jti,
                 issuer: s.issuer,
                 purpose: s.purpose,
             })
             .collect();
+        if mine.is_empty() {
+            return Err(self.nothing_to_revoke(&req, foreign));
+        }
 
         let mut revoked = Vec::new();
         let mut revoke_tokens = Vec::new();
         let mut admin_vouch_revoked = false;
 
-        if !mine.is_empty() {
-            let admin_signing_key = self.load_admin_key(&admin_urn)?;
-            let admin_public_key = dds_core::crypto::PublicKeyBundle {
-                scheme: dds_core::crypto::SchemeId::Ed25519,
-                bytes: admin_signing_key.verifying_key().to_bytes().to_vec(),
+        let admin_signing_key = self.load_admin_key(&admin_urn)?;
+        let admin_public_key = dds_core::crypto::PublicKeyBundle {
+            scheme: dds_core::crypto::SchemeId::Ed25519,
+            bytes: admin_signing_key.verifying_key().to_bytes().to_vec(),
+        };
+        for s in &mine {
+            let revoke_jti = format!("revoke-{}", Uuid::new_v4().simple());
+            let payload = TokenPayload {
+                iss: admin_urn.clone(),
+                iss_key: admin_public_key.clone(),
+                jti: revoke_jti.clone(),
+                sub: req.subject_urn.clone(),
+                kind: TokenKind::Revoke,
+                purpose: s.purpose.clone(),
+                vch_iss: None,
+                vch_sum: None,
+                revokes: Some(s.jti.clone()),
+                iat: now_epoch(),
+                exp: None,
+                body_type: None,
+                body_cbor: None,
             };
-            for s in &mine {
-                let revoke_jti = format!("revoke-{}", Uuid::new_v4().simple());
-                let payload = TokenPayload {
-                    iss: admin_urn.clone(),
-                    iss_key: admin_public_key.clone(),
-                    jti: revoke_jti.clone(),
-                    sub: req.subject_urn.clone(),
-                    kind: TokenKind::Revoke,
-                    purpose: s.purpose.clone(),
-                    vch_iss: None,
-                    vch_sum: None,
-                    revokes: Some(s.jti.clone()),
-                    iat: now_epoch(),
-                    exp: None,
-                    body_type: None,
-                    body_cbor: None,
-                };
-                let token = Token::sign(payload, &admin_signing_key)
-                    .map_err(|e| ServiceError::Token(e.to_string()))?;
-                let cbor = token
-                    .to_cbor()
-                    .map_err(|e| ServiceError::Token(e.to_string()))?;
-                // Same graph→store sequence as the sync ingest path:
-                // the graph enforces H-1, then the store persists the
-                // token and the revocation mark.
-                {
-                    let mut g = self
-                        .trust_graph
-                        .write()
-                        .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
-                    g.add_token(token.clone())
-                        .map_err(|e| ServiceError::Trust(format!("revoke rejected: {e}")))?;
-                }
-                self.store
-                    .put_token(&token)
-                    .map_err(|e| ServiceError::Store(e.to_string()))?;
-                self.store
-                    .revoke(&s.jti)
-                    .map_err(|e| ServiceError::Store(e.to_string()))?;
-                self.emit_local_audit("admin.revoke_vouch", cbor, None);
-                if s.purpose.as_deref() == Some(dds_core::token::purpose::ADMIN) {
-                    admin_vouch_revoked = true;
-                }
-                revoked.push(RevokedVouchInfo {
-                    revoke_jti,
-                    target_jti: s.jti.clone(),
-                    purpose: s.purpose.clone(),
-                });
-                revoke_tokens.push(token);
+            let token = Token::sign(payload, &admin_signing_key)
+                .map_err(|e| ServiceError::Token(e.to_string()))?;
+            let cbor = token
+                .to_cbor()
+                .map_err(|e| ServiceError::Token(e.to_string()))?;
+            // Same graph→store sequence as the sync ingest path:
+            // the graph enforces H-1, then the store persists the
+            // token and the revocation mark.
+            {
+                let mut g = self
+                    .trust_graph
+                    .write()
+                    .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
+                g.add_token(token.clone())
+                    .map_err(|e| ServiceError::Trust(format!("revoke rejected: {e}")))?;
             }
-            drop(admin_signing_key);
+            self.store
+                .put_token(&token)
+                .map_err(|e| ServiceError::Store(e.to_string()))?;
+            self.store
+                .revoke(&s.jti)
+                .map_err(|e| ServiceError::Store(e.to_string()))?;
+            self.emit_local_audit("admin.revoke_vouch", cbor, None);
+            if s.purpose.as_deref() == Some(dds_core::token::purpose::ADMIN) {
+                admin_vouch_revoked = true;
+            }
+            revoked.push(RevokedVouchInfo {
+                revoke_jti,
+                target_jti: s.jti.clone(),
+                purpose: s.purpose.clone(),
+            });
+            revoke_tokens.push(token);
         }
+        drop(admin_signing_key);
 
         // Demote: a subject whose `dds:admin` vouch was just revoked must
         // not remain a local trusted root — UNLESS another admin's
@@ -3743,6 +5276,7 @@ impl<
             self.reconcile_trusted_roots();
             demoted = was_root && !self.trusted_roots.contains(&req.subject_urn);
         }
+        let same_key_still_approved = self.same_key_still_approved(&req.subject_urn);
 
         tracing::info!(
             admin = %admin_urn,
@@ -3760,7 +5294,91 @@ impl<
             foreign,
             demoted_from_trusted_roots: demoted,
             revoke_tokens,
+            same_key_still_approved,
         })
+    }
+
+    /// The refusal for a revoke call that found nothing this admin may
+    /// revoke. When somebody else's approvals are still live the person
+    /// can still sign in, so name who has to act.
+    fn nothing_to_revoke(
+        &self,
+        req: &AdminRevokeVouchRequest,
+        foreign: Vec<ForeignVouchInfo>,
+    ) -> ServiceError {
+        let filter = match req.purpose.as_deref() {
+            Some(p) => format!(" for '{p}'"),
+            None => String::new(),
+        };
+        let detail = format!(
+            "no active vouches found for subject '{}'{filter} — nothing to revoke \
+             ({} issued by other admins)",
+            req.subject_urn,
+            foreign.len()
+        );
+        if foreign.is_empty() {
+            return Refusal::error(
+                RefusalCode::NothingToRevoke,
+                format!(
+                    "Nothing was removed: this person has no active approval{filter}. They may \
+                     already have been offboarded."
+                ),
+                detail,
+            );
+        }
+        let names: BTreeSet<String> = foreign
+            .iter()
+            .map(|f| self.display_name_or_urn(&f.issuer))
+            .collect();
+        let names = names.into_iter().collect::<Vec<_>>().join(", ");
+        Refusal::with_facts(
+            RefusalCode::NothingToRevoke,
+            format!(
+                "Nothing was removed: this person's approval{filter} was given by {names}, not by \
+                 you, and still works. Ask them to remove it."
+            ),
+            detail,
+            vec![("foreign", serde_json::json!(foreign))],
+        )
+    }
+
+    /// The name people know `urn` by, or the URN when there is none.
+    pub(crate) fn display_name_or_urn(&self, urn: &str) -> String {
+        let Ok(g) = self.trust_graph.read() else {
+            return urn.to_string();
+        };
+        g.tokens_issued_by(urn)
+            .into_iter()
+            .filter(|t| dds_domain::user_auth_attestation_is_self_issued(&t.payload))
+            .find_map(|t| UserAuthAttestation::extract(&t.payload).ok().flatten())
+            .map(|d| format!("{} ({urn})", d.user_display_name))
+            .unwrap_or_else(|| urn.to_string())
+    }
+
+    /// Other enrollments of the keys `subject_urn` enrolled that can
+    /// still sign in. Two can exist when the same key was registered on
+    /// two machines before they had synchronised.
+    fn same_key_still_approved(&self, subject_urn: &str) -> Vec<StillApproved> {
+        let Ok(g) = self.trust_graph.read() else {
+            return Vec::new();
+        };
+        let (own, others): (Vec<_>, Vec<_>) =
+            live_user_enrolments(&g).partition(|(t, _)| t.payload.sub == subject_urn);
+        others
+            .into_iter()
+            .filter(|(_, o)| {
+                own.iter().any(|(_, m)| {
+                    m.rp_id == o.rp_id && credential_ids_eq(&m.credential_id, &o.credential_id)
+                })
+            })
+            .filter(|(t, _)| {
+                g.attestation_is_vouched(&t.payload.sub, &t.payload_hash(), &self.trusted_roots)
+            })
+            .map(|(t, o)| StillApproved {
+                subject_urn: t.payload.sub.clone(),
+                display_name: o.user_display_name,
+            })
+            .collect()
     }
 
     /// Reconcile `trusted_roots` against the (replicated) trust graph
@@ -3799,6 +5417,7 @@ impl<
         let changed_any = reconcile_roots_against_graph(
             &g,
             &mut self.trusted_roots,
+            &mut self.promoted_roots,
             self.bootstrap_admin_urn.as_deref(),
         );
         drop(g);
@@ -3833,7 +5452,7 @@ impl<
                 .find(|t| t.payload.sub == *urn)
                 .and_then(|t| UserAuthAttestation::extract(&t.payload).ok().flatten())
                 .map(|d| d.user_display_name);
-            let has_active_admin_vouch = g.vouch_summaries_for_subject(urn).iter().any(|s| {
+            let has_active_admin_vouch = self.approvals(&g, urn).iter().any(|s| {
                 !s.revoked
                     && !s.expired
                     && s.purpose.as_deref() == Some(dds_core::token::purpose::ADMIN)
@@ -3843,6 +5462,7 @@ impl<
                 is_bootstrap: self.bootstrap_admin_urn.as_deref() == Some(urn.as_str()),
                 display_name,
                 has_active_admin_vouch,
+                expires_at: self.admin_expiry(&g, urn),
             });
         }
         Ok((roots, self.bootstrap_admin_urn.clone()))
@@ -3953,6 +5573,21 @@ impl<
         Ok(())
     }
 
+    /// Delete a key file written by an admin setup that did not complete.
+    fn remove_admin_key(&self, admin_urn: &str) {
+        use sha2::{Digest, Sha256};
+        let Some(data_dir) = &self.data_dir else {
+            return;
+        };
+        let name = format!("{}.key", hex::encode(Sha256::digest(admin_urn.as_bytes())));
+        let path = data_dir.join("admin_keys").join(name);
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %path.display(), error = %e, "could not remove unused admin key");
+            }
+        }
+    }
+
     /// Load an admin's Ed25519 signing key from encrypted storage.
     /// Supports legacy v1 blobs (no version byte, no AAD) and current
     /// v2 blobs (1-byte version `0x02`, AAD = admin_urn).
@@ -3965,8 +5600,26 @@ impl<
             hex::encode(Sha256::digest(admin_urn.as_bytes()))
         };
         let path = data_dir.join("admin_keys").join(format!("{urn_hash}.key"));
-        let blob = std::fs::read(&path)
-            .map_err(|e| ServiceError::Store(format!("read admin key {}: {e}", path.display())))?;
+        let blob = std::fs::read(&path).map_err(|e| {
+            let detail = format!("read admin key {}: {e}", path.display());
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return ServiceError::Store(detail);
+            }
+            Refusal::error(
+                RefusalCode::AdminKeyNotOnThisMachine,
+                if cfg!(windows) {
+                    "Your security key was accepted, but this machine does not hold your \
+                     administrator signing key, so it cannot sign for you. Do this on the machine \
+                     where you were set up as an administrator."
+                } else {
+                    "Your security key was accepted, but this machine does not hold your \
+                     administrator signing key, so it cannot sign for you. Do this on the machine \
+                     where you were set up as an administrator, or run 'sudo dds-user' here and \
+                     choose 'Make THIS machine able to approve things'."
+                },
+                detail,
+            )
+        })?;
 
         use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead, aead::Payload};
         let mut wrap_key = self.admin_wrap_key();
@@ -4085,7 +5738,7 @@ impl<
                 .read()
                 .map_err(|e| ServiceError::Trust(format!("trust_graph poisoned: {e}")))?;
             if g.is_burned(&session.subject_urn) {
-                return Err(ServiceError::Trust(format!(
+                return Err(not_approved(format!(
                     "session subject '{}' has been burned; refusing",
                     session.subject_urn
                 )));
@@ -4093,7 +5746,7 @@ impl<
             if g.purposes_for(&session.subject_urn, &self.trusted_roots)
                 .is_empty()
             {
-                return Err(ServiceError::Trust(format!(
+                return Err(not_approved(format!(
                     "session subject '{}' no longer holds any active grant; refusing",
                     session.subject_urn
                 )));
@@ -4132,6 +5785,123 @@ impl<
     }
 }
 
+/// The reasons a request is refused that the person at the keyboard can do
+/// something about. Each one has a stable short code (what clients branch
+/// on) and an HTTP status; both are part of the local API contract, so
+/// they live next to each other here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalCode {
+    InvalidRequest,
+    InvalidLabel,
+    AlreadyEnrolled,
+    UnknownPurpose,
+    SubjectNotFound,
+    NotADomainAdmin,
+    ApprovalRightMissing,
+    AdminKeyNotOnThisMachine,
+    NothingToRevoke,
+    PinRequired,
+    AdminExists,
+    NoAdminYet,
+    SetupNotOpened,
+    SetupNotSaved,
+    NotApproved,
+    ChallengeExpired,
+    NoAccountPolicy,
+    AccountPolicyConflict,
+    PublisherNotAuthorized,
+    UnknownField,
+    EmptyPolicy,
+    VersionNotNewer,
+    RecordsUnreadable,
+    NothingKnownYet,
+}
+
+impl RefusalCode {
+    /// The value of `error` in the JSON body.
+    pub fn as_str(self) -> &'static str {
+        self.entry().0
+    }
+
+    /// The HTTP status the code is answered with.
+    pub fn http_status(self) -> u16 {
+        self.entry().1
+    }
+
+    fn entry(self) -> (&'static str, u16) {
+        match self {
+            RefusalCode::InvalidRequest => ("invalid_request", 400),
+            RefusalCode::InvalidLabel => ("invalid_label", 400),
+            RefusalCode::AlreadyEnrolled => ("already_enrolled", 409),
+            RefusalCode::UnknownPurpose => ("unknown_purpose", 400),
+            RefusalCode::SubjectNotFound => ("subject_not_found", 404),
+            RefusalCode::NotADomainAdmin => ("not_a_domain_admin", 403),
+            RefusalCode::ApprovalRightMissing => ("approval_right_missing", 403),
+            RefusalCode::AdminKeyNotOnThisMachine => ("admin_key_not_on_this_machine", 409),
+            RefusalCode::NothingToRevoke => ("nothing_to_revoke", 409),
+            RefusalCode::PinRequired => ("pin_required", 401),
+            RefusalCode::AdminExists => ("admin_exists", 409),
+            RefusalCode::NoAdminYet => ("no_admin_yet", 409),
+            RefusalCode::SetupNotOpened => ("setup_not_opened", 409),
+            RefusalCode::SetupNotSaved => ("setup_not_saved", 500),
+            RefusalCode::NotApproved => ("not_approved", 403),
+            RefusalCode::ChallengeExpired => ("challenge_expired", 401),
+            RefusalCode::NoAccountPolicy => ("no_account_policy", 403),
+            RefusalCode::AccountPolicyConflict => ("account_policy_conflict", 409),
+            RefusalCode::PublisherNotAuthorized => ("publisher_not_authorized", 403),
+            RefusalCode::UnknownField => ("unknown_field", 400),
+            RefusalCode::EmptyPolicy => ("empty_policy", 400),
+            RefusalCode::VersionNotNewer => ("version_not_newer", 409),
+            RefusalCode::RecordsUnreadable => ("records_unreadable", 503),
+            RefusalCode::NothingKnownYet => ("nothing_known_yet", 503),
+        }
+    }
+}
+
+/// A refusal with the words for the person and, separately, the words for
+/// the log.
+#[derive(Debug, Clone)]
+pub struct Refusal {
+    pub code: RefusalCode,
+    /// Shown to people as is: what happened, then what to do next. Never
+    /// carries internals (I/O errors, trust-graph contents).
+    pub message: String,
+    /// For the log and for tests only.
+    pub detail: String,
+    /// Extra machine-readable fields for the JSON body, e.g.
+    /// `existing_urn`.
+    pub facts: Vec<(&'static str, serde_json::Value)>,
+}
+
+impl Refusal {
+    pub(crate) fn error(
+        code: RefusalCode,
+        message: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> ServiceError {
+        ServiceError::Refused(Box::new(Refusal {
+            code,
+            message: message.into(),
+            detail: detail.into(),
+            facts: Vec::new(),
+        }))
+    }
+
+    pub(crate) fn with_facts(
+        code: RefusalCode,
+        message: impl Into<String>,
+        detail: impl Into<String>,
+        facts: Vec<(&'static str, serde_json::Value)>,
+    ) -> ServiceError {
+        ServiceError::Refused(Box::new(Refusal {
+            code,
+            message: message.into(),
+            detail: detail.into(),
+            facts,
+        }))
+    }
+}
+
 /// Service errors.
 #[derive(Debug)]
 pub enum ServiceError {
@@ -4141,6 +5911,19 @@ pub enum ServiceError {
     Trust(String),
     Policy(String),
     Fido2(String),
+    /// A refusal with a precise reason the caller may be told. The other
+    /// variants are answered with a coarse code and their text only logged.
+    Refused(Box<Refusal>),
+}
+
+impl ServiceError {
+    /// The precise refusal code, when this error carries one.
+    pub fn refusal_code(&self) -> Option<RefusalCode> {
+        match self {
+            ServiceError::Refused(r) => Some(r.code),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for ServiceError {
@@ -4152,6 +5935,7 @@ impl std::fmt::Display for ServiceError {
             ServiceError::Trust(e) => write!(f, "trust error: {e}"),
             ServiceError::Policy(e) => write!(f, "policy error: {e}"),
             ServiceError::Fido2(e) => write!(f, "fido2 error: {e}"),
+            ServiceError::Refused(r) => write!(f, "{}: {}", r.code.as_str(), r.detail),
         }
     }
 }
@@ -4333,7 +6117,567 @@ fn supersede_software(items: Vec<ApplicableSoftware>) -> Vec<ApplicableSoftware>
     by_id.into_values().collect()
 }
 
-fn now_epoch() -> u64 {
+/// What a document published through the local API is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyPlatform {
+    Windows,
+    MacOs,
+    Linux,
+    /// A `SoftwareAssignment`, which is not tied to one operating system.
+    Software,
+}
+
+impl PolicyPlatform {
+    pub const ALL: [PolicyPlatform; 4] = [
+        PolicyPlatform::Windows,
+        PolicyPlatform::MacOs,
+        PolicyPlatform::Linux,
+        PolicyPlatform::Software,
+    ];
+
+    /// The word used in the API and on the command line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PolicyPlatform::Windows => "windows",
+            PolicyPlatform::MacOs => "macos",
+            PolicyPlatform::Linux => "linux",
+            PolicyPlatform::Software => "software",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.as_str().eq_ignore_ascii_case(s))
+    }
+
+    /// The capability a publisher of this kind of document needs (C-3).
+    pub fn purpose(self) -> &'static str {
+        use dds_core::token::purpose;
+        match self {
+            PolicyPlatform::Windows => purpose::POLICY_PUBLISHER_WINDOWS,
+            PolicyPlatform::MacOs => purpose::POLICY_PUBLISHER_MACOS,
+            PolicyPlatform::Linux => purpose::POLICY_PUBLISHER_LINUX,
+            PolicyPlatform::Software => purpose::SOFTWARE_PUBLISHER,
+        }
+    }
+
+    fn body_type(self) -> &'static str {
+        match self {
+            PolicyPlatform::Windows => WindowsPolicyDocument::BODY_TYPE,
+            PolicyPlatform::MacOs => MacOsPolicyDocument::BODY_TYPE,
+            PolicyPlatform::Linux => LinuxPolicyDocument::BODY_TYPE,
+            PolicyPlatform::Software => SoftwareAssignment::BODY_TYPE,
+        }
+    }
+
+    pub fn for_purpose(purpose: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.purpose() == purpose)
+    }
+
+    /// Whether a machine that reported `os` could be running the agent
+    /// that reads this kind of document. The value is free text, so an
+    /// unrecognised one counts.
+    fn may_run_on(self, os: &str) -> bool {
+        let os = os.to_ascii_lowercase();
+        let is_mac = os.contains("mac") || os.contains("darwin");
+        let is_windows = os.contains("windows") && !is_mac;
+        let is_linux = names_linux(&os);
+        match self {
+            PolicyPlatform::Windows => !is_mac && !is_linux,
+            PolicyPlatform::MacOs => !is_windows && !is_linux,
+            PolicyPlatform::Linux => !is_mac && !is_windows,
+            PolicyPlatform::Software => true,
+        }
+    }
+}
+
+/// The IDs of the rows in `store` that hold no token this build can use.
+pub fn unreadable_rows<S: TokenStore>(store: &S) -> StoreResult<Vec<String>> {
+    let mut out = store.list_tokens(None)?;
+    out.retain(|jti| match store.get_token(jti) {
+        Ok(token) => token
+            .validate_shape()
+            .and_then(|()| token.verify_signature())
+            .and_then(|()| token.verify_issuer_binding())
+            .is_err(),
+        Err(e) => !matches!(e, StoreError::NotFound(_)),
+    });
+    Ok(out)
+}
+
+/// Whether the stored token `jti`, which could not be read before, still
+/// plays no part in the trust graph. It does again once another machine
+/// has sent it, and the pruner or an expiry may have removed it since.
+pub(crate) fn is_unreadable<S: TokenStore>(store: &S, g: &TrustGraph, jti: &str) -> bool {
+    match store.get_token(jti) {
+        Ok(token) => match token.payload.kind {
+            TokenKind::Attest | TokenKind::Vouch => !g.holds_token(&token),
+            TokenKind::Revoke | TokenKind::Burn => false,
+        },
+        Err(StoreError::NotFound(_)) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether the free-text `os` of an enrolled machine is a Linux.
+pub(crate) fn names_linux(os: &str) -> bool {
+    let os = os.to_ascii_lowercase();
+    ["linux", "ubuntu", "debian", "fedora", "alpine", "rhel"]
+        .iter()
+        .any(|n| os.contains(n))
+}
+
+/// A content cannot be published after its token was signed. A later date
+/// would let its publisher win over every other policy for good.
+fn not_after(published_at: &mut Option<u64>, iat: u64) {
+    *published_at = published_at.map(|at| at.min(iat));
+}
+
+/// See [`LocalService::current_policy`].
+#[derive(Debug, Clone)]
+pub struct CurrentPolicy {
+    pub jti: String,
+    pub issuer_urn: String,
+    /// When the token was signed.
+    pub iat: u64,
+    /// When this content was published: earlier than `iat` after a renewal.
+    pub published_at: u64,
+    /// When machines stop honouring it: its signature or its publisher's
+    /// permission runs out.
+    pub expires_at: Option<u64>,
+    /// A number for policies, a free-form string for software.
+    pub version: serde_json::Value,
+    pub enforcement: Enforcement,
+    /// Without `published_at`, which its author did not write.
+    pub document: serde_json::Value,
+}
+
+impl CurrentPolicy {
+    /// Whether signing the same document again is not pointless: this one
+    /// runs out soon, and one signed now by a node whose permission ends at
+    /// `publishing_ends` would last longer.
+    pub fn worth_renewing(&self, publishing_ends: Option<u64>) -> bool {
+        const DAY: u64 = 86_400;
+        runs_out_soon(self.expires_at)
+            && self
+                .expires_at
+                .is_some_and(|now| publishing_ends.is_none_or(|then| then > now + DAY))
+    }
+}
+
+/// How far ahead the status report warns about something running out. From
+/// then on it can be renewed by making it again.
+const EXPIRY_WARNING_SECS: u64 = 60 * 86_400;
+
+pub(crate) fn runs_out_soon(exp: Option<u64>) -> bool {
+    exp.is_some_and(|exp| exp <= now_epoch() + EXPIRY_WARNING_SECS)
+}
+
+/// Entries in one audit page when the client continues with `after` but
+/// names no limit, and the most it may ask for.
+pub const AUDIT_PAGE_DEFAULT: usize = 1000;
+pub const AUDIT_PAGE_MAX: usize = 5000;
+
+/// Longest accepted enrollment label. The shipped enrollment scripts use
+/// the machine's host name, which may be a full DNS name.
+const MAX_LABEL_LEN: usize = 253;
+
+/// Longest accepted display name or host name.
+const MAX_NAME_LEN: usize = 256;
+
+const NO_ACCESS_RULES_REASON: &str = "This node has no access rules configured, so this check \
+     cannot tell you anything. To see who can sign in, run: dds cp enrolled-users";
+
+const SIGN_IN_NEEDS_PIN: &str = "This computer needs your PIN or fingerprint, not only a touch. \
+     Set a PIN on your security key if it has none, then sign in again.";
+
+/// What to select from the audit log; see [`LocalService::audit_page`].
+#[derive(Debug, Default)]
+pub struct AuditQuery<'a> {
+    pub action: Option<&'a str>,
+    /// Entries at or after this Unix time.
+    pub since: Option<u64>,
+    /// Entries that follow the one with this chain hash (hex). An empty
+    /// string means "from the first entry".
+    pub after: Option<&'a str>,
+    pub limit: Option<usize>,
+}
+
+/// One page of the audit log and the length of the whole log.
+#[derive(Debug)]
+pub struct AuditPage {
+    pub entries: Vec<AuditLogEntry>,
+    pub chain_length: usize,
+}
+
+/// `dds replication-test` registers throwaway devices with the host name of
+/// the machine it runs on.
+pub(crate) fn is_replication_test(device_id: &str, tags: &[String]) -> bool {
+    device_id.starts_with("repltest-") || tags.iter().any(|t| t == "replication-test")
+}
+
+fn short_host(name: &str) -> String {
+    let short = name.split('.').next().unwrap_or_default();
+    short.to_ascii_lowercase()
+}
+
+/// Whether `given`, from a registration, is the name of the machine `own`.
+pub(crate) fn same_host(own: &str, given: &str) -> bool {
+    let (own, given) = (short_host(own), short_host(given));
+    // Windows scripts send %COMPUTERNAME%, which is cut to 15 characters.
+    own == given || (given.len() == 15 && own.starts_with(&given))
+}
+
+/// Identities created on this machine. Everything else in the graph looks
+/// the same on every node, so without this record a node can neither say
+/// which listed device it is nor tell its own pending enrollments from ones
+/// a peer published.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct LocalIdentities {
+    #[serde(default)]
+    device_urn: Option<String>,
+    #[serde(default)]
+    user_urns: BTreeSet<String>,
+}
+
+impl LocalIdentities {
+    const FILE_NAME: &'static str = "local_identities.json";
+
+    fn load(dir: &std::path::Path) -> Self {
+        let path = dir.join(Self::FILE_NAME);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                tracing::warn!(path = %path.display(), error = %e, "ignoring unreadable record of local identities");
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        let tmp = tempfile::NamedTempFile::new_in(dir)?;
+        std::fs::write(tmp.path(), serde_json::to_vec_pretty(self)?)?;
+        crate::file_acl::restrict_to_owner(tmp.path());
+        tmp.persist(dir.join(Self::FILE_NAME))
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+/// See [`LocalService::enrolment_of_key`].
+#[derive(Debug)]
+struct ExistingEnrolment {
+    urn: String,
+    display_name: String,
+    enrolled_at: u64,
+    approved: bool,
+}
+
+impl ExistingEnrolment {
+    fn into_refusal(self) -> ServiceError {
+        let state = if self.approved {
+            "approved"
+        } else {
+            "waiting for approval"
+        };
+        Refusal::with_facts(
+            RefusalCode::AlreadyEnrolled,
+            format!(
+                "This security key is already registered as '{}' (since {}, {state}). Use that \
+                 entry, or offboard it first. Nothing was registered.",
+                self.display_name,
+                utc_date(self.enrolled_at)
+            ),
+            format!("credential is already enrolled as {}", self.urn),
+            vec![("existing_urn", self.urn.into())],
+        )
+    }
+}
+
+/// The command an administrator runs to let `subject_urn` publish. It is
+/// shown to people and must work when pasted.
+fn grant_command(subject_urn: &str, purpose: &str) -> String {
+    if cfg!(windows) {
+        format!("dds-enroll-user.exe --vouch --subject-urn {subject_urn} --purpose {purpose}")
+    } else {
+        format!("sudo dds-fido2 vouch --subject-urn {subject_urn} --purpose {purpose}")
+    }
+}
+
+/// The enrollment label becomes part of the identity's URN, where
+/// whitespace or an empty value produces an identity no node can read back.
+fn validate_label(label: &str) -> Result<(), ServiceError> {
+    let ok = !label.is_empty()
+        && label.len() <= MAX_LABEL_LEN
+        && !label.chars().any(|c| c.is_whitespace() || can_forge(c));
+    if ok {
+        return Ok(());
+    }
+    Err(Refusal::error(
+        RefusalCode::InvalidLabel,
+        format!(
+            "The short name (label) must be 1 to {MAX_LABEL_LEN} characters without spaces, for \
+             example 'jane-smith'. Nothing was registered."
+        ),
+        format!("invalid enrollment label {label:?}"),
+    ))
+}
+
+/// `field` is the JSON key, `what` says in plain words what belongs there.
+fn validate_name(field: &str, what: &str, value: &str) -> Result<(), ServiceError> {
+    let ok = !value.trim().is_empty()
+        && value.chars().count() <= MAX_NAME_LEN
+        && !value.chars().any(can_forge);
+    if ok {
+        return Ok(());
+    }
+    Err(Refusal::error(
+        RefusalCode::InvalidRequest,
+        format!(
+            "{field} must be {what}: 1 to {MAX_NAME_LEN} characters without line breaks. Nothing \
+             was registered."
+        ),
+        format!("invalid {field} {value:?}"),
+    ))
+}
+
+/// Refuse a purpose nobody acts on. Any granted purpose lets the subject
+/// sign in, so a misspelled one is a silent half-approval.
+fn validate_purpose(purpose: &str) -> Result<(), ServiceError> {
+    use dds_core::token::purpose as p;
+    if p::is_grantable(purpose) {
+        return Ok(());
+    }
+    let refuse = |message: String| {
+        Err(Refusal::error(
+            RefusalCode::UnknownPurpose,
+            message,
+            format!("refusing to vouch for purpose {purpose:?}"),
+        ))
+    };
+    if purpose.trim().is_empty() {
+        return refuse(format!(
+            "The purpose is empty. To let somebody sign in, use '{}'. Nothing was approved.",
+            p::SESSION
+        ));
+    }
+    let suggestion = match purpose.strip_prefix(p::ADMIN_VOUCH_PREFIX) {
+        Some(inner) => did_you_mean(inner.trim(), p::KNOWN.iter().copied())
+            .map(|s| format!("{}{s}", p::ADMIN_VOUCH_PREFIX)),
+        None => did_you_mean(purpose.trim(), p::KNOWN.iter().copied()).map(str::to_string),
+    };
+    let shown: String = purpose.chars().take(80).collect();
+    refuse(match suggestion {
+        Some(s) => {
+            format!("Unknown purpose '{shown}'. Did you mean '{s}'? Nothing was approved.")
+        }
+        None => format!(
+            "Unknown purpose '{shown}'. Known purposes: {}. Nothing was approved.",
+            p::KNOWN.join(", ")
+        ),
+    })
+}
+
+/// The candidate a mistyped word was most likely meant to be, if any is
+/// close enough to suggest.
+pub(crate) fn did_you_mean<'a>(
+    typed: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let typed = typed.to_lowercase();
+    candidates
+        .into_iter()
+        .map(|c| (edit_distance(&typed, &c.to_lowercase()), c))
+        .min_by_key(|(d, _)| *d)
+        .filter(|(d, c)| *d <= 2.max(c.chars().count() / 4))
+        .map(|(_, c)| c)
+}
+
+/// Levenshtein distance.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == *cb { diagonal } else { diagonal + 1 };
+            diagonal = row[j + 1];
+            row[j + 1] = cost.min(row[j] + 1).min(row[j + 1] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// A key that verified but has no live approval. Offboarded and never
+/// approved look the same to the person: somebody has to approve them.
+fn not_approved(detail: impl Into<String>) -> ServiceError {
+    Refusal::error(
+        RefusalCode::NotApproved,
+        "Your security key is registered, but it is not approved for sign-in, or the approval was \
+         removed. Ask your administrator to approve you, wait a minute, then try again.",
+        detail,
+    )
+}
+
+/// `action` starts the sentence, e.g. "Approving".
+fn pin_required(action: &str, detail: &str) -> ServiceError {
+    Refusal::error(
+        RefusalCode::PinRequired,
+        format!(
+            "{action} needs your PIN or fingerprint, not only a touch. Set a PIN on your security \
+             key if it has none, then try again."
+        ),
+        detail,
+    )
+}
+
+fn not_a_domain_admin(urn: &str) -> ServiceError {
+    Refusal::error(
+        RefusalCode::NotADomainAdmin,
+        "This security key belongs to somebody this machine does not trust as an administrator. \
+         Use an administrator's key. If this is a new administrator, an existing one has to \
+         approve them as an administrator first.",
+        format!("identity '{urn}' is not a trusted root"),
+    )
+}
+
+fn subject_not_found(detail: impl Into<String>) -> ServiceError {
+    Refusal::error(
+        RefusalCode::SubjectNotFound,
+        "No registered person or machine has this ID on this machine. Check the ID, or wait up to \
+         60 seconds if they were just registered on another machine.",
+        detail,
+    )
+}
+
+/// Sort a failed challenge lookup into "took too long" and a real fault.
+/// An unknown id is an old one: ids are random, single-use, and removed
+/// when they expire.
+fn challenge_error(context: &str, e: StoreError) -> ServiceError {
+    let expired = match &e {
+        StoreError::NotFound(_) => true,
+        // The stores report an expired row through their I/O variant.
+        StoreError::Io(text) => text.contains("has expired"),
+        _ => false,
+    };
+    if expired {
+        Refusal::error(
+            RefusalCode::ChallengeExpired,
+            "That took too long, so the request is no longer valid. Start again and touch your \
+             security key when asked.",
+            format!("{context}: {e}"),
+        )
+    } else {
+        ServiceError::Store(format!("{context}: {e}"))
+    }
+}
+
+fn is_revoked_or_burned(g: &TrustGraph, token: &Token) -> bool {
+    g.is_revoked(&token.payload.jti) || g.is_burned(&token.payload.iss)
+}
+
+/// Every user enrollment that is neither revoked, burned nor expired, and
+/// that the user issued themselves (F1).
+fn live_user_enrolments(
+    g: &TrustGraph,
+) -> impl Iterator<Item = (&Token, UserAuthAttestation)> + '_ {
+    let now = now_epoch();
+    g.attestations_iter()
+        .filter(move |t| t.payload.exp.is_none_or(|exp| now <= exp))
+        .filter(|t| !is_revoked_or_burned(g, t))
+        .filter(|t| dds_domain::user_auth_attestation_is_self_issued(&t.payload))
+        .filter_map(|t| match UserAuthAttestation::extract(&t.payload) {
+            Ok(Some(doc)) => Some((t, doc)),
+            _ => None,
+        })
+}
+
+/// A vouch of an administrator for themselves, pinned to `registration`.
+fn sign_self_vouch(
+    registration: &Token,
+    key: &ed25519_dalek::SigningKey,
+    purpose: String,
+) -> Result<Token, ServiceError> {
+    let urn = registration.payload.sub.clone();
+    let payload = TokenPayload {
+        iss: urn.clone(),
+        iss_key: registration.payload.iss_key.clone(),
+        jti: format!("vouch-{}", Uuid::new_v4().simple()),
+        sub: urn.clone(),
+        kind: TokenKind::Vouch,
+        purpose: Some(purpose),
+        vch_iss: Some(urn),
+        vch_sum: Some(registration.payload_hash()),
+        revokes: None,
+        iat: now_epoch(),
+        exp: Some(now_epoch() + 365 * 86400),
+        body_type: None,
+        body_cbor: None,
+    };
+    Token::sign(payload, key).map_err(|e| ServiceError::Token(e.to_string()))
+}
+
+/// When an approval stops to count: it ends itself, and it ends with the
+/// registration it was given for. A `dds:admin` approval keeps its subject
+/// a trusted root until it ends itself.
+fn approval_ends(g: &TrustGraph, vouch: &Token) -> Option<u64> {
+    let end = vouch.payload.exp?;
+    if vouch.payload.purpose.as_deref() == Some(dds_core::token::purpose::ADMIN) {
+        return Some(end);
+    }
+    let pinned = vouch.payload.vch_sum.as_deref();
+    let registration = vouch.payload.vch_iss.as_deref().and_then(|urn| {
+        g.tokens_issued_by(urn)
+            .into_iter()
+            .find(|t| Some(t.payload_hash().as_str()) == pinned)
+    });
+    Some(
+        registration
+            .and_then(|r| r.payload.exp)
+            .map_or(end, |r| end.min(r)),
+    )
+}
+
+/// Expiry of the longest-lived attestation `urn` issued about itself:
+/// `None` when there is no live one, `Some(None)` when one never expires.
+fn live_attestation_expiry(g: &TrustGraph, urn: &str) -> Option<Option<u64>> {
+    let now = now_epoch();
+    g.tokens_issued_by(urn)
+        .into_iter()
+        .filter(|t| {
+            t.payload.kind == TokenKind::Attest
+                && t.payload.sub == urn
+                && !is_revoked_or_burned(g, t)
+                && t.payload.exp.is_none_or(|exp| now <= exp)
+        })
+        .map(|t| t.payload.exp)
+        // `None` never expires, so it outlives every date.
+        .max_by_key(|exp| exp.unwrap_or(u64::MAX))
+}
+
+/// How many of `expiries` fall between `now` and `soon`, and the first.
+fn count_expiring(
+    expiries: impl Iterator<Item = u64>,
+    now: u64,
+    soon: u64,
+) -> Option<(usize, u64)> {
+    expiries
+        .filter(|exp| *exp >= now && *exp <= soon)
+        .fold(None, |acc, exp| match acc {
+            None => Some((1, exp)),
+            Some((n, first)) => Some((n + 1, exp.min(first))),
+        })
+}
+
+fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+pub(crate) use dds_domain::local_node::utc_date;
+
+pub(crate) fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -4638,27 +6982,14 @@ fn device_targeting_facts(g: &TrustGraph, device_urn: &str) -> (Vec<String>, Opt
 pub(crate) fn reconcile_roots_against_graph(
     g: &TrustGraph,
     roots: &mut BTreeSet<String>,
+    promoted: &mut BTreeSet<String>,
     bootstrap_admin_urn: Option<&str>,
 ) -> bool {
     let admin_purpose = dds_core::token::purpose::ADMIN;
     // Roots as of the start of this pass.
     let initial_roots: BTreeSet<String> = roots.clone();
-    let is_admin_vouch_from_other = |s: &dds_core::trust::VouchSummary, subject: &str| {
-        s.purpose.as_deref() == Some(admin_purpose) && s.issuer != subject
-    };
-    // **Single-node review 2026-10-13.** A root is *promoted through the
-    // graph* only if it holds a `dds:admin` vouch (live or not) issued by
-    // a root of this pass or the bootstrap admin. Vouches are accepted on
-    // signature alone, so counting ANY `dds:admin` vouch let a throw-away
-    // identity mark a config-anchored root as promoted, after which it was
-    // demoted for lacking a live vouch. Self-vouches never count.
-    let promoted_through_graph = |root: &str| -> bool {
-        g.vouch_summaries_for_subject(root).iter().any(|s| {
-            is_admin_vouch_from_other(s, root)
-                && (initial_roots.contains(&s.issuer)
-                    || bootstrap_admin_urn == Some(s.issuer.as_str()))
-        })
-    };
+    let mut known_promoted = promoted.clone();
+    note_promotions(g, &initial_roots, bootstrap_admin_urn, &mut known_promoted);
     // **Third review round (2026-10-17) — grounded closure.** The previous
     // fixpoint kept any root that held a live `dds:admin` vouch from any
     // current root, promoted ones included. A delegated admin could
@@ -4667,8 +6998,8 @@ pub(crate) fn reconcile_roots_against_graph(
     // member of the cycle kept the other eligible. Root status is now
     // EARNED from the anchors every pass:
     //
-    // - anchors: the bootstrap admin, and every current root that the
-    //   graph does not show as promoted (config-managed roots);
+    // - anchors: the bootstrap admin, and every current root that was never
+    //   promoted (config-managed roots);
     // - the closure adds, until nothing changes, every subject holding a
     //   live (unrevoked, unexpired) `dds:admin` vouch from a member of the
     //   closure other than itself;
@@ -4680,11 +7011,12 @@ pub(crate) fn reconcile_roots_against_graph(
     let mut closure: BTreeSet<String> = BTreeSet::new();
     for r in &initial_roots {
         let anchored = bootstrap_admin_urn == Some(r.as_str())
-            || (!g.is_burned(r) && !promoted_through_graph(r));
+            || (!g.is_burned(r) && !known_promoted.contains(r));
         if anchored {
             closure.insert(r.clone());
         }
     }
+    let anchors = closure.clone();
     // Promotion candidates: subjects of any dds:admin vouch.
     let mut candidates: BTreeSet<String> = BTreeSet::new();
     for v in g.vouches_iter() {
@@ -4701,7 +7033,8 @@ pub(crate) fn reconcile_roots_against_graph(
                 continue;
             }
             let earned = g.vouch_summaries_for_subject(sub).iter().any(|s| {
-                is_admin_vouch_from_other(s, sub)
+                s.purpose.as_deref() == Some(admin_purpose)
+                    && s.issuer != *sub
                     && !s.revoked
                     && !s.expired
                     && closure.contains(&s.issuer)
@@ -4715,7 +7048,8 @@ pub(crate) fn reconcile_roots_against_graph(
             break;
         }
     }
-    if closure == *roots {
+    let now_promoted: BTreeSet<String> = closure.difference(&anchors).cloned().collect();
+    if closure == *roots && now_promoted == *promoted {
         return false;
     }
     for urn in closure.difference(roots) {
@@ -4725,7 +7059,34 @@ pub(crate) fn reconcile_roots_against_graph(
         tracing::info!(subject = %urn, "reconcile: demoted from trusted_roots (no live dds:admin vouch chain from an anchored root)");
     }
     *roots = closure;
+    *promoted = now_promoted;
     true
+}
+
+/// Add to `promoted` every root that the graph shows as promoted: it holds
+/// a `dds:admin` vouch, live or not, issued by a root or the bootstrap
+/// admin. Vouches are accepted on signature alone, so one from anybody
+/// else says nothing, and neither does one for oneself. The vouch leaves
+/// the graph when it expires, so what it showed has to be remembered.
+pub(crate) fn note_promotions(
+    g: &TrustGraph,
+    roots: &BTreeSet<String>,
+    bootstrap_admin_urn: Option<&str>,
+    promoted: &mut BTreeSet<String>,
+) {
+    for root in roots {
+        if bootstrap_admin_urn == Some(root.as_str()) {
+            continue;
+        }
+        let shown = g.vouch_summaries_for_subject(root).iter().any(|s| {
+            s.purpose.as_deref() == Some(dds_core::token::purpose::ADMIN)
+                && s.issuer != *root
+                && (roots.contains(&s.issuer) || bootstrap_admin_urn == Some(s.issuer.as_str()))
+        });
+        if shown {
+            promoted.insert(root.clone());
+        }
+    }
 }
 
 /// Does this `PolicyScope` match the given device's facts?
@@ -4761,6 +7122,16 @@ fn scope_matches(
     false
 }
 
+// Tests that read/compare process-global telemetry counters must hold
+// this lock for the duration of the before→action→after window so that
+// concurrent tests issuing sessions don't spuriously advance the counter
+// between the two snapshots. Tests that call `issue_session` hold it too.
+#[cfg(test)]
+pub(crate) static TELEMETRY_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod ceremony_tests;
+
 #[cfg(test)]
 mod platform_applier_tests {
     use super::*;
@@ -4777,12 +7148,13 @@ mod platform_applier_tests {
     use dds_store::MemoryBackend;
     use rand::rngs::OsRng;
     use serde_json::json;
-    use std::sync::{Arc, Mutex, RwLock};
+    use std::sync::{Arc, RwLock};
 
     // ---- Local policy publishing (Users & Policy console) ----
 
     fn minimal_windows_claim_doc(subject_urn: &str) -> WindowsPolicyDocument {
         WindowsPolicyDocument {
+            published_at: None,
             policy_id: "windows/claim/bob".to_string(),
             display_name: "New account: bob".to_string(),
             version: 1,
@@ -4874,19 +7246,27 @@ mod platform_applier_tests {
         assert!(!status.can_publish);
         assert!(!status.is_trusted_root);
         assert!(!status.has_capability);
-        assert!(status.grant_command.contains("dds admin vouch"));
-        assert!(status.grant_command.contains(&node_urn));
+        assert_eq!(status.grant_command, grant_command(&node_urn, purpose));
 
         let doc = minimal_windows_claim_doc("urn:vouchsafe:bob.deadbeef");
         let token = svc.build_policy_attestation(&doc).unwrap();
         match svc.plan_policy_publish(token, purpose) {
-            Err(ServiceError::Trust(msg)) => {
-                assert!(msg.contains("dds admin vouch"));
-                assert!(msg.contains(&node_urn));
-                assert!(msg.contains(purpose));
+            Err(ServiceError::Refused(r)) => {
+                assert_eq!(r.code, RefusalCode::PublisherNotAuthorized);
+                assert!(r.message.contains(&status.grant_command), "{}", r.message);
+                assert!(
+                    r.message
+                        .contains("dds policy publisher-init --platform windows"),
+                    "{}",
+                    r.message
+                );
+                assert_eq!(
+                    r.facts,
+                    [("grant_command", status.grant_command.clone().into())]
+                );
             }
             Ok(_) => panic!("expected fail-closed, got Ok"),
-            Err(e) => panic!("expected Trust error, got {e:?}"),
+            Err(e) => panic!("expected a refusal, got {e:?}"),
         }
     }
 
@@ -4975,12 +7355,6 @@ mod platform_applier_tests {
         assert_eq!(a.username, "svc-example");
         assert_eq!(a.claim_subject_urn, None);
     }
-
-    // Tests that read/compare process-global telemetry counters must hold
-    // this lock for the duration of the before→action→after window so that
-    // concurrent tests issuing sessions don't spuriously advance the counter
-    // between the two snapshots.
-    static TELEMETRY_SERIAL: Mutex<()> = Mutex::new(());
 
     fn setup() -> (LocalService<MemoryBackend>, Identity, BTreeSet<String>) {
         let admin = Identity::generate("admin", &mut OsRng);
@@ -5112,6 +7486,7 @@ mod platform_applier_tests {
 
     fn baseline_policy(id: &str, scope: PolicyScope) -> WindowsPolicyDocument {
         WindowsPolicyDocument {
+            published_at: None,
             policy_id: id.into(),
             display_name: "Test".into(),
             version: 1,
@@ -5133,6 +7508,7 @@ mod platform_applier_tests {
 
     fn baseline_macos_policy(id: &str, scope: PolicyScope) -> MacOsPolicyDocument {
         MacOsPolicyDocument {
+            published_at: None,
             policy_id: id.into(),
             display_name: "macOS Test".into(),
             version: 1,
@@ -5154,6 +7530,7 @@ mod platform_applier_tests {
 
     fn baseline_linux_policy(id: &str, scope: PolicyScope) -> LinuxPolicyDocument {
         LinuxPolicyDocument {
+            published_at: None,
             policy_id: id.into(),
             display_name: "Linux Test".into(),
             version: 1,
@@ -5721,6 +8098,7 @@ mod platform_applier_tests {
         let dev_other = enroll_device(&mut svc, "ws-only", vec!["workstation".into()], None);
 
         let pkg = SoftwareAssignment {
+            published_at: None,
             package_id: "com.example.editor".into(),
             display_name: "Editor".into(),
             version: "1.0.0".into(),
@@ -6255,7 +8633,7 @@ mod platform_applier_tests {
     /// be zero — non-zero rate is the regression signal.
     #[test]
     fn issue_session_advances_legacy_telemetry_counter() {
-        let _tel_guard = TELEMETRY_SERIAL.lock().unwrap();
+        let _tel_guard = TELEMETRY_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let (mut svc, admin, _) = setup();
         let handle = crate::telemetry::install();
         let before = handle.sessions_issued_count("legacy");
@@ -6283,7 +8661,7 @@ mod platform_applier_tests {
     /// tokens actually returned to the caller.
     #[test]
     fn issue_session_does_not_bump_telemetry_on_failure() {
-        let _tel_guard = TELEMETRY_SERIAL.lock().unwrap();
+        let _tel_guard = TELEMETRY_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let (mut svc, _, _) = setup();
         let handle = crate::telemetry::install();
         let before = handle.sessions_issued_count("legacy");
@@ -6729,7 +9107,7 @@ mod platform_applier_tests {
     #[test]
     fn admin_vouch_rejects_assertion_without_uv() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use dds_domain::fido2::{build_assertion_auth_data, build_packed_self_attestation};
+        use dds_domain::fido2::build_assertion_auth_data;
         use ed25519_dalek::{Signer, SigningKey};
         use sha2::Digest;
 
@@ -6738,34 +9116,32 @@ mod platform_applier_tests {
         let data_dir = tempfile::tempdir().expect("tempdir for admin_keys");
         svc.set_data_dir(data_dir.path().to_path_buf());
 
-        // Enroll the vouching admin's FIDO2 credential.
+        // The vouching admin. Built by hand because `enroll_user` hides
+        // its key: a vouch signed by any other key is refused by the graph.
         let cred_sk = SigningKey::generate(&mut OsRng);
         let cred_bytes = b"cred-admin-vouch-uv";
         let rp_id = "dds.local";
-        let attestation = build_packed_self_attestation(rp_id, cred_bytes, &cred_sk, &[0u8; 32]);
         let cred_id_b64 = URL_SAFE_NO_PAD.encode(cred_bytes);
-        let enrolled = svc
-            .enroll_user(EnrollUserRequest {
-                label: "vouching-admin-uv".into(),
-                credential_id: cred_id_b64.clone(),
-                attestation_object: attestation,
-                client_data_hash: vec![0u8; 32],
-                rp_id: rp_id.into(),
-                display_name: "Vouching Admin".into(),
-                authenticator_type: "platform".into(),
-                challenge_id: None,
-                client_data_json: None,
-            })
-            .expect("admin credential enrollment");
-        let admin_urn = enrolled.urn;
+        let admin = Identity::generate("vouching-admin-uv", &mut OsRng);
+        let admin_urn = admin.id.to_urn();
+        svc.trust_graph
+            .write()
+            .unwrap()
+            .add_token(self_issued_user_attestation(
+                &admin,
+                "attest-vouching-admin-uv",
+                rp_id,
+                cred_bytes,
+                &cred_sk,
+            ))
+            .expect("admin attestation");
 
         // Promote the credential owner to bootstrap admin: trusted
         // root, bootstrap URN (so the H-8 capability gate does not
         // apply), and a persisted signing key for vouch minting.
         svc.trusted_roots.insert(admin_urn.clone());
         svc.set_bootstrap_admin_urn(Some(admin_urn.clone()));
-        let admin_sk = SigningKey::generate(&mut OsRng);
-        svc.store_admin_key(&admin_urn, &admin_sk)
+        svc.store_admin_key(&admin_urn, &admin.signing_key)
             .expect("persist admin signing key");
 
         // The vouch subject needs an attestation in the graph (step 9
@@ -6821,12 +9197,16 @@ mod platform_applier_tests {
             .admin_vouch(req)
             .expect_err("UP-only assertion must not mint an admin vouch");
         match &err {
-            ServiceError::Fido2(msg) => assert!(
-                msg.contains("user-verified (UV)"),
-                "reject must name the UV requirement, got: {msg}"
-            ),
+            ServiceError::Refused(r) => {
+                assert_eq!(r.code, RefusalCode::PinRequired);
+                assert!(
+                    r.detail.contains("user-verified (UV)"),
+                    "reject must name the UV requirement, got: {}",
+                    r.detail
+                );
+            }
             other => {
-                panic!("expected ServiceError::Fido2 for UV-clear assertion, got: {other:?}")
+                panic!("expected a PIN refusal for UV-clear assertion, got: {other:?}")
             }
         }
 
@@ -7451,6 +9831,7 @@ mod platform_applier_tests {
         let dev = enroll_device(&mut svc, "ws-typed", vec!["workstation".into()], None);
 
         let policy = WindowsPolicyDocument {
+            published_at: None,
             policy_id: "p:typed".into(),
             display_name: "Typed".into(),
             version: 4,
@@ -7497,6 +9878,7 @@ mod platform_applier_tests {
 
     #[test]
     fn windows_claim_resolution_uses_local_session_and_policy_mapping() {
+        let _tel_guard = TELEMETRY_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let (mut svc, admin, roots) = setup();
         let device_urn = enroll_device(&mut svc, "ws-claim", vec!["workstation".into()], None);
 
@@ -7549,6 +9931,7 @@ mod platform_applier_tests {
         svc.trust_graph.write().unwrap().add_token(vouch).unwrap();
 
         let policy = WindowsPolicyDocument {
+            published_at: None,
             policy_id: "p:claim".into(),
             display_name: "Claim".into(),
             version: 1,
@@ -7612,6 +9995,7 @@ mod platform_applier_tests {
 
     #[test]
     fn windows_claim_resolution_rejects_conflicting_claims() {
+        let _tel_guard = TELEMETRY_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let (mut svc, admin, _) = setup();
         let device_urn = enroll_device(
             &mut svc,
@@ -7670,6 +10054,7 @@ mod platform_applier_tests {
 
         for (jti, username) in [("p-claim-a", "bob-a"), ("p-claim-b", "bob-b")] {
             let policy = WindowsPolicyDocument {
+                published_at: None,
                 policy_id: jti.into(),
                 display_name: "Claim".into(),
                 version: 1,
@@ -7838,6 +10223,7 @@ mod platform_applier_tests {
         let dev = enroll_device(&mut svc, "mac-typed", vec!["mac-laptop".into()], None);
 
         let policy = MacOsPolicyDocument {
+            published_at: None,
             policy_id: "p:mac-typed".into(),
             display_name: "Typed macOS".into(),
             version: 2,
@@ -7856,6 +10242,7 @@ mod platform_applier_tests {
                     shell: Some("/bin/zsh".into()),
                     admin: Some(true),
                     hidden: Some(false),
+                    groups: vec![],
                 }],
                 launchd: vec![LaunchdDirective {
                     label: "com.dds.agent".into(),
@@ -8256,6 +10643,7 @@ mod platform_applier_tests {
         let dev = enroll_device(&mut svc, "ws-b4-sw", vec!["developer".into()], None);
 
         let pkg_v1 = SoftwareAssignment {
+            published_at: None,
             package_id: "com.example.editor".into(),
             display_name: "Editor".into(),
             version: "1.0.0".into(),
@@ -8275,6 +10663,7 @@ mod platform_applier_tests {
             enforcement: dds_domain::types::Enforcement::Enforce,
         };
         let pkg_v2 = SoftwareAssignment {
+            published_at: None,
             version: "2.0.0".into(),
             source: "https://cdn.example.com/editor-2.0.0.msi".into(),
             sha256: "feedface".into(),
@@ -8306,6 +10695,7 @@ mod platform_applier_tests {
         let dev = enroll_device(&mut svc, "ws-b4-sw-jti", vec!["developer".into()], None);
 
         let pkg = SoftwareAssignment {
+            published_at: None,
             package_id: "com.example.jti-tie".into(),
             display_name: "JtiTie".into(),
             version: "1.0.0".into(),
@@ -8404,6 +10794,7 @@ mod platform_applier_tests {
         let dev = enroll_device(&mut svc, "ws-b1-bad-pi", vec!["developer".into()], None);
 
         let bad = SoftwareAssignment {
+            published_at: None,
             package_id: "com.example.editor".into(),
             display_name: "Editor".into(),
             version: "1.0.0".into(),
@@ -8428,6 +10819,7 @@ mod platform_applier_tests {
             enforcement: dds_domain::types::Enforcement::Enforce,
         };
         let good = SoftwareAssignment {
+            published_at: None,
             package_id: "com.example.viewer".into(),
             sha256: "feedface".into(),
             source: "https://cdn.example.com/viewer-1.0.0.msi".into(),
@@ -8792,6 +11184,7 @@ mod platform_applier_tests {
         let dev = enroll_device(&mut svc, "linux-typed", vec!["linux-server".into()], None);
 
         let policy = LinuxPolicyDocument {
+            published_at: None,
             policy_id: "p:linux-typed".into(),
             display_name: "Typed Linux".into(),
             version: 3,
@@ -9494,6 +11887,7 @@ mod platform_applier_tests {
         .unwrap();
         svc.trust_graph.write().unwrap().add_token(vouch).unwrap();
         let policy = WindowsPolicyDocument {
+            published_at: None,
             policy_id: format!("p:claim-{tag}"),
             display_name: "Claim".into(),
             version: 1,
@@ -9682,6 +12076,7 @@ mod platform_applier_tests {
         .unwrap();
         svc.trust_graph.write().unwrap().add_token(vouch).unwrap();
         let policy = WindowsPolicyDocument {
+            published_at: None,
             policy_id: format!("p:claim-{tag}"),
             display_name: "Claim".into(),
             version: 1,
@@ -9782,6 +12177,7 @@ mod platform_applier_tests {
             &format!("vouch-pam-{tag}"),
         );
         let policy = LinuxPolicyDocument {
+            published_at: None,
             policy_id: format!("p:linux-login-{tag}"),
             display_name: "Linux login".into(),
             version: 1,
@@ -9954,6 +12350,7 @@ mod platform_applier_tests {
             &format!("vouch-pam-{tag}"),
         );
         let policy = LinuxPolicyDocument {
+            published_at: None,
             policy_id: format!("p:linux-login-{tag}"),
             display_name: "Linux login".into(),
             version: 1,

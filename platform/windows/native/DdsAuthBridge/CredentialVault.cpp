@@ -4,11 +4,12 @@
 
 #include "CredentialVault.h"
 #include "FileLog.h"
+#include "PublicState.h"
+#include "../DdsCommon/VaultRules.h"
 #include <wincrypt.h>
 #include <bcrypt.h>
 #include <shlobj.h>
 #include <string.h>
-#include <algorithm>
 
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -17,8 +18,27 @@
 static constexpr uint32_t VAULT_MAGIC   = 0x44445342; // "DDSB"
 static constexpr uint32_t VAULT_VERSION = 1;
 
+namespace
+{
+class VaultLock
+{
+public:
+    explicit VaultLock(CRITICAL_SECTION& cs) : m_ref(cs) { EnterCriticalSection(&m_ref); }
+    ~VaultLock() { LeaveCriticalSection(&m_ref); }
+    VaultLock(const VaultLock&) = delete;
+    VaultLock& operator=(const VaultLock&) = delete;
+private:
+    CRITICAL_SECTION& m_ref;
+};
+
+// The file is in use for a moment while another DDS program saves it.
+constexpr int   kFileTries   = 5;
+constexpr DWORD kFileRetryMs = 100;
+}
+
 CCredentialVault::CCredentialVault()
 {
+    InitializeCriticalSection(&m_cs);
     m_vaultPath = GetVaultFilePath();
 }
 
@@ -30,6 +50,7 @@ CCredentialVault::~CCredentialVault()
         SecureZeroMemory(entry.encryptedPassword.data(), entry.encryptedPassword.size());
         SecureZeroMemory(entry.salt.data(), entry.salt.size());
     }
+    DeleteCriticalSection(&m_cs);
 }
 
 std::wstring CCredentialVault::GetVaultFilePath()
@@ -62,17 +83,38 @@ std::wstring CCredentialVault::GetVaultFilePath()
 
 bool CCredentialVault::Load()
 {
-    HANDLE hFile = CreateFileW(m_vaultPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
-        NULL, OPEN_EXISTING, 0, NULL);
-    if (hFile == INVALID_HANDLE_VALUE)
+    VaultLock lock(m_cs);
+
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    for (int i = 0; ; ++i)
     {
-        // File doesn't exist -- start with empty vault
-        m_entries.clear();
-        return true;
+        hFile = CreateFileW(m_vaultPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+            NULL, OPEN_EXISTING, 0, NULL);
+        if (hFile != INVALID_HANDLE_VALUE)
+            break;
+
+        const DWORD err = GetLastError();
+        if (dds::VaultFileMissing(err))
+        {
+            // File doesn't exist -- start with empty vault
+            m_entries.clear();
+            return true;
+        }
+        if (i + 1 >= kFileTries)
+        {
+            FileLog::Writef("Vault: cannot open the file, error %lu\n", err);
+            return false;
+        }
+        Sleep(kFileRetryMs);
     }
 
     DWORD fileSize = GetFileSize(hFile, NULL);
-    if (fileSize == 0 || fileSize == INVALID_FILE_SIZE)
+    if (fileSize == INVALID_FILE_SIZE)
+    {
+        CloseHandle(hFile);
+        return false;
+    }
+    if (fileSize == 0)
     {
         CloseHandle(hFile);
         m_entries.clear();
@@ -96,7 +138,8 @@ bool CCredentialVault::Load()
     }
 
     // Deserialize
-    if (!DeserializeFromBlob(plaintext))
+    std::vector<VaultEntry> entries;
+    if (!DeserializeFromBlob(plaintext, entries))
     {
         OutputDebugStringW(L"DdsAuthBridge: Vault: Deserialization failed");
         SecureZeroMemory(plaintext.data(), plaintext.size());
@@ -104,11 +147,14 @@ bool CCredentialVault::Load()
     }
 
     SecureZeroMemory(plaintext.data(), plaintext.size());
+    m_entries.swap(entries);
     return true;
 }
 
 bool CCredentialVault::Save()
 {
+    VaultLock lock(m_cs);
+
     // Serialize
     std::vector<uint8_t> plaintext;
     if (!SerializeToBlob(plaintext))
@@ -142,10 +188,16 @@ bool CCredentialVault::Save()
     }
 
     // Atomic replace
-    if (!MoveFileExW(tempPath.c_str(), m_vaultPath.c_str(), MOVEFILE_REPLACE_EXISTING))
+    for (int i = 0; !MoveFileExW(tempPath.c_str(), m_vaultPath.c_str(), MOVEFILE_REPLACE_EXISTING); ++i)
     {
-        DeleteFileW(tempPath.c_str());
-        return false;
+        const DWORD err = GetLastError();
+        if (i + 1 >= kFileTries)
+        {
+            FileLog::Writef("Vault: cannot replace the file, error %lu\n", err);
+            DeleteFileW(tempPath.c_str());
+            return false;
+        }
+        Sleep(kFileRetryMs);
     }
 
     return true;
@@ -155,59 +207,102 @@ bool CCredentialVault::Save()
 // Enrollment
 // ============================================================================
 
+void CCredentialVault::PublishAccounts() const
+{
+    if (GetEnvironmentVariableW(L"DDS_VAULT_PATH", NULL, 0) != 0)
+        return; // a test's own vault says nothing about this PC
+    std::vector<std::wstring> sids;
+    for (const auto& e : GetEntries())
+        sids.push_back(e.userSid);
+    if (!dds::PublishEnrolledSids(sids))
+        FileLog::Write("CredentialVault: list of enrolled accounts not published\n");
+}
+
+bool CCredentialVault::Commit(std::vector<VaultEntry>& entries)
+{
+    m_entries.swap(entries);
+    if (Save())
+    {
+        PublishAccounts();
+        return true;
+    }
+    m_entries.swap(entries);
+    return false;
+}
+
 bool CCredentialVault::EnrollUser(const VaultEntry& entry)
 {
-    // Remove existing entry for this SID + credential ID
-    m_entries.erase(
-        std::remove_if(m_entries.begin(), m_entries.end(),
-            [&](const VaultEntry& e) {
-                return e.userSid == entry.userSid && e.credentialId == entry.credentialId;
-            }),
-        m_entries.end()
-    );
+    VaultLock lock(m_cs);
+    std::vector<VaultEntry> entries = m_entries;
+    dds::PutEntry(entries, entry);
+    return Commit(entries);
+}
 
-    m_entries.push_back(entry);
-    return Save();
+bool CCredentialVault::EnrollUserExclusive(const VaultEntry& entry)
+{
+    VaultLock lock(m_cs);
+    std::vector<VaultEntry> entries = m_entries;
+    dds::PutOnlyEntry(entries, entry);
+    return Commit(entries);
+}
+
+bool CCredentialVault::RemoveCredential(const std::wstring& userSid, const std::vector<uint8_t>& credId)
+{
+    VaultLock lock(m_cs);
+    std::vector<VaultEntry> entries = m_entries;
+    const size_t removed = dds::EraseEntriesIf(entries, [&](const VaultEntry& e) {
+        return e.userSid == userSid && e.credentialId == credId;
+    });
+    return removed == 0 || Commit(entries);
 }
 
 bool CCredentialVault::UnenrollUser(const std::wstring& userSid)
 {
-    size_t before = m_entries.size();
-    m_entries.erase(
-        std::remove_if(m_entries.begin(), m_entries.end(),
-            [&](const VaultEntry& e) { return e.userSid == userSid; }),
-        m_entries.end()
-    );
-
-    if (m_entries.size() != before)
-        return Save();
-
-    return true;
+    VaultLock lock(m_cs);
+    std::vector<VaultEntry> entries = m_entries;
+    const size_t removed = dds::EraseEntriesIf(entries, [&](const VaultEntry& e) {
+        return e.userSid == userSid;
+    });
+    return removed == 0 || Commit(entries);
 }
 
 // ============================================================================
 // Lookup
 // ============================================================================
 
-std::vector<const VaultEntry*> CCredentialVault::FindByUserSid(const std::wstring& userSid) const
+std::vector<VaultEntry> CCredentialVault::GetEntries() const
 {
-    std::vector<const VaultEntry*> results;
+    VaultLock lock(m_cs);
+    return m_entries;
+}
+
+size_t CCredentialVault::GetUserCount() const
+{
+    VaultLock lock(m_cs);
+    return m_entries.size();
+}
+
+std::vector<VaultEntry> CCredentialVault::FindByUserSid(const std::wstring& userSid) const
+{
+    VaultLock lock(m_cs);
+    std::vector<VaultEntry> results;
     for (const auto& e : m_entries)
     {
         if (e.userSid == userSid)
-            results.push_back(&e);
+            results.push_back(e);
     }
     return results;
 }
 
-const VaultEntry* CCredentialVault::FindByCredentialId(const std::vector<uint8_t>& credId) const
+std::optional<VaultEntry> CCredentialVault::FindByCredentialId(const std::vector<uint8_t>& credId) const
 {
+    VaultLock lock(m_cs);
     for (const auto& e : m_entries)
     {
         if (e.credentialId == credId)
-            return &e;
+            return e;
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 // ============================================================================
@@ -527,9 +622,9 @@ bool CCredentialVault::SerializeToBlob(std::vector<uint8_t>& outBlob) const
     return true;
 }
 
-bool CCredentialVault::DeserializeFromBlob(const std::vector<uint8_t>& blob)
+bool CCredentialVault::DeserializeFromBlob(const std::vector<uint8_t>& blob, std::vector<VaultEntry>& outEntries)
 {
-    m_entries.clear();
+    outEntries.clear();
 
     const uint8_t* p = blob.data();
     size_t remaining = blob.size();
@@ -565,7 +660,7 @@ bool CCredentialVault::DeserializeFromBlob(const std::vector<uint8_t>& blob)
         memcpy(&e.enrollmentTime, p, 8); p += 8; remaining -= 8;
         memcpy(&e.authMethod, p, 4); p += 4; remaining -= 4;
 
-        m_entries.push_back(std::move(e));
+        outEntries.push_back(std::move(e));
     }
 
     return true;

@@ -1,9 +1,11 @@
 #!/bin/zsh
 # DDS Platform — preinstall script
-# Gracefully stop existing services before upgrade.
+# Gracefully stop existing services before upgrade. The watchdog goes
+# first: it would start the node again.
 set -e
 
-launchctl bootout system/com.dds.node 2>/dev/null || true
+launchctl bootout system/com.dds.watchdog 2>/dev/null || true
 launchctl bootout system/com.dds.policyagent 2>/dev/null || true
+launchctl bootout system/com.dds.node 2>/dev/null || true
 
 exit 0

@@ -1,0 +1,185 @@
+{
+  "display_name": "Every Linux setting",
+  "enforcement": "Enforce",
+  "linux": {
+    "files": [
+      {
+        "action": "Set",
+        "content_b64": "bWFuYWdlZCBieSBERFMK",
+        "content_sha256": "fb8a5566c7e36a57cc8daf319f4c69043a9335075548d9cad790f1fba790ebde",
+        "mode": "0640",
+        "owner": "root:root",
+        "path": "/etc/dds/example/motd"
+      },
+      {
+        "action": "Delete",
+        "path": "/etc/dds/example/old"
+      },
+      {
+        "action": "EnsureDir",
+        "mode": "0755",
+        "owner": "root:root",
+        "path": "/etc/dds/example/conf.d"
+      }
+    ],
+    "local_users": [
+      {
+        "action": "Create",
+        "claim_subject_urn": "urn:vouchsafe:alice.examplehash",
+        "full_name": "Alice Example",
+        "groups": [
+          "sudo"
+        ],
+        "shell": "/bin/bash",
+        "uid": 2001,
+        "username": "dds-alice"
+      },
+      {
+        "action": "Delete",
+        "username": "dds-bob"
+      },
+      {
+        "action": "Disable",
+        "username": "dds-carol"
+      },
+      {
+        "action": "Enable",
+        "username": "dds-dave"
+      },
+      {
+        "action": "Modify",
+        "username": "dds-erin"
+      }
+    ],
+    "packages": [
+      {
+        "action": "Install",
+        "name": "curl",
+        "version": "8.5.0"
+      },
+      {
+        "action": "Remove",
+        "name": "telnet"
+      }
+    ],
+    "ssh": {
+      "allow_groups": [
+        "sudo"
+      ],
+      "allow_users": [
+        "dds-alice"
+      ],
+      "password_authentication": false,
+      "permit_root_login": "no",
+      "pubkey_authentication": true
+    },
+    "sudoers": [
+      {
+        "content": "%lab ALL=(ALL) NOPASSWD: /usr/bin/systemctl\n",
+        "content_sha256": "2a925192b606e35d05d16960b7f98de251449e3ae169561113456f71cf5a2736",
+        "filename": "dds-lab"
+      },
+      {
+        "content": "",
+        "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "filename": "dds-old"
+      }
+    ],
+    "sysctl": [
+      {
+        "action": "Set",
+        "key": "net.ipv4.ip_forward",
+        "value": "0"
+      },
+      {
+        "action": "Delete",
+        "key": "net.ipv4.tcp_syncookies"
+      }
+    ],
+    "systemd": [
+      {
+        "action": "Enable",
+        "unit": "example.service"
+      },
+      {
+        "action": "Disable",
+        "unit": "example.service"
+      },
+      {
+        "action": "Start",
+        "unit": "example.service"
+      },
+      {
+        "action": "Stop",
+        "unit": "example.service"
+      },
+      {
+        "action": "Restart",
+        "unit": "example.service"
+      },
+      {
+        "action": "Mask",
+        "unit": "example.service"
+      },
+      {
+        "action": "Unmask",
+        "unit": "example.service"
+      },
+      {
+        "action": "ConfigureDropin",
+        "dropin_content": "[Service]\nRestart=always\n",
+        "dropin_name": "50-dds",
+        "unit": "example.service"
+      },
+      {
+        "action": "RemoveDropin",
+        "dropin_name": "50-dds",
+        "unit": "example.service"
+      }
+    ]
+  },
+  "policy_id": "testdata/linux",
+  "published_at": 1798600000,
+  "scope": {
+    "device_tags": [
+      "lab",
+      "joined-node"
+    ],
+    "identity_urns": [
+      "urn:vouchsafe:pc-1.examplehash"
+    ],
+    "org_units": [
+      "engineering"
+    ]
+  },
+  "settings": [
+    {
+      "key": "example.bool",
+      "value": {
+        "Bool": true
+      }
+    },
+    {
+      "key": "example.int",
+      "value": {
+        "Int": -5
+      }
+    },
+    {
+      "key": "example.str",
+      "value": {
+        "Str": "text"
+      }
+    },
+    {
+      "key": "example.list",
+      "value": {
+        "List": [
+          "a",
+          "b"
+        ]
+      }
+    }
+  ],
+  "version": 7
+}

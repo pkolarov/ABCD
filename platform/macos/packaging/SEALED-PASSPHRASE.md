@@ -30,7 +30,7 @@ That's it. On first run, `dds-node provision` detects the .pkg helpers
 at `/usr/local/sbin/dds-keychain-{seal,unseal}` and:
 
 1. Seals a fresh random passphrase into the System Keychain
-   (service `"DDS Node Passphrase"`, account `<hostname-short>`).
+   (service `"DDS Node Passphrase"`, account `dds-node`).
 2. Stamps `DDS_NODE_PASSPHRASE` into its own process env.
 3. Continues provision — `node_key.bin` and `p2p_key.bin` land
    encrypted (CBOR `v=3`, Argon2id+ChaCha20-Poly1305).
@@ -41,21 +41,40 @@ The LaunchDaemon plist
 from the keychain at every service start. The operator never types or
 touches anything after `provision` returns.
 
+Versions before this one used the short hostname as the account, so a
+node did not start any more after the Mac was renamed. Those items keep
+working: the helper looks for the account `dds-node`, then for the
+hostname, then for any item with the service name. Nothing has to be
+migrated.
+
+## A node outside the standard folder
+
+Only the packaged node, with its data in
+`/Library/Application Support/DDS/node-data`, uses the System Keychain. A node
+with another `--data-dir` gets no sealed passphrase and does not read the one of
+the packaged node. Set `DDS_NODE_PASSPHRASE` yourself there, or its keys are
+stored without encryption.
+
 ## Re-provision behaviour
 
 `dds-node provision` first tries to *reuse* an existing sealed
 passphrase before creating a new one. So a re-provision (after a
 `rm -rf "/Library/Application Support/DDS/node-data"`) keeps the same
-keychain entry. To force-rotate the passphrase, delete the keychain
-item first:
+keychain entry.
+
+To get a new passphrase, first make sure that no encrypted node keys are
+left in `node-data`: without the old passphrase they can never be opened
+again. Then delete the keychain item:
 
 ```sh
 sudo security delete-generic-password \
-    -s "DDS Node Passphrase" -a "$(hostname -s)" \
-    /Library/Keychains/System.keychain
+    -s "DDS Node Passphrase" /Library/Keychains/System.keychain
 ```
 
 The next `dds-node provision` will seal a new one.
+
+`sudo dds-uninstall` deletes the item together with the node keys.
+`sudo dds-uninstall --keep-data` keeps both.
 
 ## Existing already-provisioned host
 
@@ -65,35 +84,42 @@ to re-encrypt the existing keys under the sealed passphrase **without**
 rotating the PeerId or invalidating the admission cert.
 
 ```sh
-# 1. Seal a fresh passphrase into the System Keychain.
-pass="$(sudo /usr/local/sbin/dds-keychain-seal)"
+# 1. Stop the LaunchDaemon.
+sudo launchctl bootout system/com.dds.node
 
-# 2. Stop the LaunchDaemon.
-sudo launchctl unload /Library/LaunchDaemons/com.dds.node.plist
+# 2. Seal a new passphrase into the System Keychain and encrypt the keys
+#    with it (PeerId unchanged).
+sudo sh -c '
+  DDS_NODE_PASSPHRASE="$(/usr/local/sbin/dds-keychain-seal)" &&
+  export DDS_NODE_PASSPHRASE &&
+  exec /usr/local/bin/dds-node rewrap-identity \
+    --data-dir "/Library/Application Support/DDS/node-data"'
 
-# 3. Rewrap the keys in place (PeerId unchanged).
-sudo env DDS_NODE_PASSPHRASE="$pass" \
-    /usr/local/bin/dds-node rewrap-identity \
-    --data-dir "/Library/Application Support/DDS/node-data"
-unset pass
-
-# 4. Reload — the wrapper unseals from the keychain at every start.
+# 3. Start it again. The wrapper unlocks the keys at every start.
 sudo launchctl bootstrap system /Library/LaunchDaemons/com.dds.node.plist
 ```
+
+The passphrase stays inside the root shell. Do not give it to `sudo env NAME=...`:
+every user of the Mac could read it in the list of processes, and sudo writes
+it into its log.
 
 Backups (`node_key.bin.bak`, `p2p_key.bin.bak`) are written
 automatically before the overwrite unless `--no-backup` is passed.
 
-If the keys are already encrypted under a **different** old passphrase,
-supply the old one via `DDS_NODE_PASSPHRASE_OLD`:
+If the keys are already encrypted under a passphrase that somebody typed, use
+this in step 2. It asks for that one:
 
 ```sh
-export DDS_NODE_PASSPHRASE_OLD=<old_passphrase>
-export DDS_NODE_PASSPHRASE=<new_passphrase>
-sudo -E /usr/local/bin/dds-node rewrap-identity \
-    --data-dir "/Library/Application Support/DDS/node-data"
-unset DDS_NODE_PASSPHRASE_OLD DDS_NODE_PASSPHRASE
+sudo bash -c '
+  IFS= read -rsp "Old passphrase: " DDS_NODE_PASSPHRASE_OLD && echo &&
+  DDS_NODE_PASSPHRASE="$(/usr/local/sbin/dds-keychain-seal)" &&
+  export DDS_NODE_PASSPHRASE DDS_NODE_PASSPHRASE_OLD &&
+  exec /usr/local/bin/dds-node rewrap-identity \
+    --data-dir "/Library/Application Support/DDS/node-data"'
 ```
+
+`sudo dds-node provision --renew` and `--resume` unlock sealed keys by
+themselves; they need no passphrase from you.
 
 ## Manual install (no .pkg)
 
@@ -132,8 +158,16 @@ inherited dds-node process — never on disk.
 
 **`security: SecKeychainSearchCopyNext: The specified item could not be
 found in the keychain.`** — sealed passphrase doesn't exist for this
-host. The LaunchDaemon wrapper falls through; node keys stay
-plaintext. Run `dds-keychain-seal` (or re-provision) if you want to fix it.
+host. If the node keys are plaintext, the node runs with them as they
+are; follow "Existing already-provisioned host" above to encrypt them.
+
+**`The node key is encrypted but its passphrase was not found in the
+System Keychain (service 'DDS Node Passphrase'). The node cannot start.`**
+in `/var/log/dds/dds-node.err` — the keychain item was deleted, or
+`node-data` was copied from another Mac. Put the item back from a backup
+of the keychain. Without it the keys cannot be opened: join the domain
+again with `sudo dds-node provision`. Do not run `dds-keychain-seal`
+here, it makes a different passphrase.
 
 **`Error: Crypto("decrypt: aead::Error")` at startup** — keychain item
 present but its value doesn't decrypt the existing node keys. Common

@@ -262,7 +262,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Enrollment + admin-control-plane activity: `enroll.user`, `enroll.device`, `admin.bootstrap`, `admin.vouch`. Useful for capturing operator-driven onboarding waves.",
+      "description": "Enrollment + admin-control-plane activity: `enroll.user`, `enroll.device`, `admin.bootstrap`, `admin.renew`, `admin.request`, `admin.vouch`. Useful for capturing operator-driven onboarding waves.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },

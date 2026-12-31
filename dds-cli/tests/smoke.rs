@@ -1,9 +1,31 @@
 //! CLI smoke tests — build and run the binary with various subcommands.
 
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
 
 fn dds_cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_dds"))
+    let mut c = Command::new(env!("CARGO_BIN_EXE_dds"));
+    c.env_remove("DDS_NODE_URL");
+    c
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// The command must fail with exit code 1 and say all of `texts`.
+#[track_caller]
+fn assert_fails(o: &Output, texts: &[&str]) {
+    let err = stderr(o);
+    assert_eq!(o.status.code(), Some(1), "{}\n{err}", stdout(o));
+    assert!(err.contains("Error: "), "{err}");
+    for t in texts {
+        assert!(err.contains(t), "missing {t:?} in: {err}");
+    }
 }
 
 #[test]
@@ -85,6 +107,7 @@ fn test_remote_commands_fail_when_node_absent() {
     // 127.x range) so the CLI is forced to report the reach error cleanly.
     let bad_url = "http://127.0.0.1:1"; // port 1 won't accept connections
     for tree in [
+        vec!["--node-url", bad_url, "status"],
         vec!["--node-url", bad_url, "status", "--remote"],
         vec!["--node-url", bad_url, "audit", "list"],
         vec!["--node-url", bad_url, "debug", "ping"],
@@ -101,7 +124,7 @@ fn test_remote_commands_fail_when_node_absent() {
         assert!(!out.status.success(), "expected failure for {tree:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("cannot reach dds-node"),
+            stderr.contains("The DDS node is not running, or is not listening at"),
             "unexpected stderr for {tree:?}: {stderr}"
         );
     }
@@ -120,7 +143,7 @@ fn test_audit_export_rejects_unknown_format() {
         .args(["--node-url", bad_url, "audit", "export", "--format", "xml"])
         .output()
         .unwrap();
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("unsupported audit format"),
@@ -145,7 +168,7 @@ fn test_audit_export_accepts_cef_and_syslog_format_args() {
         assert!(!out.status.success(), "expected failure for {fmt}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("cannot reach dds-node"),
+            stderr.contains("The DDS node is not running, or is not listening at"),
             "{fmt}: expected reach failure, got: {stderr}"
         );
         assert!(
@@ -155,77 +178,121 @@ fn test_audit_export_accepts_cef_and_syslog_format_args() {
     }
 }
 
+/// A typo in --format is reported even when the node is down.
 #[test]
-fn test_health_rejects_unknown_format_after_reach_failure() {
-    // `health` parses --format only after the HTTP call returns, so an
-    // unreachable URL fails earlier with the standard reach error —
-    // matching the test_remote_commands_fail_when_node_absent posture.
-    let bad_url = "http://127.0.0.1:1";
-    let out = dds_cli()
-        .args(["--node-url", bad_url, "health", "--format", "json"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("cannot reach dds-node"),
-        "unexpected stderr: {stderr}"
-    );
+fn test_unknown_text_or_json_format_is_a_usage_error() {
+    for command in ["health", "stats"] {
+        let out = dds_cli()
+            .args([
+                "--node-url",
+                "http://127.0.0.1:1",
+                command,
+                "--format",
+                "yaml",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(stderr(&out).contains("Unknown --format \"yaml\". Use text or json."));
+    }
 }
 
-#[test]
-fn test_debug_config_parses_toml() {
-    use std::io::Write;
-    let tmp = tempfile::tempdir().unwrap();
-    let cfg_path = tmp.path().join("test-config.toml");
-    let mut f = std::fs::File::create(&cfg_path).unwrap();
-    // Minimal valid NodeConfig — all required fields present.
-    // pubkey is a 64-char hex (32-byte all-zero Ed25519 key, acceptable for schema tests).
-    writeln!(
-        f,
+/// A config the node starts with, with its key and admission certificate.
+/// `more` is added to the `[domain]` table.
+fn write_config(dir: &Path, more: &str) -> std::path::PathBuf {
+    let key = dds_domain::DomainKey::generate("test.local", &mut rand::rngs::OsRng);
+    let domain = key.domain();
+    let machine = dds_node::p2p_identity::load_or_create(&dir.join("p2p_key.bin")).unwrap();
+    let peer_id = machine.public().to_peer_id().to_string();
+    let cert = key.issue_admission(peer_id, 1_000, None);
+    dds_node::domain_store::save_admission_cert(&dir.join("admission.cbor"), &cert).unwrap();
+    let path = dir.join("dds.toml");
+    let text = format!(
         r#"
+data_dir = "{}"
 org_hash = "test-org-hash"
 
 [domain]
 name = "test.local"
-id = "dds-dom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-pubkey = "0000000000000000000000000000000000000000000000000000000000000000"
+id = "{}"
+pubkey = "{}"
 max_delegation_depth = 7
 audit_log_enabled = true
 audit_log_max_entries = 500
-"#
-    )
-    .unwrap();
-    let out = dds_cli()
-        .args(["debug", "config", cfg_path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "debug config failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+{more}
+"#,
+        dir.display().to_string().replace('\\', "/"),
+        domain.id,
+        hex::encode(domain.pubkey),
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Schema: OK"));
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn debug_config(path: &Path) -> Output {
+    dds_cli()
+        .args(["debug", "config", path.to_str().unwrap()])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn test_debug_config_accepts_a_good_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = debug_config(&write_config(tmp.path(), ""));
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stdout = stdout(&out);
     assert!(stdout.contains("max_delegation_depth: 7"));
     assert!(stdout.contains("audit_log_enabled: true"));
     assert!(stdout.contains("audit_log_max_entries: 500"));
+    assert!(stdout.contains("Result: OK, the node can start with this file."));
+    assert_eq!(stderr(&out), "");
+}
+
+/// The node ignores a setting it does not know, so a typo is silent there.
+#[test]
+fn test_debug_config_warns_about_a_misspelled_setting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = debug_config(&write_config(
+        tmp.path(),
+        "enforce_device_scope_vouchh = true",
+    ));
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("Warning: ") && err.contains("enforce_device_scope_vouchh"),
+        "{err}"
+    );
+    assert!(err.contains("Did you mean"), "{err}");
+}
+
+#[test]
+fn test_debug_config_reports_what_stops_the_node() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = write_config(tmp.path(), "");
+    std::fs::remove_file(tmp.path().join("admission.cbor")).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("expiry_scan_interval_secs = 0\n{text}")).unwrap();
+    let out = debug_config(&path);
+    assert_fails(
+        &out,
+        &[
+            "The node will not start with this file (2 problems)",
+            "admission.cbor",
+        ],
+    );
+    assert!(!stdout(&out).contains("OK"));
 }
 
 #[test]
 fn test_debug_config_rejects_invalid_toml() {
-    use std::io::Write;
     let tmp = tempfile::tempdir().unwrap();
-    let cfg_path = tmp.path().join("broken.toml");
-    let mut f = std::fs::File::create(&cfg_path).unwrap();
-    writeln!(f, "[domain\nthis is = not = valid").unwrap();
-    let out = dds_cli()
-        .args(["debug", "config", cfg_path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("Schema validation failed"));
+    let path = tmp.path().join("broken.toml");
+    std::fs::write(&path, "[domain\nthis is = not = valid").unwrap();
+    assert_fails(
+        &debug_config(&path),
+        &["The node will not start with this file, because it cannot be read"],
+    );
 }
 
 #[test]
@@ -292,22 +359,80 @@ fn test_policy_check() {
         ])
         .output()
         .unwrap();
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // No rules loaded → should deny
-    assert!(stdout.contains("DENY"));
+    // Without a node there are no rules, so any answer would be a guess.
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!stdout(&output).contains("DENY"));
+    assert!(stderr(&output).contains("--remote"), "{}", stderr(&output));
 }
 
 #[test]
 fn test_status_no_store() {
     let tmp = tempfile::tempdir().unwrap();
-    let output = dds_cli()
-        .args(["--data-dir", tmp.path().to_str().unwrap(), "status"])
+    let dir = tmp.path().to_str().unwrap();
+    for args in [
+        &["--data-dir", dir, "status"][..],
+        &["--data-dir", dir, "status", "--local"],
+    ] {
+        let out = dds_cli().args(args).output().unwrap();
+        assert_fails(&out, &["dds status", "--data-dir"]);
+    }
+    assert!(!tmp.path().join("directory.redb").exists());
+}
+
+#[test]
+fn test_group_commands_refuse_without_demo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    let revoke = ["group", "revoke", "--as-label", "admin", "--jti", "x"];
+    let vouch = [
+        "group",
+        "vouch",
+        "--as-label",
+        "admin",
+        "--user",
+        "urn:vouchsafe:b.h",
+        "--purpose",
+        "g",
+    ];
+    for (args, way) in [
+        (&revoke[..], "sudo dds-fido2 revoke-vouch --subject-urn"),
+        (&vouch[..], "sudo dds-fido2 vouch --subject-urn"),
+    ] {
+        let out = dds_cli()
+            .args(["--data-dir", dir])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let err = stderr(&out);
+        for t in ["no admin key", "sudo dds-user", way, "--demo"] {
+            assert!(err.contains(t), "missing {t:?} in {err}");
+        }
+        assert_eq!(stdout(&out), "", "nothing that looks like a success");
+    }
+    assert!(!tmp.path().join("directory.redb").exists());
+}
+
+#[test]
+fn test_group_revoke_of_an_unknown_id_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    let out = dds_cli()
+        .args([
+            "--data-dir",
+            dir,
+            "group",
+            "revoke",
+            "--demo",
+            "--as-label",
+            "a",
+            "--jti",
+            "nope",
+        ])
         .output()
         .unwrap();
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("No store found"));
+    assert_fails(&out, &["nope"]);
+    assert!(!stdout(&out).contains("Revoked JTI"));
 }
 
 #[test]
@@ -322,6 +447,7 @@ fn test_group_vouch_and_status() {
             data_dir,
             "group",
             "vouch",
+            "--demo",
             "--as-label",
             "admin",
             "--user",
@@ -408,6 +534,7 @@ fn test_export_import_round_trip() {
             src_dir,
             "group",
             "vouch",
+            "--demo",
             "--as-label",
             "admin",
             "--user",
@@ -491,6 +618,8 @@ fn test_export_import_round_trip() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Tokens:     1 new"));
+    // The node loads its data only at startup.
+    assert!(stdout.contains("restart it if it is running"), "{stdout}");
 
     // Node B's status should now show 1 token.
     let out = dds_cli()
@@ -527,6 +656,7 @@ fn test_import_rejects_domain_mismatch() {
             src.path().to_str().unwrap(),
             "group",
             "vouch",
+            "--demo",
             "--as-label",
             "a",
             "--user",
@@ -578,6 +708,7 @@ fn test_import_dry_run_makes_no_writes() {
             src.path().to_str().unwrap(),
             "group",
             "vouch",
+            "--demo",
             "--as-label",
             "a",
             "--user",
@@ -638,6 +769,7 @@ fn test_group_vouch_then_revoke() {
             data_dir,
             "group",
             "vouch",
+            "--demo",
             "--as-label",
             "admin",
             "--user",
@@ -660,6 +792,7 @@ fn test_group_vouch_then_revoke() {
             data_dir,
             "group",
             "revoke",
+            "--demo",
             "--as-label",
             "admin",
             "--jti",
@@ -691,15 +824,7 @@ fn test_pq_status_no_state() {
         .args(["--data-dir", tmp.path().to_str().unwrap(), "pq", "status"])
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("DDS PQ Status"), "stdout: {stdout}");
-    assert!(stdout.contains("Epoch key store:          not initialized"));
-    assert!(stdout.contains("Peer cert cache:          not initialized"));
+    assert_fails(&out, &["There is no epoch_keys.cbor in", "--data-dir"]);
 }
 
 /// Z-5 — encrypted export/import round-trip using hybrid-KEM envelope.
@@ -722,6 +847,7 @@ fn test_export_import_encrypted_round_trip() {
             src_dir,
             "group",
             "vouch",
+            "--demo",
             "--as-label",
             "admin",
             "--user",
@@ -807,7 +933,7 @@ fn test_export_import_encrypted_round_trip() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("Decrypted hybrid-KEM-encrypted dump"),
+        stderr.contains("encrypted for this machine and could be read"),
         "import must confirm decryption; stderr was: {stderr}"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -847,13 +973,7 @@ fn test_pq_list_pubkeys_no_state() {
         ])
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("No peer cert cache"), "stdout: {stdout}");
+    assert_fails(&out, &["There is no peer_certs.cbor in", "--data-dir"]);
 }
 
 #[test]
@@ -893,4 +1013,417 @@ fn test_pq_status_reports_initialized_store() {
         stdout.contains("Peer cert cache:          not initialized"),
         "stdout: {stdout}"
     );
+}
+
+// ================================================================
+// export / import: what must be refused, and how it is explained
+// ================================================================
+
+/// A signed export of a domain with one token, and that domain's folder.
+struct Exported {
+    dir: tempfile::TempDir,
+    file: std::path::PathBuf,
+}
+
+fn seed_store(dir: &Path) {
+    seed_domain(dir, "");
+    let out = dds_cli()
+        .args(["--data-dir", dir.to_str().unwrap()])
+        .args(["group", "vouch", "--demo", "--as-label", "a"])
+        .args(["--user", "urn:vouchsafe:x.h", "--purpose", "group:x"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+fn run_export(dir: &Path, more: &[&str]) -> Output {
+    dds_cli()
+        .args(["--data-dir", dir.to_str().unwrap(), "export", "--out"])
+        .arg(dir.join("a.ddsdump"))
+        .args(more)
+        .output()
+        .unwrap()
+}
+
+fn exported(more: &[&str]) -> Exported {
+    let dir = tempfile::tempdir().unwrap();
+    seed_store(dir.path());
+    let out = run_export(dir.path(), more);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let file = dir.path().join("a.ddsdump");
+    Exported { dir, file }
+}
+
+/// Import into an empty node of the same domain; also returns whether a
+/// store was written.
+fn import_into_fresh_node(e: &Exported, more: &[&str]) -> (Output, bool) {
+    let dst = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        e.dir.path().join("domain.toml"),
+        dst.path().join("domain.toml"),
+    )
+    .unwrap();
+    let out = dds_cli()
+        .args(["--data-dir", dst.path().to_str().unwrap(), "import", "--in"])
+        .arg(&e.file)
+        .args(more)
+        .output()
+        .unwrap();
+    (out, dst.path().join("directory.redb").exists())
+}
+
+/// The export file as a CBOR map, to change single fields.
+fn edit_dump(e: &Exported, change: impl Fn(&str, &mut ciborium::Value)) {
+    let bytes = std::fs::read(&e.file).unwrap();
+    let mut dump: ciborium::Value = ciborium::from_reader(&bytes[..]).unwrap();
+    for (name, value) in dump.as_map_mut().unwrap() {
+        change(name.as_text().unwrap(), value);
+    }
+    let mut out = Vec::new();
+    ciborium::into_writer(&dump, &mut out).unwrap();
+    std::fs::write(&e.file, out).unwrap();
+}
+
+#[test]
+fn test_import_rejects_tampered_dump() {
+    let e = exported(&[]);
+    edit_dump(&e, |name, value| {
+        if name == "revoked" {
+            *value = ciborium::Value::Array(vec!["made-up".into()]);
+        }
+    });
+    for more in [&[][..], &["--allow-unsigned"], &["--dry-run"]] {
+        let (out, written) = import_into_fresh_node(&e, more);
+        assert_fails(
+            &out,
+            &["signature of the file is wrong", "Nothing was imported"],
+        );
+        assert!(!written, "{more:?}");
+    }
+}
+
+#[test]
+fn test_import_unsigned_v1_needs_the_flag() {
+    let e = exported(&[]);
+    edit_dump(&e, |name, value| match name {
+        "version" => *value = 1.into(),
+        "signature" => *value = ciborium::Value::Bytes(Vec::new()),
+        _ => {}
+    });
+    let (out, written) = import_into_fresh_node(&e, &[]);
+    assert_fails(
+        &out,
+        &[
+            "has no signature",
+            "Nothing was imported",
+            "--allow-unsigned",
+        ],
+    );
+    assert!(!written);
+    let (out, written) = import_into_fresh_node(&e, &["--allow-unsigned"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("WARNING: this file has no signature"));
+    assert!(written);
+}
+
+#[test]
+fn test_import_needs_the_domain_of_this_machine() {
+    let e = exported(&[]);
+    let empty = tempfile::tempdir().unwrap();
+    let out = dds_cli()
+        .args([
+            "--data-dir",
+            empty.path().to_str().unwrap(),
+            "import",
+            "--in",
+        ])
+        .arg(&e.file)
+        .output()
+        .unwrap();
+    assert_fails(
+        &out,
+        &["there is no domain.toml in", "Nothing was imported"],
+    );
+}
+
+#[test]
+fn test_import_encrypted_for_other_node_fails() {
+    use dds_node::epoch_key_store::EpochKeyStore;
+    let mut rng = rand::rngs::OsRng;
+    let right = EpochKeyStore::new(&mut rng);
+    let key = hex::encode(right.kem_public().to_bytes());
+    let e = exported(&["--encrypt-to", &key]);
+
+    let (out, _) = import_into_fresh_node(&e, &[]);
+    assert_fails(&out, &["the key to read it is not in", "dds pq status"]);
+
+    let dst = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        e.dir.path().join("domain.toml"),
+        dst.path().join("domain.toml"),
+    )
+    .unwrap();
+    EpochKeyStore::new(&mut rng)
+        .save(&dst.path().join("epoch_keys.cbor"))
+        .unwrap();
+    let out = dds_cli()
+        .args(["--data-dir", dst.path().to_str().unwrap(), "import", "--in"])
+        .arg(&e.file)
+        .output()
+        .unwrap();
+    assert_fails(
+        &out,
+        &["encrypted for another machine", "Nothing was imported"],
+    );
+    assert!(!dst.path().join("directory.redb").exists());
+}
+
+#[test]
+fn test_import_of_something_else_is_explained() {
+    let e = exported(&[]);
+    for content in ["", "{\"a\": 1}", "DDSDUMP_ENC_V1\0short"] {
+        std::fs::write(&e.file, content).unwrap();
+        let (out, written) = import_into_fresh_node(&e, &[]);
+        assert_fails(
+            &out,
+            &[
+                "Copy it again from the machine that made it",
+                "Nothing was imported",
+            ],
+        );
+        assert!(!stderr(&out).contains("Semantic") && !stderr(&out).contains("Io("));
+        assert!(!written);
+    }
+}
+
+#[test]
+fn test_export_without_domain_key_explains() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = run_export(tmp.path(), &[]);
+    assert_fails(&out, &["There is no domain.toml in", "--data-dir"]);
+    seed_store(tmp.path());
+    std::fs::remove_file(tmp.path().join("domain_key.bin")).unwrap();
+    let out = run_export(tmp.path(), &[]);
+    assert_fails(
+        &out,
+        &["on the machine that created the domain", "domain_key.bin"],
+    );
+    assert!(!tmp.path().join("a.ddsdump").exists());
+}
+
+#[test]
+fn test_export_passphrase_messages() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_store(tmp.path());
+    // Protect the key in a process of its own: the passphrase is an
+    // environment variable, and other tests in this process use it.
+    let key = tmp.path().join("domain_key.bin");
+    let protected = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "protect_domain_key_helper", "--ignored"])
+        .env("DDS_TEST_PROTECT_KEY", &key)
+        .env("DDS_DOMAIN_PASSPHRASE", "right")
+        .output()
+        .unwrap();
+    assert!(protected.status.success(), "{}", stdout(&protected));
+
+    let export = |passphrase: Option<&str>| {
+        let mut c = dds_cli();
+        c.env_remove("DDS_DOMAIN_PASSPHRASE");
+        if let Some(p) = passphrase {
+            c.env("DDS_DOMAIN_PASSPHRASE", p);
+        }
+        c.args([
+            "--data-dir",
+            tmp.path().to_str().unwrap(),
+            "export",
+            "--out",
+        ])
+        .arg(tmp.path().join("a.ddsdump"))
+        .output()
+        .unwrap()
+    };
+    assert_fails(
+        &export(None),
+        &[
+            "domain_key.bin is protected by a passphrase. Run the command in a terminal",
+            "--preserve-env=DDS_DOMAIN_PASSPHRASE",
+        ],
+    );
+    assert_fails(
+        &export(Some("wrong")),
+        &[
+            "Wrong passphrase, or ",
+            "The passphrase came from DDS_DOMAIN_PASSPHRASE.",
+        ],
+    );
+    let out = export(Some("right"));
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// Not a test: run by `test_export_passphrase_messages`.
+#[test]
+#[ignore]
+fn protect_domain_key_helper() {
+    let Some(path) = std::env::var_os("DDS_TEST_PROTECT_KEY") else {
+        return;
+    };
+    let path = Path::new(&path);
+    // SAFETY: this process runs only this function.
+    let passphrase = std::env::var("DDS_DOMAIN_PASSPHRASE").unwrap();
+    unsafe { std::env::set_var("DDS_DOMAIN_PASSPHRASE", "") };
+    let key = dds_node::domain_store::load_domain_key(path).unwrap();
+    unsafe { std::env::set_var("DDS_DOMAIN_PASSPHRASE", passphrase) };
+    dds_node::domain_store::save_domain_key(path, &key).unwrap();
+}
+
+#[test]
+fn test_running_node_locks_the_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_store(tmp.path());
+    let dir = tmp.path().to_str().unwrap();
+    let _node = dds_store::RedbBackend::open(tmp.path().join("directory.redb")).unwrap();
+    let out = run_export(tmp.path(), &[]);
+    assert_fails(
+        &out,
+        &[
+            "The DDS node is running and has the data locked",
+            "stop:",
+            "start:",
+        ],
+    );
+    let out = dds_cli()
+        .args(["--data-dir", dir, "status"])
+        .output()
+        .unwrap();
+    assert_fails(&out, &["has the data locked"]);
+}
+
+// ================================================================
+// help and printed commands
+// ================================================================
+
+fn help(path: &[String]) -> String {
+    let out = dds_cli().args(path).arg("--help").output().unwrap();
+    assert!(out.status.success(), "{path:?}: {}", stderr(&out));
+    stdout(&out)
+}
+
+/// Every command and subcommand, read from the help itself.
+fn all_commands() -> Vec<Vec<String>> {
+    let mut all = vec![Vec::new()];
+    let mut i = 0;
+    while i < all.len() {
+        let text = help(&all[i]);
+        let names = text
+            .lines()
+            .skip_while(|l| *l != "Commands:")
+            .skip(1)
+            .take_while(|l| !l.is_empty())
+            .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|n| *n != "help");
+        let next: Vec<Vec<String>> = names
+            .map(|n| [&all[i][..], &[n.to_string()]].concat())
+            .collect();
+        all.extend(next);
+        i += 1;
+    }
+    all
+}
+
+#[test]
+fn help_is_written_for_people() {
+    let all = all_commands();
+    assert!(all.len() > 50, "found only {} commands", all.len());
+    for path in all {
+        let text = help(&path);
+        for bad in ["Phase", "security review", "AUDIT-", ".md", "**"] {
+            assert!(!text.contains(bad), "{path:?} has {bad:?}:\n{text}");
+        }
+        // Ids of review findings: a capital, a dash, digits ("M-16"), except
+        // the formats and algorithms people know ("RFC", "SHA-256", "S-1-5-18").
+        for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+            let id = word.len() > 2
+                && word.starts_with(|c: char| c.is_ascii_uppercase())
+                && word[1..].starts_with('-')
+                && word[2..].chars().all(|c| c.is_ascii_digit());
+            assert!(!id, "{path:?} has {word:?}:\n{text}");
+        }
+    }
+}
+
+/// Commands that messages tell people to run must exist.
+#[test]
+fn commands_named_in_messages_exist() {
+    let all = all_commands();
+    for file in [
+        "main.rs",
+        "audit.rs",
+        "publish.rs",
+        "client.rs",
+        "config_check.rs",
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
+        let source = std::fs::read_to_string(path).unwrap();
+        for part in source.split("`dds ").skip(1) {
+            let command = part.split('`').next().unwrap();
+            let words: Vec<String> = command
+                .split_whitespace()
+                .take_while(|w| w.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+                .take_while(|w| !w.starts_with('-'))
+                .map(str::to_string)
+                .collect();
+            assert!(all.contains(&words), "{file} names `dds {command}`");
+        }
+    }
+}
+
+/// The forwarder examples are copied as they are; the command in them must
+/// run. The node is not there, so it ends with that message and not with a
+/// usage error. With --follow-interval it would wait for the node forever.
+/// Both warn about every failure an agent reports, not only `apply.failed`.
+#[test]
+fn log_forwarder_examples_run() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/observability");
+    let vector: toml::Value =
+        toml::from_str(&std::fs::read_to_string(docs.join("vector.toml")).unwrap()).unwrap();
+    let rules = vector["transforms"]["dds_audit_parsed"]["source"]
+        .as_str()
+        .unwrap();
+    assert!(rules.contains(r#"ends_with(string!(.action), ".failed") { .severity = "warning" }"#));
+    let vector: Vec<String> = vector["sources"]["dds_audit"]["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap().to_string())
+        .collect();
+    let fluent_bit = std::fs::read_to_string(docs.join("fluent-bit.conf")).unwrap();
+    assert!(fluent_bit.contains(r"action ^(apply|policy|software)\.failed$"));
+    let fluent_bit: Vec<String> = fluent_bit
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Command "))
+        .unwrap()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+
+    let dir = tempfile::tempdir().unwrap();
+    for mut command in [vector, fluent_bit] {
+        assert_eq!(command[0], "dds");
+        let at = command.iter().position(|w| w == "--state-file").unwrap();
+        command[at + 1] = "state".to_string();
+        // Only Vector keeps the command running; fluent-bit repeats it.
+        if let Some(at) = command.iter().position(|w| w == "--follow-interval") {
+            command[at + 1] = "0".to_string();
+        }
+        let out = dds_cli()
+            .current_dir(dir.path())
+            .env("DDS_NODE_URL", "http://127.0.0.1:1")
+            .args(&command[1..])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("is not running"), "{err}");
+    }
 }

@@ -161,6 +161,7 @@
     <ClCompile Include="AdminFlow.cpp" />
     <ClCompile Include="RefreshVaultFlow.cpp" />
     <ClCompile Include="PasswordChangeMonitor.cpp" />
+    <ClCompile Include="PasswordPrompt.cpp" />
     <ClCompile Include="..\DdsAuthBridge\JoinState.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -169,6 +170,9 @@
     <ClInclude Include="AdminFlow.h" />
     <ClInclude Include="RefreshVaultFlow.h" />
     <ClInclude Include="PasswordChangeMonitor.h" />
+    <ClInclude Include="PasswordPrompt.h" />
+    <ClInclude Include="TrayCommon.h" />
+    <ClInclude Include="UserAccount.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>
