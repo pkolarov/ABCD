@@ -188,6 +188,7 @@ fn mint_release(
 /// attacker-chosen epoch key for any publisher.
 #[test]
 fn install_rejects_zero_and_forged_signature() {
+    let _t_guard = telemetry_guard().lock().unwrap_or_else(|e| e.into_inner());
     let domain_key = DomainKey::generate("test-domain", &mut OsRng);
     let (mut node, _dir) = spawn_node(&domain_key);
     let recipient_id = node.peer_id.to_string();
@@ -242,6 +243,7 @@ fn install_rejects_zero_and_forged_signature() {
 
 #[test]
 fn install_inserts_well_formed_release() {
+    let _t_guard = telemetry_guard().lock().unwrap_or_else(|e| e.into_inner());
     let domain_key = DomainKey::generate("test-domain", &mut OsRng);
     let (mut node, _dir) = spawn_node(&domain_key);
     let recipient_id = node.peer_id.to_string();
@@ -282,6 +284,7 @@ fn install_inserts_well_formed_release() {
 
 #[test]
 fn install_rejects_release_for_other_recipient() {
+    let _t_guard = telemetry_guard().lock().unwrap_or_else(|e| e.into_inner());
     let domain_key = DomainKey::generate("test-domain", &mut OsRng);
     let (mut node, _dir) = spawn_node(&domain_key);
     let recipient_id = node.peer_id.to_string();
@@ -320,6 +323,7 @@ fn install_rejects_release_for_other_recipient() {
 
 #[test]
 fn install_rejects_release_outside_replay_window() {
+    let _t_guard = telemetry_guard().lock().unwrap_or_else(|e| e.into_inner());
     let domain_key = DomainKey::generate("test-domain", &mut OsRng);
     let (mut node, _dir) = spawn_node(&domain_key);
     let recipient_id = node.peer_id.to_string();
@@ -349,6 +353,7 @@ fn install_rejects_release_outside_replay_window() {
 
 #[test]
 fn install_rejects_tampered_aead_ciphertext() {
+    let _t_guard = telemetry_guard().lock().unwrap_or_else(|e| e.into_inner());
     let domain_key = DomainKey::generate("test-domain", &mut OsRng);
     let (mut node, _dir) = spawn_node(&domain_key);
     let recipient_id = node.peer_id.to_string();
@@ -386,6 +391,7 @@ fn install_rejects_tampered_aead_ciphertext() {
 
 #[test]
 fn install_rejects_release_bound_to_different_epoch() {
+    let _t_guard = telemetry_guard().lock().unwrap_or_else(|e| e.into_inner());
     // Encapsulate using the binding for epoch 7 but publish the
     // release as if it were epoch 8 — the receiver re-derives the
     // binding using the release's claimed epoch and the shared
@@ -426,6 +432,7 @@ fn install_rejects_release_bound_to_different_epoch() {
 
 #[test]
 fn install_rejects_release_with_wrong_length_kem_ct() {
+    let _t_guard = telemetry_guard().lock().unwrap_or_else(|e| e.into_inner());
     let domain_key = DomainKey::generate("test-domain", &mut OsRng);
     let (mut node, _dir) = spawn_node(&domain_key);
     let recipient_id = node.peer_id.to_string();
@@ -455,6 +462,7 @@ fn install_rejects_release_with_wrong_length_kem_ct() {
 
 #[test]
 fn epoch_key_store_persists_after_install() {
+    let _t_guard = telemetry_guard().lock().unwrap_or_else(|e| e.into_inner());
     // After a successful install + on-disk save, the freshly-decapped
     // release survives a fresh load_or_create from disk. Pins the
     // restart-survives-the-cache contract that the live node depends
@@ -639,6 +647,7 @@ fn install_bumps_pq_releases_installed_metric() {
 /// handed over by its publisher installs.
 #[test]
 fn release_from_a_peer_other_than_its_publisher_is_refused() {
+    let _t_guard = telemetry_guard().lock().unwrap_or_else(|e| e.into_inner());
     use std::str::FromStr;
     let domain_key = DomainKey::generate("test-domain", &mut OsRng);
     let (mut node, _dir) = spawn_node(&domain_key);
