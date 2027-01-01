@@ -679,10 +679,6 @@ criteria = "safe-to-deploy"
 version = "0.6.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.glob]]
-version = "0.3.3"
-criteria = "safe-to-deploy"
-
 [[exemptions.gloo-timers]]
 version = "0.2.6"
 criteria = "safe-to-deploy"
@@ -1437,18 +1433,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.ppv-lite86]]
 version = "0.2.21"
-criteria = "safe-to-deploy"
-
-[[exemptions.pqcrypto-internals]]
-version = "0.2.11"
-criteria = "safe-to-deploy"
-
-[[exemptions.pqcrypto-mldsa]]
-version = "0.1.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.pqcrypto-traits]]
-version = "0.3.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.prefix-trie]]

@@ -9,7 +9,7 @@
 //! recommendations from ANSSI, BSI, and NIST for transitional quantum resistance.
 //!
 //! # Feature flags
-//! - `pq` (default) — Enables hybrid ML-DSA-65 support via `pqcrypto-mldsa`
+//! - `pq` (default) — Enables hybrid ML-DSA-65 support via `aws-lc-rs` ([`mldsa65`])
 //! - Without `pq` — Only classical Ed25519 is available
 
 pub mod classical;
@@ -20,6 +20,8 @@ pub mod epoch_key;
 pub mod hybrid;
 #[cfg(feature = "pq")]
 pub mod kem;
+#[cfg(feature = "pq")]
+pub mod mldsa65;
 pub mod traits;
 #[cfg(feature = "pq")]
 pub mod triple_hybrid;

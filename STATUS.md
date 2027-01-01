@@ -1,5 +1,25 @@
 # DDS Implementation Status
 
+## chore(crypto): ML-DSA-65 from aws-lc-rs instead of the archived pqcrypto-mldsa — 2026-12-31
+
+`pqcrypto-mldsa` is archived and gets no more fixes. ML-DSA-65 now comes from `aws-lc-rs`, which
+`dds-node` already shipped for QUIC, so no crate was added and four were removed. Only
+`dds-core/src/crypto/mldsa65.rs` calls the library. The exceptions for RUSTSEC-2026-0657 and
+RUSTSEC-2026-0586 are gone from `.cargo/audit.toml`.
+
+- **Compatible with 1.8.4 in both directions.** Key files, public keys and signatures keep their
+  format. Files made with the source of 1.8.4 are committed as test vectors
+  (`dds-core/tests/fixtures/v1.8.4`, `dds-node/tests/fixtures/v1.8.4`).
+- **Why this library.** `domain_key.bin` holds the expanded ML-DSA secret key and no seed, so the
+  library must import that form. RustCrypto's `ml-dsa` plans to drop it and can panic on a
+  damaged key; `fips204` and `libcrux-ml-dsa` load most damaged keys without an error.
+- **Changed.** When `domain_key.bin` is loaded, the public key is computed from the secret one and
+  compared, and the parts of the secret key are checked against each other. Before, one trial
+  signature was the only test. Damage in the 32-byte `K` part is still not noticed; it only feeds
+  the signing randomness.
+- **`dds-ffi`** did not contain AWS-LC before. Its Android build now compiles it, and the library
+  grows (macOS arm64 release: 0.8 MB to 2.6 MB).
+
 ## fix(ops): the everyday jobs of an administrator, checked end to end on Linux, macOS and Windows — 2026-12-30
 
 A review of what an administrator does with DDS: start a domain, add machines, let people in
@@ -17160,7 +17180,7 @@ Global flags: `--data-dir <dir>` (local store), `--node-url <url>` (dds-node HTT
 |---|---|---|---|---|
 | Ed25519 | Classical signatures | ed25519-dalek 2.2 | 32 B | 64 B |
 | ECDSA-P256 | FIDO2 hardware compatibility | p256 0.13 | 64 B | 64 B |
-| ML-DSA-65 (FIPS 204) | Post-quantum signatures | pqcrypto-mldsa 0.1.2 | 1,952 B | 3,309 B |
+| ML-DSA-65 (FIPS 204) | Post-quantum signatures | aws-lc-rs 1.20 | 1,952 B | 3,309 B |
 | Hybrid Ed25519+ML-DSA-65 | Composite quantum-safe | both | 1,984 B | 3,373 B |
 | Triple-Hybrid | Ed25519+ECDSA-P256+ML-DSA-65 | multiple | 2,048 B | 3,437 B |
 | SHA-256 | ID hashing | sha2 0.10 | — | 32 B |

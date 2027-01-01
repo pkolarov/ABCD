@@ -30,8 +30,9 @@ collapsible_if = "allow"
 # Core (no_std compatible)
 ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc", "rand_core"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
-pqcrypto-mldsa = { version = "0.1", default-features = false, features = ["std"] }
-pqcrypto-traits = "0.3"
+# ML-DSA-65. The version libp2p's QUIC transport already brings in; 1.18 is the
+# first with the stable ML-DSA API.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["alloc", "aws-lc-sys"] }
 ml-kem = { version = "0.3", default-features = false, features = ["zeroize"] }
 x25519-dalek = { version = "2", default-features = false, features = ["alloc", "static_secrets", "zeroize"] }
 hkdf = { version = "0.12", default-features = false }
