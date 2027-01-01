@@ -1,5 +1,18 @@
 # DDS Implementation Status
 
+## chore(release): v1.9.0 — 2027-01-01
+
+Everything since v1.8.4: the everyday administrator jobs, domain key protection, the three agent
+fixes, libp2p 0.57 and ML-DSA-65 from `aws-lc-rs`. The last version published on GitHub before
+this one is v1.6.3; 1.7.0 to 1.8.4 have no tag.
+
+Checked with real nodes on one Mac, for 1.6.3 and for 1.8.4, in both orders (old-new-old and
+new-old-new): the nodes connect, admit each other and replicate records. After all three were
+switched to this version in place, each kept its identity and its records and connected again.
+
+**Not run by hand:** the new pages of the DDS Console and a sign-in on a real Windows PC, and real
+security keys.
+
 ## chore(crypto): ML-DSA-65 from aws-lc-rs instead of the archived pqcrypto-mldsa — 2026-12-31
 
 `pqcrypto-mldsa` is archived and gets no more fixes. ML-DSA-65 now comes from `aws-lc-rs`, which
@@ -25,8 +38,8 @@ RUSTSEC-2026-0586 are gone from `.cargo/audit.toml`.
 A review of what an administrator does with DDS: start a domain, add machines, let people in
 and out, add a second admin, publish and check policies, renew, back up, restore, upgrade. Four
 rounds of review and repair on the node, the command line tools, the setup menus, the packages,
-the three policy agents and the Windows sign-in parts (`git log 65f735a..HEAD`). VERSION is still
-1.8.4. What behaves differently for operators is in the Admin Guide,
+the three policy agents and the Windows sign-in parts (`git log 65f735a..HEAD`). Released in
+1.9.0. What behaves differently for operators is in the Admin Guide,
 [Upgrading from 1.8.4](docs/DDS-Admin-Guide.md#upgrading-from-184).
 
 - **Setup and join.** An interrupted setup continues where it stopped. `provision` shows a
