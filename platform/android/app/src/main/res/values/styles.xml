@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- An AppCompat theme: below Android 9, androidx.biometric draws the app lock's
+         fingerprint question as an AppCompat dialog, which ends the app in another one. -->
+    <style name="Theme.Dds" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:windowBackground">@color/dds_background</item>
+    </style>
+</resources>

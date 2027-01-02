@@ -62,6 +62,14 @@
 //!   first connect. Ship the resulting cert to the sibling and place it at
 //!   `<data_dir>/admission.cbor`.
 //!
+//! - `dds-node admit-device <PHONE.ddsreq> --config <dds.toml> --out <FILE> [--peer-id <ID>] [--peer-address <ADDR>]... [--domain-key <FILE>] [--domain <FILE>] [--ttl-days N]`
+//!   Answers a phone's join request with a join file (`dds_node::join`). The
+//!   phone gets its admission certificate, the domain's public keys, the
+//!   configured administrators and the addresses to dial: `advertise_addrs`
+//!   and `--peer-address`. Neither file holds a secret. The domain key and
+//!   `domain.toml` are taken from the node's data directory unless named.
+//!   Prints the SHA-256 of the file, which the phone shows too.
+//!
 //! - `dds-node revoke-admission --domain-key <FILE> --domain <FILE> --peer-id <ID> [--reason <STR>] [--out FILE]`
 //!   Threat-model §1 / open item #4. The admin issues a domain-signed
 //!   admission revocation for `peer_id`. Ship the resulting CBOR file
@@ -117,22 +125,20 @@
 //!   P2P node.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use dds_domain::domain::to_hex;
 use dds_domain::{Domain, DomainKey};
-use dds_node::config::{self, NodeConfig, io_reason};
+use dds_node::config::{NodeConfig, io_reason};
 use dds_node::domain_store;
 use dds_node::domain_store::unlock::{Terminal, unlock_domain_key};
-use dds_node::http;
+use dds_node::embed;
 use dds_node::identity_store;
-use dds_node::node::DdsNode;
+use dds_node::join;
 use dds_node::p2p_identity;
 use dds_node::provision;
 use dds_node::run_checks;
-use dds_node::service::LocalService;
 
 mod cli_args;
 #[cfg(any(windows, test))]
@@ -140,7 +146,7 @@ mod service_loop;
 #[cfg(windows)]
 mod win_service;
 
-use cli_args::{Invocation, UsageError, flag, has_flag, positional, require_flag};
+use cli_args::{Invocation, UsageError, flag, flags, has_flag, positional, require_flag};
 
 /// Every failure ends here: one sentence on stderr, never a Rust debug
 /// dump. Exit code 2 means the command line itself was wrong, 1 everything
@@ -244,6 +250,7 @@ async fn async_main(command: &str, args: &[String]) -> Result<(), Box<dyn std::e
         "rotate-identity" => cmd_rotate_identity(args),
         "gen-hmac-secret" => cmd_gen_hmac_secret(args),
         "admit" => cmd_admit(args),
+        "admit-device" => cmd_admit_device(args),
         "revoke-admission" => cmd_revoke_admission(args),
         "import-revocation" => cmd_import_revocation(args),
         "list-revocations" => cmd_list_revocations(args),
@@ -1457,6 +1464,150 @@ fn cmd_admit(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The bytes of a file that must be small; one byte more than `limit` at most.
+fn read_small(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|e| cannot("read", path, &e))?;
+    Ok(bytes)
+}
+
+/// Issue the join file for a phone, see `dds_node::join`.
+fn cmd_admit_device(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(request_path) = positional(args).map(PathBuf::from) else {
+        return Err(UsageError(
+            "\"admit-device\" needs <PHONE.ddsreq>, the file the phone made on its Join screen. \
+             Run dds-node admit-device --help for an example."
+                .into(),
+        )
+        .into());
+    };
+    let config_path = PathBuf::from(require_flag(args, "--config")?);
+    let out = PathBuf::from(require_flag(args, "--out")?);
+    let now = now_epoch()?;
+    let expires_at = parse_expiry(args, now)?;
+    let peer_addresses: Vec<String> = flags(args, "--peer-address")
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let device = join::read_request(&read_small(&request_path, join::MAX_REQUEST_BYTES)?)?;
+    let config = NodeConfig::from_file(&config_path)?;
+    let domain_key_path = flag(args, "--domain-key")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config.data_dir.join("domain_key.bin"));
+    let domain_path = flag(args, "--domain")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config.data_dir.join("domain.toml"));
+    for (path, option) in [
+        (&domain_key_path, "--domain-key"),
+        (&domain_path, "--domain"),
+    ] {
+        if let Err(e) = std::fs::metadata(path) {
+            return Err(format!(
+                "{} Run this on the computer that holds the domain key, or name the file with \
+                 {option}.",
+                cannot("read", path, &e)
+            )
+            .into());
+        }
+    }
+    // Before the domain key is opened.
+    confirm_phone(&device.name, &device.peer_id, flag(args, "--peer-id"))?;
+    let (key, domain) = open_domain(&domain_key_path, &domain_path)?;
+    let issued = join::issue(
+        &device,
+        &join::Issue {
+            config: &config,
+            config_path: &config_path,
+            key: &key,
+            domain: &domain,
+            peer_addresses: &peer_addresses,
+            issued_at: now,
+            expires_at,
+        },
+    )?;
+    for warning in &issued.warnings {
+        eprintln!("WARNING: {warning}");
+    }
+    std::fs::write(&out, &issued.text).map_err(|e| cannot("write", &out, &e))?;
+
+    println!("Join file written:");
+    println!("  domain:      {} ({})", domain.name, domain.id);
+    println!("  device:      {}", device.name);
+    println!("  peer_id:     {}", device.peer_id);
+    println!("  expires:     {}", expiry_text(expires_at));
+    for address in &issued.peer_addresses {
+        println!("  address:     {address}");
+    }
+    println!("  out:         {}", out.display());
+    let code = join::fingerprint(issued.text.as_bytes());
+    println!("  sha256:      {code}");
+    println!();
+    println!("Send the file to the phone and open it there. The phone shows this code;");
+    println!("confirm on the phone only if it is the same:");
+    println!();
+    // Grouped as the app shows it.
+    let groups: Vec<&str> = (0..code.len())
+        .step_by(4)
+        .map(|i| &code[i..i + 4])
+        .collect();
+    for line in groups.chunks(4) {
+        println!("  {}", line.join(" "));
+    }
+    Ok(())
+}
+
+/// A join request is not signed and can be swapped on its way from the phone,
+/// so nothing is signed until its peer ID has been compared with the phone's:
+/// by the person at the terminal, or with `--peer-id`. The refusals leave the
+/// file's ID out, so that it is not pasted back as the phone's.
+fn confirm_phone(
+    name: &str,
+    peer_id: &str,
+    expected: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+
+    if let Some(expected) = expected {
+        if expected.trim() == peer_id {
+            return Ok(());
+        }
+        return Err(
+            "Nothing was signed. The request file has another peer ID than the one given with \
+             --peer-id. If that one is what the phone shows, the file is not the one the phone \
+             made."
+                .into(),
+        );
+    }
+    let input = std::io::stdin();
+    if !input.is_terminal() {
+        return Err(
+            "Nothing was signed: there is no terminal to ask at. Give the peer ID that the phone \
+             shows below its request file with --peer-id. Take it from the phone, not from the file."
+                .into(),
+        );
+    }
+    // On stderr, so that the question is seen when the output goes to a file.
+    eprintln!("Join request of {name}:");
+    eprintln!("  peer_id:     {peer_id}");
+    eprintln!();
+    eprint!("Does the phone show this ID below its request file? Type yes to sign: ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    input.lock().read_line(&mut answer)?;
+    eprintln!();
+    if answer.trim().eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        Err("Nothing was signed.".into())
+    }
+}
+
 /// Threat-model §1 / open item #4: issue a domain-signed admission
 /// revocation. Import the resulting CBOR file on one node with
 /// `import-revocation`; the others get it in the admission handshake
@@ -2225,14 +2376,25 @@ fn no_connection_advice(windows: bool, peer: Option<&str>) -> String {
         )
     };
     match peer {
-        Some(peer) => format!(
-            "  This machine connects to {peer}\n  (from the bundle). If {look},\n  \
-             check that DDS runs on that machine and that the TCP port in the address is open\n  \
-             in its firewall. If the address has changed, change bootstrap_peers in {file}."
-        ),
+        Some(peer) => {
+            // A WebSocket address is usually behind a proxy or a tunnel.
+            let reached = if peer.contains("/wss/") || peer.contains("/ws/") {
+                "this machine can reach the address\n  over HTTPS (the name, the port and any \
+                 proxy or tunnel in between)"
+            } else {
+                "the TCP port in the address is open\n  in its firewall"
+            };
+            format!(
+                "  This machine connects to {peer}\n  (from the bundle). If {look},\n  \
+                 check that DDS runs on that machine and that {reached}. If the address has \
+                 changed, change bootstrap_peers in {file}."
+            )
+        }
         None => format!(
             "  If {look},\n  set bootstrap_peers in {file} on this machine to the address of \
-             another machine,\n  and open TCP port 4001 in the firewall of that one."
+             another machine,\n  and open the TCP port DDS listens on there (4001 unless changed) \
+             in its firewall.\n  Where firewalls block that port, DDS can connect over HTTPS: \
+             see the Admin Guide."
         ),
     }
 }
@@ -2379,208 +2541,16 @@ async fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    info!(path = %config_path.display(), "loading config");
-    let config = NodeConfig::from_file(&config_path)?;
-    // Ignored settings are easy to miss: the node runs, but not as meant.
-    for unknown in config::unknown_settings(&std::fs::read_to_string(&config_path)?) {
-        tracing::warn!("{}", unknown.warning(&config_path));
-    }
-    create_dir(&config.data_dir)?;
-
-    // Load (or generate) the persistent libp2p keypair before init so the
-    // admission cert can be verified against a stable peer_id.
-    let p2p_path = config.p2p_key_path();
-    let p2p_keypair = p2p_identity::load_or_create(&p2p_path)
-        .map_err(|e| identity_store::key_file_error(&p2p_path, &e))?;
-    let peer_id = libp2p::PeerId::from(p2p_keypair.public());
-    info!(%peer_id, p2p_key = %p2p_path.display(), "loaded libp2p identity");
-
-    let peer_id = peer_id.to_string();
-    run_checks::admission(&config, &config_path, &peer_id, now_epoch()?)?;
-    let pq_not_checked = run_checks::pq_not_checked(&config, &config_path);
-    if let Some(warning) = &pq_not_checked {
-        tracing::warn!("{warning}");
-    }
-    run_checks::store(&config)?;
-    let mut node = DdsNode::init(config.clone(), p2p_keypair)
-        .map_err(|e| run_checks::start_error(&config, &e.to_string()))?;
-    run_checks::peer_port(&config.network.listen_addr, &config_path)?;
-    node.start()?;
-    spawn_expiry_reminder(config.admission_path());
-
-    // Long-lived node signing identity (Vouchsafe-shaped, separate from libp2p).
-    let identity_path = node.config.identity_key_path();
-    let node_identity = identity_store::load_or_create(&identity_path, "dds-node")
-        .map_err(|e| identity_store::key_file_error(&identity_path, &e))?;
-    info!(urn = %node_identity.id.to_urn(), path = %identity_path.display(), "loaded node identity");
-
-    // Hand the same identity
-    // to the swarm event loop so gossip-ingest paths can stamp signed
-    // audit-log entries on the local chain. `Identity` is not Clone
-    // by design (single-copy invariant in security review L-1) — load
-    // it a second time from the on-disk identity store. The store is
-    // idempotent so we get the same Ed25519 keypair both times.
-    let node_identity_for_swarm = identity_store::load_or_create(&identity_path, "dds-node")
-        .map_err(|e| identity_store::key_file_error(&identity_path, &e))?;
-    node.set_node_identity(node_identity_for_swarm);
-
-    // Start the local HTTP API server alongside the P2P node. Share the
-    // trust graph handle (Arc clone) so the swarm event loop and the
-    // HTTP service observe the same in-memory state — fixes B5b.
-    let api_addr = config.network.api_addr.clone();
-    let trusted_roots = config.trusted_roots.iter().cloned().collect();
-    let api_store = node.store.clone();
-    let api_trust_graph = std::sync::Arc::clone(&node.trust_graph);
-    // Seed the in-memory DAG and sync-payload cache from any operations
-    // persisted in prior runs. Must run before the HTTP service starts
-    // so sync responders can answer requests from the first peer contact.
-    node.seed_dag_from_store();
-    let mut svc = LocalService::try_new(node_identity, api_trust_graph, trusted_roots, api_store)
-        .map_err(|e| run_checks::store_error(&config, &e.to_string()))?;
-    node.set_unreadable_records(svc.unreadable_records());
-    svc.set_data_dir(config.data_dir.clone());
-    svc.set_config_path(config_path.clone());
-    if let Some(name) = provision::machine::own_hostname() {
-        svc.recognise_self_device(&name);
-    }
-    // H-8 (security review): restore bootstrap admin identity from
-    // durable config so the constraint survives restart.
-    svc.set_bootstrap_admin_urn(config.bootstrap_admin_urn.clone());
-    svc.set_promoted_roots(config.promoted_roots.iter().cloned().collect());
-    // Before anything is served: an admin whose approval ran out while the
-    // node was off is not one any more.
-    svc.reconcile_trusted_roots();
-    let (roots, promoted) = svc.root_sets();
-    node.adopt_roots(roots, promoted);
-    // M-7 (security review): apply device-scope vouch enforcement.
-    svc.set_enforce_device_scope_vouch(config.domain.enforce_device_scope_vouch);
-    // A-1 step-1: opt into unattested-credential enrollment iff the
-    // operator set the flag explicitly in node.toml. Default is
-    // `false` so production deployments require real attestation.
-    svc.set_allow_unattested_credentials(config.domain.allow_unattested_credentials);
-    // 2026-09-07 review: optional server-side UV policy for account claims.
-    svc.set_require_uv_for_account_claim(config.domain.require_user_verification_for_account_claim);
-    // Reported by `/v1/status` and `/v1/audit/entries`.
-    svc.set_admission_expires_at(node.admission_expires_at());
-    svc.set_config_warning(pq_not_checked);
-    svc.set_audit_log_enabled(config.domain.audit_log_enabled);
-    // FIDO2 AAGUID allow-list, see
-    // docs/fido2-attestation-allowlist.md. Refuse to start when the
-    // operator wrote unparseable entries — silent fallback to "any
-    // AAGUID" would be a foot-gun for hardened deployments that meant
-    // to restrict enrollment.
-    svc.set_fido2_allowed_aaguids(&config.domain.fido2_allowed_aaguids)
-        .map_err(|e| format!("invalid fido2_allowed_aaguids: {e}"))?;
-    if !config.domain.fido2_allowed_aaguids.is_empty() {
-        info!(
-            count = config.domain.fido2_allowed_aaguids.len(),
-            "FIDO2 AAGUID allow-list enabled — enrollment restricted to listed authenticators"
-        );
-    }
-    // FIDO2 attestation trust roots, see
-    // docs/fido2-attestation-allowlist.md. Same fail-closed posture:
-    // any I/O or parse error here aborts startup so the operator never
-    // ends up with strict-mode silently disabled.
-    svc.set_fido2_attestation_roots(&config.domain.fido2_attestation_roots)
-        .map_err(|e| format!("invalid fido2_attestation_roots: {e}"))?;
-    if !config.domain.fido2_attestation_roots.is_empty() {
-        info!(
-            count = config.domain.fido2_attestation_roots.len(),
-            "FIDO2 attestation roots configured — listed AAGUIDs require chain to vendor CA"
-        );
-    }
-    let shared_svc = Arc::new(tokio::sync::Mutex::new(svc));
-    let node_info = http::NodeInfo {
-        peer_id: node.peer_id.to_string(),
-        // Share the swarm's "have we
-        // ever connected to a peer" flag with the `/readyz` handler.
-        peer_seen: node.peer_seen_handle(),
-        bootstrap_empty: config.network.bootstrap_peers.is_empty(),
-        // Same snapshot the Prometheus scrape reads for
-        // `dds_peers_connected`; lets `/v1/status.connected_peers`
-        // report a live count instead of the placeholder 0.
-        peer_counts: Some(node.peer_counts_handle()),
-    };
-    let admin_policy = http::AdminPolicy::from_config(&config.network.api_auth);
-    let response_mac_key = match &config.network.api_auth.node_hmac_secret_path {
-        Some(path) => {
-            let key = http::ResponseMacKey::from_file(path).map_err(|e| {
-                format!(
-                    "failed to load node HMAC secret from {}: {e}",
-                    path.display()
-                )
-            })?;
-            info!(path = %path.display(), "loaded node HMAC secret");
-            Some(key)
-        }
-        None => None,
-    };
-    // M-8: node-local device-caller binding store.
-    let binding_path = dds_node::device_binding::DeviceBindingStore::default_path(&config.data_dir);
-    let device_binding = Some(Arc::new(
-        dds_node::device_binding::DeviceBindingStore::load_or_empty(binding_path.clone()).map_err(
-            |e| {
-                format!(
-                    "failed to load device-binding store at {}: {e}",
-                    binding_path.display()
-                )
-            },
-        )?,
-    ));
-    // Install the process-global
-    // telemetry handle before any audit emission can fire (admin or
-    // gossip). The `record_audit_entry` helper is a no-op until this
-    // call lands; calling here keeps test fixtures (which never reach
-    // `cmd_run`) telemetry-free.
-    let telemetry_handle = dds_node::telemetry::install();
-    if let Some(metrics_addr) = config.network.metrics_addr.clone() {
-        let svc_for_metrics = Arc::clone(&shared_svc);
-        let handle_for_metrics = Arc::clone(&telemetry_handle);
-        // Share the swarm-task peer
-        // count snapshot with the metrics scrape so dds_peers_admitted
-        // / dds_peers_connected report live values without reaching
-        // into the swarm.
-        let peer_counts_for_metrics = Some(node.peer_counts_handle());
-        tokio::spawn(async move {
-            if let Err(e) = dds_node::telemetry::serve(
-                &metrics_addr,
-                svc_for_metrics,
-                handle_for_metrics,
-                peer_counts_for_metrics,
-            )
-            .await
-            {
-                tracing::error!(addr = %metrics_addr, "metrics endpoint server error: {e}");
-            }
-        });
-    }
-    let manual_rotate = Some(node.manual_rotate.clone());
-    // Local policy-publish channel sender for the Users & Policy console
-    // (`POST /v1/policy/publish`). The receiver lives in the node's `run()`
-    // loop; this sender lets the HTTP task apply + gossip signed policy.
-    let publish_tx = Some(node.publish_sender());
-    // Replication-probe channel for GET /v1/replication/confirm — the
-    // lifecycle wizards' peer-confirmation check.
-    let probe_tx = Some(node.probe_sender());
+    let mut node = embed::prepare(&config_path).await?;
+    // Start the local HTTP API server alongside the P2P node.
+    let api_addr = node.config().network.api_addr.clone();
     let mut api = tokio::spawn({
+        let api = node.api();
         let api_addr = api_addr.clone();
-        async move {
-            http::serve(
-                &api_addr,
-                shared_svc,
-                node_info,
-                admin_policy,
-                response_mac_key,
-                device_binding,
-                manual_rotate,
-                publish_tx,
-                probe_tx,
-            )
-            .await
-        }
+        async move { api.serve(&api_addr).await }
     });
 
-    info!(peer_id = %node.peer_id, "DDS node running — press Ctrl+C to stop");
+    info!(peer_id = %node.peer_id(), "DDS node running — press Ctrl+C to stop");
     tokio::select! {
         // Without its API the node is of no use to anyone on this machine,
         // yet it would look healthy to the service manager. End it, so the
@@ -2593,35 +2563,8 @@ async fn cmd_run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             };
             Err(run_checks::api_error(&api_addr, &config_path, error.as_ref()).into())
         }
-        ended = node.run() => match ended {
-            Ok(()) => Ok(()),
-            // The usual reason to end by itself is a certificate that ran
-            // out or was revoked; say it as at the start.
-            Err(e) => {
-                run_checks::admission(&config, &config_path, &peer_id, now_epoch()?)?;
-                Err(e)
-            }
-        },
+        ended = node.run() => ended,
     }
-}
-
-/// Log a reminder at the start and then every day while the admission
-/// certificate is close to its end. Reads the file each time, so it stops
-/// once the certificate was renewed.
-fn spawn_expiry_reminder(admission_path: PathBuf) {
-    tokio::spawn(async move {
-        let mut every_day = tokio::time::interval(std::time::Duration::from_secs(86_400));
-        loop {
-            every_day.tick().await;
-            let expires_at = domain_store::load_admission_cert(&admission_path)
-                .ok()
-                .and_then(|cert| cert.body.expires_at);
-            let now = now_epoch().unwrap_or(0);
-            if let Some(warning) = run_checks::expiry_warning(expires_at, now) {
-                tracing::warn!("{warning}");
-            }
-        }
-    });
 }
 
 /// Seal a random `DDS_NODE_PASSPHRASE` with DPAPI machine scope and write
@@ -3097,5 +3040,11 @@ mod no_connection_advice_tests {
             told.contains("connects to /ip4/192.0.2.7/tcp/4001/p2p/x"),
             "{told}"
         );
+        assert!(told.contains("TCP port"), "{told}");
+
+        let https = "/dns4/dds.example.com/tcp/443/wss/p2p/x";
+        let told = super::no_connection_advice(false, Some(https));
+        assert!(told.contains("over HTTPS"), "{told}");
+        assert!(!told.contains("TCP port"), "{told}");
     }
 }

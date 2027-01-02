@@ -23,24 +23,26 @@ For background on how DDS works internally, see the [Developer Guide](DDS-Develo
 6. [Phase B: Epoch Key Management](#phase-b-epoch-key-management)
 7. [Hardware-Bound Admission Keys](#hardware-bound-admission-keys)
 8. [Single-File Provisioning](#single-file-provisioning)
-9. [Node Configuration Reference](#node-configuration-reference)
-10. [Identity Generation](#identity-generation)
-11. [Enrolling Users](#enrolling-users)
-12. [Enrolling Devices](#enrolling-devices)
-13. [Admin Bootstrap](#admin-bootstrap)
-14. [Sessions and Authentication](#sessions-and-authentication)
-15. [Groups and Trust](#groups-and-trust)
-16. [Policy Management](#policy-management)
-17. [Windows Deployment](#windows-deployment)
-18. [macOS Deployment](#macos-deployment)
-19. [Linux Deployment](#linux-deployment)
-20. [Upgrading from 1.8.4](#upgrading-from-184)
-21. [Monitoring and Diagnostics](#monitoring-and-diagnostics)
-22. [Audit Log](#audit-log)
-23. [Debugging](#debugging)
-24. [Air-Gapped Sync (USB Stick / Courier)](#air-gapped-sync-usb-stick--courier)
-25. [Security Reference](#security-reference)
-26. [Troubleshooting](#troubleshooting)
+9. [Connecting over HTTPS](#connecting-over-https)
+10. [Adding an Android Phone](#adding-an-android-phone)
+11. [Node Configuration Reference](#node-configuration-reference)
+12. [Identity Generation](#identity-generation)
+13. [Enrolling Users](#enrolling-users)
+14. [Enrolling Devices](#enrolling-devices)
+15. [Admin Bootstrap](#admin-bootstrap)
+16. [Sessions and Authentication](#sessions-and-authentication)
+17. [Groups and Trust](#groups-and-trust)
+18. [Policy Management](#policy-management)
+19. [Windows Deployment](#windows-deployment)
+20. [macOS Deployment](#macos-deployment)
+21. [Linux Deployment](#linux-deployment)
+22. [Upgrading from 1.8.4](#upgrading-from-184)
+23. [Monitoring and Diagnostics](#monitoring-and-diagnostics)
+24. [Audit Log](#audit-log)
+25. [Debugging](#debugging)
+26. [Air-Gapped Sync (USB Stick / Courier)](#air-gapped-sync-usb-stick--courier)
+27. [Security Reference](#security-reference)
+28. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -348,6 +350,11 @@ dds-node revoke-admission \
   --reason "key compromise" \
   --out admission_revocation.cbor
 ```
+
+The reason is not private. A node sends its revocation list (peer ID, time and
+reason of each entry) to every program that connects to it and asks, also one
+that is no member of the domain. On a node reachable from the internet that is
+anyone. Do not put names or other private details in `--reason`.
 
 ### Step 2: Import it on one machine that stays in the domain
 
@@ -905,23 +912,29 @@ The bundle is checked before anything from it is shown. A changed or damaged fil
 If it ends with "setup is NOT finished", do what the message says and then run `sudo dds-node provision --resume`.
 
 **Where the other machines are.** The bundle names the address of the machine
-that makes it, taken from `listen_addr` of `--config` (with the address it uses to
-reach the network when it listens on all of them) and the peer ID of its admission
-certificate, followed by that machine's own `bootstrap_peers`. `provision` writes
+that makes it: the `advertise_addrs` of `--config`, or else what it listens on
+(with the address it uses to reach the network when it listens on all of them),
+and the peer ID of its admission certificate, followed by that machine's own
+`bootstrap_peers`. `provision` writes
 them into the new machine's `bootstrap_peers`, so it connects outwards and only
 the machines named there have to accept TCP connections. The addresses are signed
-with the rest of the bundle (version 6); DDS 1.8.4 and older cannot read such a
-bundle.
+with the rest of the bundle (version 6, or 7 with a name or a WebSocket address);
+DDS 1.8.4 and older cannot read such a bundle.
 
 | Option of `create-provision-bundle` | What it does |
 |---|---|
-| `--peer-address <ADDRESSES>` | Name these instead, separated by commas, for example the public address of a router that forwards the port: `/ip4/203.0.113.7/tcp/4001/p2p/<peer ID>`. IP addresses only. |
+| `--peer-address <ADDRESSES>` | Name these instead, separated by commas, for example the public address of a router that forwards the port: `/ip4/203.0.113.7/tcp/4001/p2p/<peer ID>`. A name works only in an HTTPS address, such as `/dns4/dds.example.com/tcp/443/wss/p2p/<peer ID>`. |
 | `--no-address` | Name none, for new machines with 1.8.4 or older. |
 
 To have machines connect on another port, for example 443, set `listen_addr` to
 `/ip4/0.0.0.0/tcp/443` on the first machine, restart DDS, and make the bundle
-again. The traffic is not HTTPS: a proxy or a firewall that inspects it can still
-stop it.
+again. That traffic is not HTTPS: a proxy or a firewall that inspects it can still
+stop it. For that, connect over HTTPS.
+
+**Over HTTPS.** Nodes can talk over WebSocket on TLS, usually on port 443,
+through a reverse proxy or a tunnel. See
+[Connecting over HTTPS](#connecting-over-https). DDS 1.9.0 and older refuse a
+bundle that names such an address.
 
 **Renewing.** Both the certificate and the registration of a machine end after 365 days. `dds status` warns 60 days before.
 
@@ -955,6 +968,257 @@ sudo dds-node provision --resume
 
 ---
 
+## Connecting over HTTPS
+
+For networks that block TCP 4001. Nodes talk over WebSocket on TLS, usually on
+port 443. The nodes' own encryption (Noise) and the admission check run inside
+it, so a proxy or tunnel that ends TLS cannot read or change what the nodes say.
+It does see who connects, when, and how much.
+
+One machine that the others can reach (the *anchor*) takes the connections. The
+others only connect to it. DDS 1.9.0 and older cannot connect this way, so
+update the machines first.
+
+### The anchor behind a proxy or tunnel
+
+The proxy or tunnel program runs on the anchor itself. The node listens with
+plain WebSocket on the loopback address, and the proxy serves HTTPS under a
+name. In `[network]` of `dds.toml` (`node.toml` on Windows):
+
+```toml
+[network]
+listen_addr = "/ip4/0.0.0.0/tcp/4001"                   # machines that use TCP stay connected
+extra_listen_addrs = ["/ip4/127.0.0.1/tcp/8443/ws"]     # the proxy connects here
+advertise_addrs = ["/dns4/dds.example.com/tcp/443/wss"] # what others dial
+```
+
+Without TCP at all: `listen_addr = "/ip4/127.0.0.1/tcp/8443/ws"` and no
+`extra_listen_addrs`. Check the file with `dds debug config <file>`, then restart
+DDS. Bundles of `create-provision-bundle --config` and join files of
+`admit-device` name `advertise_addrs`, so make them after this change. The node
+adds its own peer ID to the address.
+
+### What to forward, and what never
+
+| | |
+|---|---|
+| Forward | HTTPS on your name to the WebSocket listener (`127.0.0.1:8443` above), path `/`. Nothing else. |
+| Never | The local API (`api_addr`). The packages use a socket or a pipe; a node set up by hand listens on `127.0.0.1:5551`. A proxy connects from the loopback address, so with `trust_loopback_tcp_admin = true` everyone who reaches the proxy would be an administrator, and some reads are answered even without that. |
+| Never | The metrics listener (`metrics_addr`). |
+| Not needed | TCP 4001. It is not HTTP. |
+
+Do not put a login page, a browser check or Cloudflare Access on the name: a
+node cannot answer them. Anyone who reaches the name can read the domain's
+revocation list, with the reasons given to `revoke-admission --reason`.
+
+### Limits: the proxy has to count callers
+
+All connections through a proxy come from the proxy's address, so the node cannot
+tell one caller from another. Its own limits are:
+
+- A connection that has not set up its encryption within 10 seconds is dropped,
+  and one that has not shown an admission certificate within 45
+  (`unadmitted_peer_timeout_secs`).
+- At most 256 connections are being set up at once
+  (`[network.connection_limits] max_pending_incoming`; 64 on a node without a
+  WebSocket listener).
+- At most 256 connections of machines that have not been admitted before are open
+  (`max_established_incoming`).
+
+A single caller that keeps opening connections can fill the last two. While as
+many connections are being set up as the limit allows, no new one gets in,
+members included; the last limit does not stop machines that have been admitted
+before. **So limit the connections per client address in the proxy or tunnel.**
+Machines and phones behind one router share an address: allow each address at
+least as many connections as you have devices there. Such a limit does not stop
+an attacker who has many addresses.
+
+### Idle timeouts
+
+Connected members exchange something at least every 60 seconds. The proxy must
+leave a connection open through a longer silence than that. nginx closes after
+60 seconds by default, which is too short. A connection that is cut is made
+again: a machine tries each of its `bootstrap_peers` every 30 seconds while it
+is not connected to it.
+
+### nginx
+
+```nginx
+# in the http { } block
+limit_conn_zone $binary_remote_addr zone=dds_open:10m;
+limit_req_zone  $binary_remote_addr zone=dds_new:10m rate=2r/s;
+
+server {
+    listen 443 ssl;
+    server_name dds.example.com;
+    ssl_certificate     /etc/letsencrypt/live/dds.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/dds.example.com/privkey.pem;
+
+    location = / {
+        limit_conn dds_open 50;                 # open at once, per client address
+        limit_req  zone=dds_new burst=50 nodelay;
+        proxy_pass http://127.0.0.1:8443;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+    location / { return 404; }
+}
+```
+
+### Caddy
+
+Caddy gets the certificate itself, passes WebSocket through and does not close a
+silent connection.
+
+```caddy
+dds.example.com {
+    handle / {
+        reverse_proxy 127.0.0.1:8443
+    }
+    handle {
+        respond 404
+    }
+}
+```
+
+Caddy has no limit per client address of its own. Set one in the firewall, for
+example on Linux:
+
+```bash
+sudo iptables  -I INPUT -p tcp --syn --dport 443 -m connlimit --connlimit-above 50 --connlimit-mask 32 -j REJECT --reject-with tcp-reset
+sudo ip6tables -I INPUT -p tcp --syn --dport 443 -m connlimit --connlimit-above 50 --connlimit-mask 64 -j REJECT --reject-with tcp-reset
+```
+
+Keep the two lines with your other firewall rules, so that they are there after a
+restart.
+
+### Cloudflare Tunnel
+
+No port has to be open to the internet: `cloudflared` connects outwards. The name
+must be in a zone of your Cloudflare account.
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create dds
+cloudflared tunnel route dns dds dds.example.com
+```
+
+`config.yml` (the tunnel ID and the credentials file are printed by `create`):
+
+```yaml
+tunnel: <tunnel ID>
+credentials-file: /etc/cloudflared/<tunnel ID>.json
+ingress:
+  - hostname: dds.example.com
+    service: http://127.0.0.1:8443
+  - service: http_status:404
+```
+
+```bash
+cloudflared tunnel --config /etc/cloudflared/config.yml run dds
+```
+
+Copy the credentials file to the path named in `config.yml`, and run
+`cloudflared` as a service so that it starts with the computer. WebSockets must
+be switched on for the zone (they are by default). Add a rate limiting rule for
+the name, counted by client address. Cloudflare closes a WebSocket that stays
+silent for a while and may restart its servers at any time; the exchange every 60
+seconds and the automatic reconnect cover both.
+
+### Without a proxy
+
+The node ends TLS itself. It needs a certificate for the name others dial, and a
+restart after the certificate is renewed. There is no limit per client address
+unless the firewall has one.
+
+```toml
+[network]
+listen_addr = "/ip4/0.0.0.0/tcp/443/wss"
+tls_cert_path = "/etc/dds/tls/fullchain.pem"
+tls_key_path = "/etc/dds/tls/privkey.pem"
+advertise_addrs = ["/dns4/dds.example.com/tcp/443/wss"]
+```
+
+The service must be allowed to use port 443 and to read the two files.
+
+### The other machines
+
+A machine that only connects needs the address in `bootstrap_peers`:
+
+```toml
+[network]
+bootstrap_peers = ["/dns4/dds.example.com/tcp/443/wss/p2p/<peer ID of the anchor>"]
+```
+
+New machines get it from a bundle made with `create-provision-bundle --config`
+after `advertise_addrs` was set.
+`dds status` on the anchor shows its peer ID. With a certificate from your own
+authority, also set `tls_extra_ca_path` to that authority on each machine; a
+bundle does not carry it (a phone's join file does). Machines behind a web proxy
+that needs `CONNECT` are not supported.
+
+In a domain that has computers already: update them all, then give each one the
+`bootstrap_peers` line and restart DDS, and only then take TCP 4001 away from the
+anchor.
+
+---
+
+## Adding an Android Phone
+
+A phone does not take a `provision.dds` bundle: that holds the domain key. It
+makes its own keys and asks the computer that has the domain key. That computer
+needs a DDS version newer than 1.9.0.
+
+1. **Phone.** Choose **Join an existing DDS domain** and send the request file
+   (`.ddsreq`) to the computer.
+2. **Computer**, in the folder with the file:
+
+   ```powershell
+   # Windows, PowerShell as administrator
+   & "C:\Program Files\DDS\bin\dds-node.exe" admit-device .\<name>.ddsreq --config "C:\Program Files\DDS\config\node.toml" --out .\<name>.ddsjoin --peer-address /ip4/<computer IP>/tcp/4001/p2p/<peer ID>
+   ```
+
+   ```bash
+   # Linux
+   sudo dds-node admit-device ./<name>.ddsreq --config /var/lib/dds/dds.toml --out ./<name>.ddsjoin --peer-address /ip4/<computer IP>/tcp/4001/p2p/<peer ID>
+   # macOS
+   sudo dds-node admit-device ./<name>.ddsreq --config "/Library/Application Support/DDS/dds.toml" --out ./<name>.ddsjoin --peer-address /ip4/<computer IP>/tcp/4001/p2p/<peer ID>
+   ```
+
+3. **Compare the peer ID.** Before signing, the command shows the `peer_id` in
+   the request file and asks. Type `yes` only if the phone shows the same one
+   below its request file. The request file is not signed: another ID means it
+   was changed on the way. Where there is no terminal to ask at, give the
+   phone's ID with `--peer-id`, or nothing is signed.
+4. Send the `.ddsjoin` file to the phone and open it there. The phone shows a
+   code. Confirm on the phone only if it is the code the command printed.
+
+| Option of `admit-device` | What it does |
+|---|---|
+| `--config <FILE>` | Required. The `dds.toml` of this computer's node. |
+| `--out <FILE>` | Required. The join file to write. |
+| `--peer-id <ID>` | The peer ID the phone shows. The command refuses a request file with another one, and does not ask. |
+| `--peer-address <ADDRESS>` | Where the phone connects to, besides `advertise_addrs` of `--config`. May be given several times. Leave it out when `advertise_addrs` is set (see [Connecting over HTTPS](#connecting-over-https)); no installer sets it. |
+| `--domain-key <FILE>`, `--domain <FILE>` | Default: `domain_key.bin` and `domain.toml` in the node's data directory. |
+| `--ttl-days <N>` | How long the phone's certificate is valid. Without it: no end. A phone cannot renew a certificate; it has to leave the domain and join again. |
+
+The join file holds no secrets: the phone's certificate, the domain's public
+keys, the first administrators, the addresses and, if `--config` names one, the
+certificate authority of `tls_extra_ca_path`.
+
+Write the phone's peer ID down next to its name. A lost phone is locked out like
+any machine, with `revoke-admission` (see [Revoking a Node's
+Admission](#revoking-a-nodes-admission)).
+
+The phone's node listens on nothing; it only connects out. To move a phone to a
+new address, it has to leave the domain and join again with a new join file.
+
+---
+
 ## Node Configuration Reference
 
 The `dds.toml` file controls all node behavior.
@@ -976,11 +1240,16 @@ The `dds.toml` file controls all node behavior.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `listen_addr` | multiaddr | `/ip4/0.0.0.0/tcp/4001` | libp2p listen address |
+| `listen_addr` | multiaddr | `/ip4/0.0.0.0/tcp/4001` | libp2p listen address: TCP, WebSocket (`.../ws`) or WebSocket over TLS (`.../wss`). Empty, and no `extra_listen_addrs`: listen nowhere and only connect out. See [Connecting over HTTPS](#connecting-over-https). |
+| `extra_listen_addrs` | multiaddr[] | `[]` | More listen addresses, for example TCP and a WebSocket side by side |
+| `advertise_addrs` | multiaddr[] | `[]` | How others reach this node, for example `/dns4/dds.example.com/tcp/443/wss`. Written into provisioning bundles instead of the listen address; the node adds its peer ID |
+| `tls_cert_path`, `tls_key_path` | path | _unset_ | Certificate chain and key (PEM, no passphrase) for `/wss` listen addresses. Only when the node ends TLS itself. Read at start |
+| `tls_extra_ca_path` | path | _unset_ | A certificate authority (PEM) to trust when dialing `/wss` addresses, besides the public ones built into the program |
 | `bootstrap_peers` | multiaddr[] | `[]` | Explicit peer addresses for WAN or cross-subnet |
 | `mdns_enabled` | bool | `true` | Enable mDNS for LAN auto-discovery |
 | `heartbeat_secs` | int | `5` | Gossipsub heartbeat interval |
 | `idle_timeout_secs` | int | `60` | Close idle peer connections after this duration |
+| `connection_limits.max_pending_incoming` | int | `64`, or `256` with a WebSocket listener | Incoming connections that may be in setup at once. See [Limits](#limits-the-proxy-has-to-count-callers). |
 | `api_addr` | string | `127.0.0.1:5551` when the line is missing. The packages write `unix:/var/lib/dds/dds.sock` (Linux), `unix:/Library/Application Support/DDS/dds.sock` (macOS) and `pipe:dds-api` (Windows) | Local HTTP API bind. See **HTTP API transport** below. |
 | `allow_legacy_v1_tokens` | bool | `false` | Accept legacy pre-canonical-CBOR token envelopes on ingest. Turn on briefly during a domain-wide v1 → v2 cutover. |
 | `allow_v1_certs` | bool | `true` | Accept inbound H-12 admission requests from peers that carry a v1 cert (no `admission_pubkey`). Keep `true` during the software→hardware admission key migration window; flip to `false` once every node in the domain has been re-admitted with a v2 cert. See `docs/hardware-bound-admission-plan.md §9`. |
@@ -4133,7 +4402,7 @@ Catalog (full list with semantics is in
 | `dds_admission_handshakes_total` | counter | `result=ok\|fail\|revoked` | H-12 inbound-handshake outcomes |
 | `dds_admission_handshake_last_failure_seconds` | gauge | — | Unix-seconds of the most recent non-`ok` handshake (sentinel `0` before any failure lands) |
 | `dds_gossip_messages_total` | counter | `kind=op\|revocation\|burn\|audit` | Inbound gossip volume |
-| `dds_gossip_messages_dropped_total` | counter | `reason=unadmitted\|unknown_topic\|decode_error\|topic_kind_mismatch\|enc_v3_no_key\|enc_v3_aead_fail\|enc_v3_plaintext_rejected` | Pre-decode drops: `unadmitted` = H-12 gate; `unknown_topic` = topic-id drift; `decode_error` = wire-format regression; `topic_kind_mismatch` = misbehaving peer; `enc_v3_no_key` / `enc_v3_aead_fail` = PQC envelope key missing or AEAD fail (see also `dds_pq_envelope_decrypt_total`); `enc_v3_plaintext_rejected` = plaintext envelope on an enc-v3 domain |
+| `dds_gossip_messages_dropped_total` | counter | `reason=unadmitted\|unknown_topic\|decode_error\|topic_kind_mismatch\|enc_v3_no_key\|enc_v3_aead_fail\|enc_v3_plaintext_rejected` | Pre-decode drops: `unadmitted` = H-12 gate (rare: gossipsub itself already drops what an unadmitted peer publishes, uncounted); `unknown_topic` = topic-id drift; `decode_error` = wire-format regression; `topic_kind_mismatch` = misbehaving peer; `enc_v3_no_key` / `enc_v3_aead_fail` = PQC envelope key missing or AEAD fail (see also `dds_pq_envelope_decrypt_total`); `enc_v3_plaintext_rejected` = plaintext envelope on an enc-v3 domain |
 | `dds_sync_pulls_total` | counter | `result=ok\|fail` | Anti-entropy pull outcomes (requester side) |
 | `dds_sync_serves_total` | counter | `result=ok\|unadmitted\|channel_closed` | Anti-entropy serve outcomes (responder side) — `ok` = admitted peer answered; `unadmitted` = H-12 gate dropped the request; `channel_closed` = response channel closed before reply was queued |
 | `dds_sync_payloads_rejected_total` | counter | `reason=legacy_v1\|unprintable_id\|publisher_capability\|publisher_identity\|replay_window\|signature\|duplicate_jti\|graph` | Pre/post-apply sync rejections: `legacy_v1` = pre-v2 wire format; `unprintable_id` = an ID contains control characters or characters that change the reading direction; `publisher_capability` = issuer cert lacks the software-publisher capability; `publisher_identity` = `SoftwareAssignment.publisher_identity` field is malformed or does not match any allowlisted publisher (SC-5 Phase B.1 gate); `replay_window` = JTI outside the anti-replay window; `signature` = Ed25519 signature verification failure; `duplicate_jti` = JTI already seen; `graph` = graph-apply conflict. |

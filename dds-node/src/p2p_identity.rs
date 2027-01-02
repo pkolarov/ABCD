@@ -154,8 +154,8 @@ pub fn save(path: &Path, kp: &Keypair) -> Result<(), P2pIdentityError> {
 
     // H-9 hygiene: passphrase wrapped in `Zeroizing` so it's wiped on
     // drop even on the early-error paths below.
-    let passphrase = std::env::var(PASSPHRASE_ENV).map(Zeroizing::new);
-    let will_be_plaintext = !matches!(&passphrase, Ok(p) if !p.is_empty());
+    let passphrase = crate::identity_store::node_passphrase();
+    let will_be_plaintext = passphrase.is_none();
     if will_be_plaintext && require_encrypted_keys() {
         proto.zeroize();
         return Err(P2pIdentityError::Crypto(format!(
@@ -191,7 +191,7 @@ pub fn save(path: &Path, kp: &Keypair) -> Result<(), P2pIdentityError> {
         );
     }
     let map = match passphrase {
-        Ok(pass) if !pass.is_empty() => {
+        Some(pass) => {
             // M-10: emit v=3 with parameters embedded in the blob.
             let params = KdfParams::V3;
             let mut salt = [0u8; 16];
@@ -355,12 +355,11 @@ pub fn load(path: &Path) -> Result<Keypair, P2pIdentityError> {
         Some(v) if v == VERSION_PLAIN as i64 => key_field,
         Some(v) if v == VERSION_ENCRYPTED as i64 || v == VERSION_ENCRYPTED_V3 as i64 => {
             // H-9 hygiene: passphrase wiped on drop.
-            let pass =
-                Zeroizing::new(crate::identity_store::passphrase_from_env().ok_or_else(|| {
-                    P2pIdentityError::Crypto(format!(
-                        "it is encrypted, but {PASSPHRASE_ENV} is not set"
-                    ))
-                })?);
+            let pass = crate::identity_store::node_passphrase().ok_or_else(|| {
+                P2pIdentityError::Crypto(format!(
+                    "it is encrypted, but {PASSPHRASE_ENV} is not set"
+                ))
+            })?;
             let salt = salt.ok_or_else(|| P2pIdentityError::Format("missing salt".into()))?;
             let nonce = nonce.ok_or_else(|| P2pIdentityError::Format("missing nonce".into()))?;
             let params = if v == VERSION_ENCRYPTED as i64 {

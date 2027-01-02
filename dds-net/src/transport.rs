@@ -2,6 +2,7 @@
 //!
 //! Builds a libp2p `Swarm` with:
 //! - TCP + QUIC transports (Noise encryption, Yamux muxing)
+//! - WebSocket transport, with or without TLS (see [`crate::websocket`])
 //! - Gossipsub for pub/sub directory operation propagation
 //! - Kademlia DHT for peer routing
 //! - mDNS for local network zero-config discovery
@@ -18,8 +19,9 @@ use futures::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 
 use libp2p::{
-    PeerId, StreamProtocol, connection_limits, gossipsub, identify, kad, mdns, noise,
-    request_response,
+    PeerId, StreamProtocol, Transport as _, connection_limits,
+    core::upgrade,
+    gossipsub, identify, kad, mdns, noise, request_response,
     swarm::{NetworkBehaviour, Swarm},
     tcp, yamux,
 };
@@ -27,7 +29,9 @@ use libp2p::{
 use crate::admission::{AdmissionRequest, AdmissionResponse};
 use crate::pq_envelope::{EpochKeyRequest, EpochKeyResponse};
 use crate::sync::{SyncRequest, SyncResponse};
+use crate::websocket::{self, OsResolve};
 
+pub use crate::websocket::{TlsFiles, authority_certificates};
 pub use behaviour::{DdsBehaviour, DdsBehaviourEvent};
 
 // `connection_limits` never emits an event: its event type is `Infallible`,
@@ -67,7 +71,8 @@ mod behaviour {
         /// the result of this exchange. Kept as a separate behaviour
         /// (not piggybacked on `sync`) so the protocol version can evolve
         /// independently.
-        pub admission: request_response::cbor::Behaviour<AdmissionRequest, AdmissionResponse>,
+        pub admission:
+            request_response::Behaviour<BoundedCborCodec<AdmissionRequest, AdmissionResponse>>,
         /// **Z-1 Phase B.5 (`docs/pqc-phase-b-plan.md` §4.5 + §4.5.1)**:
         /// per-recipient epoch-key release exchange on
         /// `/dds/epoch-keys/1.0.0/<domain>`. Used by:
@@ -92,7 +97,8 @@ mod behaviour {
         /// already has additive `pq_signature: Option<…>`, but a future
         /// v4 release shape (e.g., MLS-style rekey) would bump this
         /// protocol while leaving sync / admission untouched.
-        pub epoch_keys: request_response::cbor::Behaviour<EpochKeyRequest, EpochKeyResponse>,
+        pub epoch_keys:
+            request_response::Behaviour<BoundedCborCodec<EpochKeyRequest, EpochKeyResponse>>,
         /// **M-1 (pre-prod review 2026-07-24)**: connection admission caps.
         ///
         /// The swarm binds `0.0.0.0:4001` by default, and every inbound
@@ -130,9 +136,39 @@ mod behaviour {
 /// (bounded by the connection caps in [`ConnectionCaps`]).
 pub const SYNC_REQUEST_SIZE_MAXIMUM: u64 = 8 * 1024 * 1024;
 /// Response cap: libp2p's default. The node already limits what it puts
-/// in one response (`SYNC_MAX_RESPONSE_ENTRIES` / `SYNC_MAX_RESPONSE_BYTES`
+/// in one response (`SYNC_MAX_RESPONSE_ENTRIES` / `SYNC_MAX_WIRE_BYTES`
 /// in `dds-node`), and the requester clamps what it accepts.
 pub const SYNC_RESPONSE_SIZE_MAXIMUM: u64 = 10 * 1024 * 1024;
+
+/// An admission request is a 32-byte challenge.
+pub const ADMISSION_REQUEST_SIZE_MAXIMUM: u64 = 4 * 1024;
+/// The admission answer carries the revocation list, which the sender keeps
+/// within [`crate::admission::MAX_REVOCATION_BYTES_PER_RESPONSE`].
+pub const ADMISSION_RESPONSE_SIZE_MAXIMUM: u64 = 10 * 1024 * 1024;
+/// Epoch-key requests and answers: a node sends one release at a time (about
+/// 10 KB) and asks for few publishers.
+pub const EPOCH_KEYS_SIZE_MAXIMUM: u64 = 256 * 1024;
+
+/// How many requests of one kind may be open on one connection, both
+/// directions together (libp2p allows 100). A request is read in full before
+/// `dds-node` can ask whether its sender is admitted, so these and the size
+/// caps bound what a stranger can make a node hold.
+pub const ADMISSION_MAX_STREAMS: usize = 4;
+/// See [`ADMISSION_MAX_STREAMS`].
+pub const SYNC_MAX_STREAMS: usize = 4;
+/// How long an admission answer may take (libp2p's default is 10 s). An
+/// answer with a long revocation list is several MiB, and admission must not
+/// fail on a slow line. Shorter than the time a peer has to be admitted.
+pub const ADMISSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a sync exchange may take (libp2p's default is 10 s). An answer
+/// is several MiB while a node catches up.
+pub const SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// See [`ADMISSION_MAX_STREAMS`].
+pub const EPOCH_KEYS_MAX_STREAMS: usize = 8;
+
+fn request_config(max_streams: usize) -> request_response::Config {
+    request_response::Config::default().with_max_concurrent_streams(max_streams)
+}
 
 /// CBOR `request_response` codec with explicit request / response size
 /// caps.
@@ -253,7 +289,31 @@ pub struct SwarmConfig {
     /// **M-1** — connection admission caps applied by
     /// [`DdsBehaviour::limits`]. See [`ConnectionCaps`].
     pub connection_caps: ConnectionCaps,
+    /// TLS files for WebSocket addresses.
+    pub tls: TlsFiles,
+    /// How long a new connection may take until it is encrypted, incoming
+    /// and outgoing.
+    pub connection_timeout: Duration,
+    /// Lower the gossip score of peers that share an IP address (gossipsub's
+    /// default). Off behind a tunnel or proxy, where they all do.
+    pub ip_colocation_scoring: bool,
+    /// Leave the listen addresses out of what identify tells a peer.
+    pub hide_listen_addrs: bool,
 }
+
+/// libp2p's own time limit for a new connection.
+pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// The limit for a node that uses WebSocket addresses and listens nowhere:
+/// looking the name up, TCP, TLS, WebSocket and Noise follow each other, and
+/// a proxy may be between. A node that listens keeps [`CONNECTION_TIMEOUT`],
+/// for a silent stranger holds an incoming slot until the limit runs out.
+pub const WEBSOCKET_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// [`ConnectionCaps::max_pending_incoming`] of a node with a WebSocket
+/// listener, unless the configuration names one. Behind a tunnel or proxy
+/// the node cannot tell its callers apart, so the proxy has to limit them;
+/// this only leaves more room.
+pub const WEBSOCKET_MAX_PENDING_INCOMING: u32 = 256;
 
 /// **M-1 (pre-prod review 2026-07-24)** — inbound/outbound connection
 /// ceilings handed to `connection_limits::Behaviour`.
@@ -343,6 +403,10 @@ impl Default for SwarmConfig {
             idle_timeout: Duration::from_secs(60),
             mdns_enabled: true,
             connection_caps: ConnectionCaps::default(),
+            tls: TlsFiles::default(),
+            connection_timeout: CONNECTION_TIMEOUT,
+            ip_colocation_scoring: true,
+            hide_listen_addrs: false,
         }
     }
 }
@@ -362,7 +426,10 @@ impl Default for SwarmConfig {
 /// integration tests, `dds-loadtest`, and single-host demo meshes run
 /// every peer on 127.0.0.1, which would otherwise trip
 /// `ip_colocation_factor_threshold` (10) and graylist honest peers.
-fn peer_score_params() -> gossipsub::PeerScoreParams {
+///
+/// Without `ip_colocation` there is no such penalty at all: behind a tunnel
+/// or proxy every peer has the proxy's address, whatever it is.
+fn peer_score_params(ip_colocation: bool) -> gossipsub::PeerScoreParams {
     let mut params = gossipsub::PeerScoreParams::default();
     params
         .ip_colocation_factor_whitelist
@@ -370,6 +437,9 @@ fn peer_score_params() -> gossipsub::PeerScoreParams {
     params
         .ip_colocation_factor_whitelist
         .insert(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    if !ip_colocation {
+        params.ip_colocation_factor_weight = 0.0;
+    }
     params
 }
 
@@ -386,6 +456,7 @@ pub fn build_swarm(
     let sync_protocol = config.sync_protocol();
     let admission_protocol = config.admission_protocol();
     let epoch_keys_protocol = config.epoch_keys_protocol();
+    let tls = websocket::tls_config(&config.tls)?;
     let swarm = libp2p::SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
         .with_tcp(
@@ -394,6 +465,18 @@ pub fn build_swarm(
             yamux::Config::default,
         )?
         .with_quic()
+        // After TCP and QUIC: it takes only the addresses that end in
+        // `/ws` or `/wss`. Not `with_websocket`, which brings libp2p's DNS.
+        .with_other_transport(|key: &libp2p::identity::Keypair| {
+            let mut ws = libp2p::websocket::Config::new(OsResolve::new());
+            ws.set_tls_config(tls)
+                .set_max_data_size(websocket::MAX_MESSAGE_SIZE);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                ws.upgrade(upgrade::Version::V1Lazy)
+                    .authenticate(noise::Config::new(key)?)
+                    .multiplex(yamux::Config::default()),
+            )
+        })?
         .with_behaviour(|key: &libp2p::identity::Keypair| {
             let peer_id = key.public().to_peer_id();
 
@@ -439,7 +522,7 @@ pub fn build_swarm(
             // graylisted rather than merely ignored one message at a time.
             gossipsub
                 .with_peer_score(
-                    peer_score_params(),
+                    peer_score_params(config.ip_colocation_scoring),
                     gossipsub::PeerScoreThresholds::default(),
                 )
                 .map_err(std::io::Error::other)?;
@@ -464,10 +547,10 @@ pub fn build_swarm(
             };
 
             // Identify
-            let identify = identify::Behaviour::new(identify::Config::new(
-                identify_protocol.clone(),
-                key.public(),
-            ));
+            let identify = identify::Behaviour::new(
+                identify::Config::new(identify_protocol.clone(), key.public())
+                    .with_hide_listen_addrs(config.hide_listen_addrs),
+            );
 
             // Anti-entropy sync (request_response over CBOR). Both sides
             // are full participants — every node can serve a sync
@@ -487,22 +570,26 @@ pub fn build_swarm(
                         .map_err(|e| std::io::Error::other(format!("invalid protocol: {e}")))?,
                     request_response::ProtocolSupport::Full,
                 )],
-                request_response::Config::default(),
+                request_config(SYNC_MAX_STREAMS).with_request_timeout(SYNC_REQUEST_TIMEOUT),
             );
 
             // H-12: admission handshake (request_response over CBOR).
             // Both sides advertise the protocol so either party can
             // initiate; `dds-node` drives the exchange on
             // `ConnectionEstablished`.
-            let admission =
-                request_response::cbor::Behaviour::<AdmissionRequest, AdmissionResponse>::new(
-                    [(
-                        StreamProtocol::try_from_owned(admission_protocol.clone())
-                            .map_err(|e| std::io::Error::other(format!("invalid protocol: {e}")))?,
-                        request_response::ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default(),
-                );
+            let admission = request_response::Behaviour::with_codec(
+                BoundedCborCodec::<AdmissionRequest, AdmissionResponse>::new(
+                    ADMISSION_REQUEST_SIZE_MAXIMUM,
+                    ADMISSION_RESPONSE_SIZE_MAXIMUM,
+                ),
+                [(
+                    StreamProtocol::try_from_owned(admission_protocol.clone())
+                        .map_err(|e| std::io::Error::other(format!("invalid protocol: {e}")))?,
+                    request_response::ProtocolSupport::Full,
+                )],
+                request_config(ADMISSION_MAX_STREAMS)
+                    .with_request_timeout(ADMISSION_REQUEST_TIMEOUT),
+            );
 
             // **Z-1 Phase B.5** — epoch-key request/response. Both
             // sides advertise the protocol so either the publisher
@@ -512,15 +599,18 @@ pub fn build_swarm(
             // path; the wire format is CBOR via the built-in codec
             // and routes the opaque `EpochKeyRelease` blobs from
             // `pq_envelope`.
-            let epoch_keys =
-                request_response::cbor::Behaviour::<EpochKeyRequest, EpochKeyResponse>::new(
-                    [(
-                        StreamProtocol::try_from_owned(epoch_keys_protocol.clone())
-                            .map_err(|e| std::io::Error::other(format!("invalid protocol: {e}")))?,
-                        request_response::ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default(),
-                );
+            let epoch_keys = request_response::Behaviour::with_codec(
+                BoundedCborCodec::<EpochKeyRequest, EpochKeyResponse>::new(
+                    EPOCH_KEYS_SIZE_MAXIMUM,
+                    EPOCH_KEYS_SIZE_MAXIMUM,
+                ),
+                [(
+                    StreamProtocol::try_from_owned(epoch_keys_protocol.clone())
+                        .map_err(|e| std::io::Error::other(format!("invalid protocol: {e}")))?,
+                    request_response::ProtocolSupport::Full,
+                )],
+                request_config(EPOCH_KEYS_MAX_STREAMS),
+            );
 
             // **M-1** — swarm-layer connection admission caps.
             let limits = connection_limits::Behaviour::new(config.connection_caps.to_limits());
@@ -539,6 +629,7 @@ pub fn build_swarm(
         .with_swarm_config(|c: libp2p::swarm::Config| {
             c.with_idle_connection_timeout(config.idle_timeout)
         })
+        .with_connection_timeout(config.connection_timeout)
         .build();
 
     let peer_id = *swarm.local_peer_id();
@@ -567,6 +658,7 @@ mod tests {
             idle_timeout: Duration::from_secs(10),
             mdns_enabled: false,
             connection_caps: ConnectionCaps::default(),
+            ..SwarmConfig::default()
         };
         assert_eq!(cfg.kad_protocol(), "/dds/kad/1.0.0/abc123");
         assert_eq!(cfg.identify_protocol(), "/dds/id/1.0.0/abc123");
@@ -583,6 +675,7 @@ mod tests {
             idle_timeout: Duration::from_secs(10),
             mdns_enabled: false,
             connection_caps: ConnectionCaps::default(),
+            ..SwarmConfig::default()
         };
         let b = SwarmConfig {
             heartbeat_interval: Duration::from_secs(1),
@@ -590,6 +683,7 @@ mod tests {
             idle_timeout: Duration::from_secs(10),
             mdns_enabled: false,
             connection_caps: ConnectionCaps::default(),
+            ..SwarmConfig::default()
         };
         assert_ne!(a.kad_protocol(), b.kad_protocol());
         assert_ne!(a.identify_protocol(), b.identify_protocol());
@@ -608,6 +702,7 @@ mod tests {
             idle_timeout: Duration::from_secs(10),
             mdns_enabled: false,
             connection_caps: ConnectionCaps::default(),
+            ..SwarmConfig::default()
         };
         let (_swarm, peer_id) = build_swarm(cfg, kp).unwrap();
         assert_eq!(peer_id, expected_peer);
@@ -650,8 +745,9 @@ mod tests {
     /// honest peers.
     #[test]
     fn h1_peer_score_params_are_valid_and_exempt_loopback() {
-        let params = peer_score_params();
+        let params = peer_score_params(true);
         params.validate().expect("peer score params must validate");
+        assert!(params.ip_colocation_factor_weight < 0.0);
         gossipsub::PeerScoreThresholds::default()
             .validate()
             .expect("peer score thresholds must validate");
@@ -666,6 +762,15 @@ mod tests {
                 .ip_colocation_factor_whitelist
                 .contains(&IpAddr::V6(Ipv6Addr::LOCALHOST))
         );
+    }
+
+    /// Behind a tunnel or proxy all peers share one address, so the penalty
+    /// for sharing one must go.
+    #[test]
+    fn ip_colocation_penalty_can_be_turned_off() {
+        let params = peer_score_params(false);
+        params.validate().expect("peer score params must validate");
+        assert_eq!(params.ip_colocation_factor_weight, 0.0);
     }
 
     /// **Single-node review 2026-10-13** — the bounded codec must (a)
@@ -763,6 +868,7 @@ mod tests {
                 max_established_outgoing: 10,
                 max_established_per_peer: 4,
             },
+            ..SwarmConfig::default()
         };
         let (swarm, _peer) =
             build_swarm(cfg, libp2p::identity::Keypair::generate_ed25519()).unwrap();

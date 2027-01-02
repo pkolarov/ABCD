@@ -1,5 +1,82 @@
 # DDS Implementation Status
 
+## feat: Android app, and nodes that talk over HTTPS — 2027-01-02
+
+**Nodes over HTTPS.** A node can listen and dial with WebSocket, plain or on TLS, so that a
+firewall that allows only port 443 no longer stops it. Behind a tunnel or reverse proxy it listens
+with `/ws` on 127.0.0.1. Noise still runs inside, so the proxy cannot read what the nodes say. New, all optional,
+in `[network]`: `extra_listen_addrs`, `advertise_addrs`, `tls_cert_path`, `tls_key_path`,
+`tls_extra_ca_path` ([Admin Guide](docs/DDS-Admin-Guide.md#connecting-over-https)). A bundle that
+names a `wss` peer by name is version 7, which older versions refuse. A node that sets none of this
+listens as before.
+
+**Before a node is reachable from the internet.** A revoked or expired node could get fresh epoch
+keys; a peer that had not passed admission got the list of operation IDs and published gossip,
+could make the node allocate much, and could crowd out members. Fixed for every node; what a
+stranger can make a node hold is now bounded, and crowding out is fixed in part only: members met
+before get past the limits on established connections, not past the one on connections still being
+set up. The computers of a domain should run this version before one of them is published.
+
+Two side effects of the fixes were found and repaired. Many replication checks at once failed with
+"max sub-streams reached". And since a node gives its epoch key only to an admitted peer, a sync
+answer could overtake the key, so that the data came a minute late. A node now sends the key first
+and answers after it (or after 3 s), and asks again as soon as a missing key arrives.
+
+**Catching up in a large domain.** A sync answer was limited by the size of its records, but takes
+up to 3.7 times that on the wire. On an `enc-v3` domain a machine missing more than about 2.7 MB of
+records got an answer over the 10 MiB limit every time, and never synced (1.9.0 does this too). An
+answer is now limited by its size on the wire (4 MiB), the asker asks for the next one at once, and
+a node waits 30 s for it. The format is the same. An older node gets a page a minute from a newer
+one; it still sends the oversized answer itself, so the computers that others catch up from need
+this version. A page has to arrive within those 30 s, which takes a link of about 1 Mbit/s. While a
+node catches up it applies page after page, and its local API can then take seconds to answer.
+
+**Android app** ([platform/android](platform/android/README.md)). The phone is a member of the
+domain with its own node inside the app: join, register a security key (NFC or USB), approve,
+manage people and admins, users and policy, status, leave. It does not apply policies, store a
+Windows password or start a domain. It joins with a request file that `dds-node admit-device`
+answers, not with `provision.dds`, which holds the domain key. Before it signs, the command asks
+whether the phone shows the same peer ID, or takes the phone's ID from `--peer-id`.
+
+- **Checked.** On this Mac: the workspace tests, clippy, fmt and `cargo vet`. On an Android 16
+  emulator: the app from joining to leaving with node traffic over HTTPS only, through a local
+  stand-in for the tunnel (`platform/android/e2e/app-test.sh`), with virtual security keys. Nodes
+  of the previous source and of this one work together over TCP in both directions, through an
+  upgrade and a rollback. With 40 ms of delay added each way, data arrived within a second of
+  a join or a reconnect in every pairing that has a new node.
+- **Not checked.** A real phone, a real security key, the screen lock, Android 8, a real tunnel or
+  public certificate, mobile data, a restart, the background limits of Android over hours, the
+  Windows and Linux builds (CI has not run).
+- **Open.** The admission challenge signs whatever the other side sends (needs a protocol change).
+  Anyone who can connect gets the revocation list, with the reasons typed into it. The node cannot
+  stop a stranger from filling the slots for connections being set up, members included; the
+  tunnel or proxy has to limit connections per client, which does not stop a stranger with many
+  addresses. A phone takes a new address or certificate only by leaving the domain and joining
+  again. No HTTP `CONNECT` proxy.
+- **Open, found while testing the sync fix, all older than it.** A node serves at most 10,000 records,
+  and takes at most 5,000 self-attestations a day that it cannot tie to anyone, so a new machine
+  does not get all of a larger domain. Record IDs have no length limit: an admitted machine can use
+  long ones to grow every sync request past 8 MiB, which stops sync for the domain. A record over
+  about 32 KB is reported as not published although it is stored, and one over 64 KiB never leaves
+  the node.
+- **Before a release.** `libp2p-websocket`, `soketto` and `sha1` pass `cargo vet` only as new
+  exemptions; nobody has reviewed them. The APK has no signing key. VERSION is still 1.8.4: the
+  1.9.0 release commit is not merged, and the app tells people to update computers to a version
+  newer than 1.9.0.
+
+## test(android): dds-node joins a domain from an Android emulator — 2027-01-01
+
+First step of an Android port. `dds-node` and `dds` build for `aarch64-linux-android` without a
+change to the source. `platform/android/e2e/join-test.sh` runs the node on an emulator and joins it
+to a domain on the computer. CI now builds both for Android, next to `dds-ffi`, but does not run them.
+
+- **Checked.** Hybrid admission with an admission key, catch-up sync, gossip in both directions,
+  restart, and a removal that the phone hears of only after it is connected again.
+- **Until then the phone goes on saying "approved".** Nothing limits how old its knowledge may be.
+  An app has to decide that.
+- **Not checked.** The sandbox of an app, a real phone, mDNS, mobile data, the background limits of
+  Android, a key in the Android Keystore, and security keys.
+
 ## chore(release): v1.9.0 — 2027-01-01
 
 Everything since v1.8.4: the everyday administrator jobs, domain key protection, the three agent
@@ -17217,7 +17294,7 @@ Classical-only available for embedded/`no_std` targets.
 | Linux x86\_64 | ✅ Expected to build | Standard Rust target |
 | **Windows ARM64 (aarch64-pc-windows-msvc)** | ✅ **298 Rust + 56 .NET + 47 C++ tests pass** | **Win11 ARM64, MSVC 14.44 + LLVM 22.1.3, full workspace verified 2026-04-13 (post security merge)** |
 | Windows x86\_64 | ✅ Expected to build (cross) | CI cross-compile gate |
-| Android ARM64 (aarch64-linux-android) | 🔲 Untested | Needs cargo-ndk |
+| Android ARM64 (aarch64-linux-android) | ⚠ App runs on an emulator | The app joins, administers and leaves a domain on Android 16, 2027-01-02 ([platform/android](platform/android/README.md)). No real phone or security key yet |
 | iOS ARM64 (aarch64-apple-ios) | 🔲 Untested | Needs Xcode toolchain |
 | Embedded (thumbv7em-none-eabihf) | 🔲 Untested | `no_std` core only |
 

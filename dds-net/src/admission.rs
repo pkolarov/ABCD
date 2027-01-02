@@ -80,6 +80,13 @@ mod opt_bytes {
 /// hostile peer cannot wedge the handshake by oversending.
 pub const MAX_REVOCATIONS_PER_RESPONSE: usize = 1024;
 
+/// How many bytes the revocations of one `AdmissionResponse` may take on the
+/// wire, where a byte above 23 takes two. A revocation of a hybrid domain
+/// takes about 13 KB, so [`MAX_REVOCATIONS_PER_RESPONSE`] of them would not
+/// fit the 10 MiB a response may have: the sender stops at this many bytes
+/// and sends the newest first.
+pub const MAX_REVOCATION_BYTES_PER_RESPONSE: usize = 8 * 1024 * 1024;
+
 /// Asks the remote peer for its admission cert.
 ///
 /// **Phase A2** — gains an optional `challenge` field: 32 random bytes the

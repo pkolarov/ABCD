@@ -19,6 +19,8 @@ ciborium = { workspace = true }
 # Bounded sync codec (transport.rs): same encoder libp2p's stock `cbor`
 # request-response codec uses, so the wire stays byte-compatible.
 cbor4ii = { version = "0.3", features = ["serde1", "use_std"] }
+# Reading the PEM files of WebSocket TLS (websocket.rs).
+rustls-pki-types = { version = "1", features = ["std"] }
 
 [dev-dependencies]
 rand = { workspace = true }

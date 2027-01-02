@@ -495,8 +495,8 @@ fn seal_payload(path: &Path, inner: &[u8]) -> Result<(Vec<u8>, bool), EpochKeySt
     use rand::RngCore;
     use rand::rngs::OsRng;
 
-    let passphrase = std::env::var(crate::identity_store::PASSPHRASE_ENV).map(Zeroizing::new);
-    let will_be_plaintext = !matches!(&passphrase, Ok(p) if !p.is_empty());
+    let passphrase = crate::identity_store::node_passphrase();
+    let will_be_plaintext = passphrase.is_none();
 
     if will_be_plaintext && crate::identity_store::require_encrypted_keys() {
         return Err(EpochKeyStoreError::Crypto(format!(
@@ -530,7 +530,7 @@ fn seal_payload(path: &Path, inner: &[u8]) -> Result<(Vec<u8>, bool), EpochKeySt
         );
     }
 
-    let Ok(pass) = passphrase else {
+    let Some(pass) = passphrase else {
         tracing::info!(
             "epoch-key store written unencrypted at {} ({} unset). Set a passphrase — and \
              {} — to encrypt the hybrid-KEM secret at rest.",
@@ -540,9 +540,6 @@ fn seal_payload(path: &Path, inner: &[u8]) -> Result<(Vec<u8>, bool), EpochKeySt
         );
         return Ok((inner.to_vec(), false));
     };
-    if pass.is_empty() {
-        return Ok((inner.to_vec(), false));
-    }
 
     let (m_cost_kib, t_cost, p_cost) = crate::identity_store::SHARED_KDF_PARAMS;
     let mut salt = [0u8; 16];
@@ -778,7 +775,7 @@ fn save(path: &Path, store: &EpochKeyStore) -> Result<(), EpochKeyStoreError> {
 }
 
 fn load(path: &Path) -> Result<EpochKeyStore, EpochKeyStoreError> {
-    let pass = crate::identity_store::passphrase_from_env().map(Zeroizing::new);
+    let pass = crate::identity_store::node_passphrase();
     load_with(path, pass.as_deref().map(String::as_str))
 }
 

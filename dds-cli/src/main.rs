@@ -2303,6 +2303,23 @@ async fn handle_debug(action: DebugAction, node: &Node) {
                     }
                     println!("\n[network]");
                     println!("  listen_addr: {}", cfg.network.listen_addr);
+                    for (name, list) in [
+                        ("extra_listen_addrs", &cfg.network.extra_listen_addrs),
+                        ("advertise_addrs", &cfg.network.advertise_addrs),
+                    ] {
+                        if !list.is_empty() {
+                            println!("  {name}: {}", list.join(", "));
+                        }
+                    }
+                    for (name, path) in [
+                        ("tls_cert_path", &cfg.network.tls_cert_path),
+                        ("tls_key_path", &cfg.network.tls_key_path),
+                        ("tls_extra_ca_path", &cfg.network.tls_extra_ca_path),
+                    ] {
+                        if let Some(path) = path {
+                            println!("  {name}: {}", path.display());
+                        }
+                    }
                     println!("  api_addr: {}", cfg.network.api_addr);
                     println!("  mdns_enabled: {}", cfg.network.mdns_enabled);
                     println!(

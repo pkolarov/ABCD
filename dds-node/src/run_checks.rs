@@ -13,7 +13,7 @@ use dds_domain::{AdmissionCert, Domain, DomainId};
 use dds_store::RedbBackend;
 use dds_store::traits::{OperationStore, RevocationStore, StoreResult, TokenStore};
 
-use crate::config::{NodeConfig, io_reason};
+use crate::config::{NetworkConfig, NodeConfig, io_reason};
 use crate::domain_store::{self, utc_date};
 use crate::provision::RENEW_COMMAND;
 use crate::{admission_revocation_store, identity_store};
@@ -177,10 +177,88 @@ pub fn expiry_warning(expires_at: Option<u64>, now: u64) -> Option<String> {
     ))
 }
 
+/// `/wss` (or `/tls/ws`) listeners end TLS in the node, which needs a
+/// certificate of its own.
+pub fn listen_tls(
+    setting: &str,
+    addr: &libp2p::Multiaddr,
+    network: &NetworkConfig,
+) -> Result<(), String> {
+    use libp2p::multiaddr::Protocol;
+    let tls = addr
+        .iter()
+        .any(|p| matches!(p, Protocol::Wss(_) | Protocol::Tls));
+    if tls && (network.tls_cert_path.is_none() || network.tls_key_path.is_none()) {
+        return Err(format!(
+            "{setting} \"{addr}\" needs tls_cert_path and tls_key_path. \
+             Behind an HTTPS tunnel or proxy, listen with /ws instead."
+        ));
+    }
+    Ok(())
+}
+
+/// An address with a name (`/dns4/...`) and no WebSocket in it. Names are
+/// looked up only below WebSocket, so the node cannot use such an address.
+pub fn name_without_websocket(address: &str) -> bool {
+    use libp2p::multiaddr::Protocol;
+    address.parse::<libp2p::Multiaddr>().is_ok_and(|addr| {
+        let mut name = false;
+        let mut websocket = false;
+        for part in addr.iter() {
+            match part {
+                Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) | Protocol::Dnsaddr(_) => {
+                    name = true
+                }
+                Protocol::Ws(_) | Protocol::Wss(_) => websocket = true,
+                _ => {}
+            }
+        }
+        name && !websocket
+    })
+}
+
+/// [`peer_port`] for every listen address. Also refuses two of them on one
+/// port, which the system would not report either.
+pub fn peer_ports(network: &NetworkConfig, config_path: &Path) -> Result<(), String> {
+    let mut taken: Vec<(SocketAddr, &str)> = Vec::new();
+    for (setting, address) in network.listen_addrs() {
+        peer_port_of(setting, address, config_path)?;
+        let Ok(addr) = address.parse::<libp2p::Multiaddr>() else {
+            continue;
+        };
+        listen_tls(setting, &addr, network)
+            .map_err(|e| format!("{e} The settings are in {}.", config_path.display()))?;
+        let Some(socket) = tcp_socket(&addr) else {
+            continue;
+        };
+        let same = |other: &SocketAddr| {
+            other.port() == socket.port()
+                && other.is_ipv4() == socket.is_ipv4()
+                && (other.ip() == socket.ip()
+                    || other.ip().is_unspecified()
+                    || socket.ip().is_unspecified())
+        };
+        if let Some((_, first)) = taken.iter().find(|(other, _)| same(other)) {
+            return Err(format!(
+                "Two listen addresses use port {}: {first} and {address}. \
+                 Give each its own port, in {}.",
+                socket.port(),
+                config_path.display()
+            ));
+        }
+        taken.push((socket, address));
+    }
+    Ok(())
+}
+
 /// Refuse a peer port that is already taken. The network library shares
 /// ports, so a second node would start without any error and the two would
 /// steal each other's connections.
 pub fn peer_port(listen_addr: &str, config_path: &Path) -> Result<(), String> {
+    peer_port_of("listen_addr", listen_addr, config_path)
+}
+
+fn peer_port_of(setting: &str, listen_addr: &str, config_path: &Path) -> Result<(), String> {
     let addr: libp2p::Multiaddr = listen_addr.parse().map_err(|_| {
         let example = match listen_addr.parse::<SocketAddr>() {
             Ok(SocketAddr::V4(a)) => format!("/ip4/{}/tcp/{}", a.ip(), a.port()),
@@ -188,7 +266,7 @@ pub fn peer_port(listen_addr: &str, config_path: &Path) -> Result<(), String> {
             Err(_) => "/ip4/0.0.0.0/tcp/4001".into(),
         };
         format!(
-            "listen_addr \"{listen_addr}\" is not valid. Use {example}. \
+            "{setting} \"{listen_addr}\" is not valid. Use {example}. \
              The setting is in {}.",
             config_path.display()
         )
@@ -199,7 +277,7 @@ pub fn peer_port(listen_addr: &str, config_path: &Path) -> Result<(), String> {
     match std::net::TcpListener::bind(socket) {
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Err(format!(
             "Port {} is already in use, probably by another dds-node. \
-             Stop it, or change listen_addr in {}.",
+             Stop it, or change {setting} in {}.",
             socket.port(),
             config_path.display()
         )),
@@ -402,6 +480,48 @@ mod tests {
         // Nothing to test: the system picks the port, or it is not TCP.
         assert_eq!(peer_port("/ip4/127.0.0.1/tcp/0", config), Ok(()));
         assert_eq!(peer_port("/ip4/127.0.0.1/udp/4001/quic-v1", config), Ok(()));
+    }
+
+    #[test]
+    fn every_listen_address_is_checked() {
+        let config = Path::new("/x/dds.toml");
+        let mut network = NetworkConfig {
+            listen_addr: "/ip4/127.0.0.1/tcp/0".into(),
+            extra_listen_addrs: vec!["/ip4/127.0.0.1/tcp/0/ws".into()],
+            ..NetworkConfig::default()
+        };
+        assert_eq!(peer_ports(&network, config), Ok(()));
+
+        network.extra_listen_addrs = vec!["127.0.0.1:8443".into()];
+        assert_eq!(
+            peer_ports(&network, config).unwrap_err(),
+            "extra_listen_addrs \"127.0.0.1:8443\" is not valid. Use /ip4/127.0.0.1/tcp/8443. \
+             The setting is in /x/dds.toml."
+        );
+
+        network.extra_listen_addrs = vec!["/ip4/0.0.0.0/tcp/0/wss".into()];
+        assert_eq!(
+            peer_ports(&network, config).unwrap_err(),
+            "extra_listen_addrs \"/ip4/0.0.0.0/tcp/0/wss\" needs tls_cert_path and \
+             tls_key_path. Behind an HTTPS tunnel or proxy, listen with /ws instead. \
+             The settings are in /x/dds.toml."
+        );
+        network.tls_cert_path = Some("/x/cert.pem".into());
+        network.tls_key_path = Some("/x/key.pem".into());
+        assert_eq!(peer_ports(&network, config), Ok(()));
+
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        network.listen_addr = format!("/ip4/0.0.0.0/tcp/{port}");
+        network.extra_listen_addrs = vec![format!("/ip4/127.0.0.1/tcp/{port}/ws")];
+        assert_eq!(
+            peer_ports(&network, config).unwrap_err(),
+            format!(
+                "Two listen addresses use port {port}: /ip4/0.0.0.0/tcp/{port} and \
+                 /ip4/127.0.0.1/tcp/{port}/ws. Give each its own port, in /x/dds.toml."
+            )
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! - **mDNS** — Zero-config local network discovery (LAN)
 //! - **Kademlia DHT** — Internet-scale peer routing via bootstrap nodes
 
+use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::{Multiaddr, PeerId, Swarm};
 
 use crate::transport::DdsBehaviour;
@@ -29,7 +30,17 @@ pub fn bootstrap_kademlia(swarm: &mut Swarm<DdsBehaviour>) -> Result<libp2p::kad
         .map_err(|e| format!("Kademlia bootstrap failed: {e}"))
 }
 
-/// Add a peer discovered via mDNS to gossipsub.
+/// Connect to a peer discovered via mDNS. It is added to gossipsub with
+/// [`add_mdns_peer`] only once it is admitted: gossipsub publishes to an
+/// explicit peer whatever its score.
+pub fn dial_mdns_peer(swarm: &mut Swarm<DdsBehaviour>, peer_id: PeerId) {
+    // An error means there is nothing to do: it is connected or being dialed.
+    if let Err(e) = swarm.dial(DialOpts::peer_id(peer_id).build()) {
+        tracing::debug!(%peer_id, "mDNS: not dialing: {e}");
+    }
+}
+
+/// Add an admitted peer that was discovered via mDNS to gossipsub.
 pub fn add_mdns_peer(swarm: &mut Swarm<DdsBehaviour>, peer_id: PeerId) {
     swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
     tracing::info!(%peer_id, "mDNS: added peer to gossipsub");
@@ -46,7 +57,8 @@ pub fn remove_mdns_peer(swarm: &mut Swarm<DdsBehaviour>, peer_id: PeerId) {
 
 /// Parse a multiaddr string containing an embedded peer ID.
 ///
-/// Expected format: `/ip4/10.0.1.1/tcp/4001/p2p/<peer-id>`
+/// Expected format: `/ip4/10.0.1.1/tcp/4001/p2p/<peer-id>`, or over HTTPS
+/// `/dns4/dds.example.com/tcp/443/wss/p2p/<peer-id>`.
 pub fn parse_peer_multiaddr(addr_str: &str) -> Result<(PeerId, Multiaddr), String> {
     let addr: Multiaddr = addr_str
         .parse()

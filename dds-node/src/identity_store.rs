@@ -3,7 +3,8 @@
 //! The node Ed25519 signing key is stored on disk encrypted with
 //! ChaCha20-Poly1305 using a key derived from a passphrase via Argon2id.
 //! The passphrase is read from the `DDS_NODE_PASSPHRASE` environment
-//! variable. If the env var is unset, the key is stored unencrypted with
+//! variable, unless the program that holds the node inside itself handed one
+//! over with [`set_passphrase`]. Without one, the key is stored unencrypted with
 //! a clearly-labelled "plain" version byte (suitable for development on a
 //! trusted host but logged as a warning).
 //!
@@ -29,6 +30,7 @@
 //! (lazy rewrap) so the migration is invisible to operators.
 
 use std::path::Path;
+use std::sync::{PoisonError, RwLock};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -53,10 +55,28 @@ pub const ALLOW_PLAINTEXT_DOWNGRADE_ENV: &str = "DDS_NODE_ALLOW_PLAINTEXT_DOWNGR
 /// passphrase from a damaged file, so the text names both.
 pub(crate) const WRONG_PASSPHRASE: &str = "wrong passphrase, or the file is damaged";
 
-/// The node passphrase from the environment. An empty value counts as "not
-/// set": the bootstrap scripts export it empty on purpose.
-pub(crate) fn passphrase_from_env() -> Option<String> {
-    std::env::var(PASSPHRASE_ENV).ok().filter(|p| !p.is_empty())
+/// The passphrase handed over with [`set_passphrase`].
+static GIVEN_PASSPHRASE: RwLock<Option<Zeroizing<String>>> = RwLock::new(None);
+
+/// Use `passphrase` for the key files of this process from now on, in place
+/// of the environment variable, or `None` to go back to the variable. For a
+/// program that runs the node inside itself (see [`crate::embed`]): setting
+/// an environment variable is not safe while other threads run.
+pub fn set_passphrase(passphrase: Option<Zeroizing<String>>) {
+    *GIVEN_PASSPHRASE
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = passphrase;
+}
+
+/// The node passphrase. An empty value counts as "not set": the bootstrap
+/// scripts export it empty on purpose.
+pub(crate) fn node_passphrase() -> Option<Zeroizing<String>> {
+    GIVEN_PASSPHRASE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .or_else(|| std::env::var(PASSPHRASE_ENV).ok().map(Zeroizing::new))
+        .filter(|p| !p.is_empty())
 }
 
 /// The sentence for a node key file that could not be opened. `e` is the
@@ -214,8 +234,8 @@ pub fn save(path: &Path, ident: &Identity) -> Result<(), IdentityStoreError> {
     // passphrase env var (or remove/corrupt the passphrase source)
     // and wait for the next save — without this gate, the key on
     // disk would silently roll back to plaintext.
-    let passphrase = std::env::var(PASSPHRASE_ENV).map(Zeroizing::new);
-    let will_be_plaintext = !matches!(&passphrase, Ok(p) if !p.is_empty());
+    let passphrase = node_passphrase();
+    let will_be_plaintext = passphrase.is_none();
     if will_be_plaintext && require_encrypted_keys() {
         return Err(IdentityStoreError::Crypto(format!(
             "refusing to write plaintext node identity at {} — \
@@ -248,7 +268,7 @@ pub fn save(path: &Path, ident: &Identity) -> Result<(), IdentityStoreError> {
     // H-9 (security review): wrap the passphrase in `Zeroizing` so it
     // is wiped on drop even on the early-error paths that follow.
     let map = match passphrase {
-        Ok(pass) if !pass.is_empty() => {
+        Some(pass) => {
             // M-10: write v=3 with parameters embedded in the blob so
             // future parameter bumps do not need yet another schema
             // version. Loads of legacy v=2 blobs are rewrapped to v=3
@@ -439,11 +459,11 @@ pub fn load(path: &Path) -> Result<Identity, IdentityStoreError> {
         }
         Some(v) if v == VERSION_ENCRYPTED as i64 || v == VERSION_ENCRYPTED_V3 as i64 => {
             // H-9: passphrase wiped on drop.
-            let pass = Zeroizing::new(passphrase_from_env().ok_or_else(|| {
+            let pass = node_passphrase().ok_or_else(|| {
                 IdentityStoreError::Crypto(format!(
                     "it is encrypted, but {PASSPHRASE_ENV} is not set"
                 ))
-            })?);
+            })?;
             let salt = salt.ok_or_else(|| IdentityStoreError::Format("missing salt".into()))?;
             let nonce = nonce.ok_or_else(|| IdentityStoreError::Format("missing nonce".into()))?;
             // v=2 uses legacy params; v=3 uses the params baked into

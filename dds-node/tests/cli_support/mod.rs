@@ -142,16 +142,24 @@ impl Lab {
     /// A joined but not started node: `<name>/node` and `<name>/dds.toml`.
     /// It listens on free ports of this machine only, without mDNS.
     pub fn node(&self, name: &str, bundle: &Path) -> Node {
+        self.node_with(name, bundle, &[])
+    }
+
+    /// Like [`Lab::node`], with `env` set while it joins.
+    pub fn node_with(&self, name: &str, bundle: &Path, env: &[(&str, &str)]) -> Node {
         let node = Node {
             dir: self.path(name),
         };
-        run(&[
-            "provision",
-            s(bundle),
-            "--no-start",
-            "--data-dir",
-            s(&node.data()),
-        ])
+        run_env(
+            &[
+                "provision",
+                s(bundle),
+                "--no-start",
+                "--data-dir",
+                s(&node.data()),
+            ],
+            env,
+        )
         .ok();
         node.edit_config(|c| {
             c.lines()
@@ -248,6 +256,11 @@ impl Running {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// The process ID of the node.
+    pub fn id(&self) -> u32 {
+        self.child.as_ref().unwrap().id()
     }
 
     /// Stop the node and return what it said.

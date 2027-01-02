@@ -10,18 +10,25 @@ use dds_core::crdt::causal_dag::{CausalDag, Operation};
 use dds_core::identity::Identity;
 use dds_core::token::{TOKEN_WIRE_V1, Token, TokenKind};
 use dds_core::trust::TrustGraph;
-use dds_net::admission::{AdmissionRequest, AdmissionResponse, MAX_REVOCATIONS_PER_RESPONSE};
+use dds_net::admission::{
+    AdmissionRequest, AdmissionResponse, MAX_REVOCATION_BYTES_PER_RESPONSE,
+    MAX_REVOCATIONS_PER_RESPONSE,
+};
 use dds_net::gossip::{DdsTopic, DdsTopicSet, GossipMessage};
 use dds_net::pq_envelope::{
     EPOCH_KEY_RELEASE_AEAD_CT_LEN, EPOCH_KEY_RELEASE_ED25519_SIG_LEN, EPOCH_KEY_RELEASE_KEM_CT_LEN,
     EpochKeyRelease, EpochKeyRequest, EpochKeyResponse, GossipEnvelopeV3, SyncEnvelopeV3,
 };
 use dds_net::sync::{SyncPayload, SyncRequest, SyncResponse, apply_sync_payloads_with_graph};
-use dds_net::transport::{DdsBehaviour, DdsBehaviourEvent, SwarmConfig};
+use dds_net::transport::{
+    CONNECTION_TIMEOUT, DdsBehaviour, DdsBehaviourEvent, SYNC_RESPONSE_SIZE_MAXIMUM, SwarmConfig,
+    WEBSOCKET_CONNECTION_TIMEOUT, WEBSOCKET_MAX_PENDING_INCOMING,
+};
 use dds_store::RedbBackend;
 use dds_store::traits::*;
 use futures::StreamExt;
-use libp2p::request_response::{Event as RrEvent, Message as RrMessage};
+use libp2p::request_response::{Event as RrEvent, Message as RrMessage, ResponseChannel};
+use libp2p::swarm::DialError;
 use libp2p::{Multiaddr, PeerId, Swarm};
 use tracing::{debug, error, info, warn};
 
@@ -29,6 +36,7 @@ use dds_domain::{DomainId, domain::from_hex};
 
 use crate::admission_revocation_store::{self, AdmissionRevocationStore};
 use crate::config::NodeConfig;
+use crate::connection_log::{self, Problem, ProblemLog};
 use crate::epoch_key_store::{EpochKeyStore, InstallOutcome, is_release_within_replay_window};
 use crate::identity_flood::{IdentityLedger, Limits, Refusal};
 use crate::peer_cert_store::{self, PeerCertStore};
@@ -41,6 +49,37 @@ const ANTI_ENTROPY_INTERVAL: Duration = Duration::from_secs(60);
 /// Minimum gap between two outbound sync requests to the same peer.
 /// Throttles the on-connect storm when libp2p reconnects flap.
 const SYNC_PER_PEER_COOLDOWN: Duration = Duration::from_secs(15);
+
+/// The longest a sync answer waits for the asker to take our epoch key. Below
+/// the 10 s the asker waits for the answer.
+const SYNC_KEY_WAIT: Duration = Duration::from_secs(3);
+
+/// The most answers that wait for one peer. The next ones go at once. A waiting
+/// answer keeps one of the [`dds_net::transport::SYNC_MAX_STREAMS`] of a
+/// connection busy, which our own requests to the peer share.
+const SYNC_HELD_PER_PEER: usize = 2;
+
+/// A sync answer that waits for the asker to have the key it is under. The
+/// answer is kept, not the request: a request lists every id the asker has and
+/// can take far more memory than an answer does.
+struct HeldSync {
+    peer: PeerId,
+    /// Our epoch the answer is encrypted under.
+    epoch: u64,
+    response: SyncResponse,
+    channel: ResponseChannel<SyncResponse>,
+    until: Instant,
+}
+
+/// Gossipsub application score of a peer that has not passed admission. The
+/// score weight is 10, so this counts as -100, below gossipsub's graylist
+/// threshold (-80): nothing is published, forwarded or gossiped to the peer,
+/// it does not join the mesh, and only its topic subscriptions are read.
+const UNADMITTED_APP_SCORE: f64 = -10.0;
+
+/// How long gossipsub waits before its first heartbeat, on top of the
+/// heartbeat interval (its `heartbeat_initial_delay` default).
+const GOSSIP_FIRST_HEARTBEAT_DELAY: Duration = Duration::from_secs(5);
 
 /// **Watchdog plan Step 6**: minimum gap between two admission-retry
 /// `AdmissionRequest`s to the same still-connected-but-unadmitted peer.
@@ -84,11 +123,14 @@ const ADMISSION_DENYLIST_MAX: usize = 4096;
 /// responder to clone the entire `sync_payloads` cache into one
 /// message. Pagination across requests handles the legitimate case.
 const SYNC_MAX_RESPONSE_ENTRIES: usize = 1_000;
-/// **H-11 (security review)**: hard cap on the serialized op + token
-/// bytes returned in a single `SyncResponse`. ~5 MB is large enough for
-/// healthy domains but small enough to bound the worst-case allocation
-/// in `build_sync_response` and the per-request CBOR work in the codec.
-const SYNC_MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
+/// **H-11 (security review)**: hard cap on the size of a single
+/// `SyncResponse`, counted as the bytes it takes on the wire
+/// ([`sync_wire_len`]). What does not fit follows in the next answer.
+///
+/// An asker refuses an answer over `SYNC_RESPONSE_SIZE_MAXIMUM`, and one
+/// that does not arrive within its request timeout: 10 s up to 1.9.0. This
+/// is well under both.
+const SYNC_MAX_WIRE_BYTES: usize = 4 * 1024 * 1024;
 /// **M-5 (security review)**: cap on `sync_payloads` cache size. The
 /// previous unbounded `BTreeMap` accumulated forever; combined with H-11
 /// it gave a hostile peer an unbounded amplification factor. Eviction
@@ -98,12 +140,66 @@ const SYNC_PAYLOAD_CACHE_CAP: usize = 10_000;
 
 /// **Single-node review 2026-10-13** — per-entry size bounds on an inbound
 /// sync payload. Gossip already caps a token at the gossipsub transmit
-/// size (64 KiB); the sync path only had the whole-response budget
-/// (`SYNC_MAX_RESPONSE_BYTES`), so one admitted peer could ship a single
+/// size (64 KiB); the sync path only had a whole-response budget
+/// (5 MiB at the time), so one admitted peer could ship a single
 /// 5 MiB token and have it persisted and re-served. The op is a fixed
 /// shape (`op-<jti>`, no deps, ≤ 64 data bytes) and never needs 4 KiB.
 const SYNC_MAX_TOKEN_BYTES: usize = 64 * 1024;
 const SYNC_MAX_OP_BYTES: usize = 4 * 1024;
+/// More than the envelope of any entry within those bounds: its two byte
+/// strings take at most two bytes a byte inside it.
+const SYNC_MAX_ENVELOPE_BYTES: usize = 2 * (SYNC_MAX_TOKEN_BYTES + SYNC_MAX_OP_BYTES) + 1024;
+
+/// Whether a peer keeps `payload`, or drops it for its size.
+fn sync_entry_fits(payload: &SyncPayload) -> bool {
+    payload.token_bytes.len() <= SYNC_MAX_TOKEN_BYTES && payload.op_bytes.len() <= SYNC_MAX_OP_BYTES
+}
+
+// An answer has room for any entry a peer accepts, even encrypted (about
+// four times its size on the wire), so every answer can carry something.
+const _: () = assert!(SYNC_MAX_WIRE_BYTES > 8 * (SYNC_MAX_TOKEN_BYTES + SYNC_MAX_OP_BYTES));
+const _: () = assert!((SYNC_MAX_WIRE_BYTES as u64) < SYNC_RESPONSE_SIZE_MAXIMUM);
+
+/// At most what `bytes` takes in a sync answer. CBOR writes a `Vec<u8>` as
+/// an array of numbers, one byte for 0–23 and two for the rest. An encrypted
+/// entry is written so twice: as the entry, and again as its envelope.
+fn sync_wire_len(bytes: &[u8]) -> usize {
+    5 + bytes.len() + bytes.iter().filter(|b| **b > 23).count()
+}
+
+/// The map and the two field names around a plaintext entry.
+const SYNC_ENTRY_WIRE_OVERHEAD: usize = 1 + 9 + 12;
+
+/// At most what a plaintext entry takes in a sync answer.
+fn sync_entry_wire_len(payload: &SyncPayload) -> usize {
+    SYNC_ENTRY_WIRE_OVERHEAD
+        + sync_wire_len(&payload.op_bytes)
+        + sync_wire_len(&payload.token_bytes)
+}
+
+/// Whether `resp` is as large as a partial answer of one of our nodes: all the
+/// entries an answer holds, or half its bytes. Only such an answer is followed
+/// by the next request at once, so that a peer that sends little cannot have
+/// us ask over and over. Bytes we would drop do not count.
+fn is_full_page(resp: &SyncResponse) -> bool {
+    // An encrypted answer is its envelopes; anything else in it is ignored.
+    let (entries, wire) = if resp.enc_payloads.is_empty() {
+        let kept = resp.payloads.iter().filter(|p| sync_entry_fits(p));
+        (resp.payloads.len(), kept.map(sync_entry_wire_len).sum())
+    } else {
+        let kept = (resp.enc_payloads.iter()).filter(|e| e.len() <= SYNC_MAX_ENVELOPE_BYTES);
+        let wire: usize = kept.map(|e| sync_wire_len(e)).sum();
+        (resp.enc_payloads.len(), wire)
+    };
+    entries >= SYNC_MAX_RESPONSE_ENTRIES || wire >= SYNC_MAX_WIRE_BYTES / 2
+}
+
+/// How many entries and how many pages one paging takes from a peer before it
+/// leaves the rest to the next round. No peer holds more than its cache does;
+/// the factor leaves room for what other peers delivered while it was on its
+/// way. The largest records, encrypted, go some fifteen to a page.
+const SYNC_PAGING_MAX_ENTRIES: usize = 4 * SYNC_PAYLOAD_CACHE_CAP;
+const SYNC_PAGING_MAX_PAGES: usize = 2_000;
 
 /// How the error of [`DdsNode::init`] starts when the store cannot be
 /// opened; `run_checks::start_error` turns it into a sentence.
@@ -128,12 +224,30 @@ struct RefusedOps {
 }
 
 impl RefusedOps {
-    fn insert(&mut self, op_id: String) {
-        if self.bytes + op_id.len() <= SYNC_REFUSED_IDS_MAX_BYTES && !self.ids.contains(&op_id) {
-            self.bytes += op_id.len();
-            self.ids.insert(op_id);
+    /// Returns whether `op_id` was added: not when it is there already, or
+    /// there is no room left.
+    fn insert(&mut self, op_id: String) -> bool {
+        if self.bytes + op_id.len() > SYNC_REFUSED_IDS_MAX_BYTES || self.ids.contains(&op_id) {
+            return false;
         }
+        self.bytes += op_id.len();
+        self.ids.insert(op_id)
     }
+}
+
+/// Where we are with a peer whose answer did not hold all it had for us.
+#[derive(Default)]
+struct SyncPaging {
+    /// Ops it sent that we did not take in. Requests name them as known while
+    /// the paging lasts, so that its answers move on: a record can be refused
+    /// only because the one it depends on comes later.
+    passed: RefusedOps,
+    /// Entries received since the paging began.
+    entries: usize,
+    /// Pages asked for.
+    pages: usize,
+    /// The unanswered request for the next page.
+    next: Option<libp2p::request_response::OutboundRequestId>,
 }
 
 /// **R1 (single-node review 2026-10-13)** — how long a gossip publisher
@@ -552,6 +666,10 @@ const PROBE_MAX_PEERS: usize = 3;
 /// console wizard feel hung.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// How many probed tokens one request to a peer may ask about, when it
+/// answers several probes. Keeps the answer within the sync response caps.
+const PROBE_MAX_JTIS_PER_REQUEST: usize = 256;
+
 /// The running DDS node state.
 ///
 /// `trust_graph` is shared (`Arc<RwLock<TrustGraph>>`) so the swarm event
@@ -590,6 +708,22 @@ pub struct DdsNode {
     sync_payloads: SyncPayloadCache,
     /// Per-peer "last outbound sync" timestamp for the cooldown throttle.
     sync_last_outbound: BTreeMap<PeerId, Instant>,
+    /// Peers admitted lately, and when to sync with each once more (see
+    /// `sync_catch_up_due`).
+    sync_catch_up: BTreeMap<PeerId, Instant>,
+    /// Peers whose sync answer we could not read for want of their epoch key
+    /// (see `sync_again_with_key`).
+    sync_wants_key: BTreeSet<PeerId>,
+    /// Peers we are taking a long answer from, page by page (see
+    /// `continue_sync`).
+    sync_paging: BTreeMap<PeerId, SyncPaging>,
+    /// Our epoch-key pushes not yet answered: to whom, and which epoch.
+    key_pushes: BTreeMap<libp2p::request_response::OutboundRequestId, (PeerId, u64)>,
+    /// The newest of our epochs each peer has answered a push of.
+    key_delivered: BTreeMap<PeerId, u64>,
+    /// Sync answers that wait for the asker to have our key (see
+    /// `answer_sync`).
+    held_syncs: Vec<HeldSync>,
     /// What each peer keeps offering and this build never accepts.
     sync_refused: BTreeMap<PeerId, RefusedOps>,
     /// Stored tokens that could not be read at the start; see
@@ -817,7 +951,12 @@ pub struct DdsNode {
     /// (probe sequence number, queried peer). Consulted by
     /// [`Self::handle_sync_event`]'s Response/OutboundFailure arms to
     /// divert probe traffic away from the normal anti-entropy apply path.
-    probe_pending: BTreeMap<libp2p::request_response::OutboundRequestId, (u64, PeerId)>,
+    probe_pending: BTreeMap<libp2p::request_response::OutboundRequestId, (Vec<u64>, PeerId)>,
+    /// Probes waiting until the probe request to a peer is answered. There
+    /// is one at a time per peer, which answers all that waited: a
+    /// connection has only a few sync streams
+    /// ([`dds_net::transport::SYNC_MAX_STREAMS`]).
+    probe_waiting: BTreeMap<PeerId, Vec<u64>>,
     /// In-flight probe aggregations, keyed by probe sequence number.
     probes: BTreeMap<u64, ProbeAgg>,
     /// Monotonic probe sequence counter.
@@ -828,6 +967,8 @@ pub struct DdsNode {
     /// strings on every tick. Empty when `config.network.bootstrap_peers`
     /// is empty (e.g. on the anchor itself or on mDNS-only members).
     bootstrap_addrs: Vec<(PeerId, Multiaddr)>,
+    /// Which connection and listener errors the log already has.
+    problem_log: ProblemLog,
     /// **Z-1 Phase B — EpochKeyRelease signing**: the Ed25519 signing key
     /// extracted from the libp2p keypair at [`Self::init`]. Used by
     /// [`mint_epoch_key_release_for_recipient`] to sign every minted
@@ -995,16 +1136,8 @@ impl DdsNode {
             });
 
         // Build swarm with the persistent libp2p identity.
-        let swarm_config = SwarmConfig {
-            heartbeat_interval: Duration::from_secs(config.network.heartbeat_secs),
-            domain_tag: domain_id.protocol_tag(),
-            idle_timeout: Duration::from_secs(config.network.idle_timeout_secs),
-            mdns_enabled: config.network.mdns_enabled,
-            // **M-1 (pre-prod review 2026-07-24)** — swarm-layer inbound
-            // connection ceilings; see `ConnectionLimitsConfig`.
-            connection_caps: config.network.connection_limits.into(),
-        };
-        let (swarm, peer_id) = dds_net::transport::build_swarm(swarm_config, keypair)?;
+        let (mut swarm, peer_id) =
+            dds_net::transport::build_swarm(swarm_config(&config, domain_id), keypair)?;
 
         // Verify the admission certificate before doing anything else.
         let admission_path = config.admission_path();
@@ -1075,7 +1208,7 @@ impl DdsNode {
         // version-mismatched file fails loud rather than silently
         // dropping cached pubkeys.
         let peer_certs_path = config.peer_certs_path();
-        let peer_certs = peer_cert_store::load_or_empty(&peer_certs_path).map_err(|e| {
+        let mut peer_certs = peer_cert_store::load_or_empty(&peer_certs_path).map_err(|e| {
             format!(
                 "failed to load peer cert cache from {}: {e}",
                 peer_certs_path.display()
@@ -1100,7 +1233,7 @@ impl DdsNode {
         let epoch_keys_path = config.epoch_keys_path();
         let mut rng = rand::rngs::OsRng;
         let was_first_start = !epoch_keys_path.exists();
-        let epoch_keys =
+        let mut epoch_keys =
             EpochKeyStore::load_or_create(&epoch_keys_path, &mut rng).map_err(|e| {
                 format!(
                     "failed to load epoch-key store from {}: {e}",
@@ -1130,6 +1263,54 @@ impl DdsNode {
                 "loaded epoch-key store"
             );
         }
+        // A peer revoked (`import-revocation` takes effect at this start) or
+        // expired since its cert was cached still holds our epoch key. Forget
+        // it, and change the key.
+        let removed: Vec<String> = peer_certs
+            .iter()
+            .filter(|(peer, cert)| {
+                admission_revocations.is_revoked(peer) || cert_expired(cert, now)
+            })
+            .map(|(peer, _)| peer.clone())
+            .chain(
+                admission_revocations
+                    .entries()
+                    .iter()
+                    .map(|r| r.body.peer_id.clone()),
+            )
+            .collect();
+        let mut forgotten = BTreeSet::new();
+        for peer in removed {
+            let had_cert = peer_certs.remove(&peer).is_some();
+            let had_key = epoch_keys.remove_peer(&peer).is_some();
+            if had_cert || had_key {
+                forgotten.insert(peer);
+            }
+        }
+        if !forgotten.is_empty() {
+            let epoch_id = epoch_keys.rotate_my_epoch(&mut rng);
+            if let Err(e) = peer_certs.save(&peer_certs_path) {
+                warn!(path = %peer_certs_path.display(), error = %e,
+                    "failed to persist peer cert cache without removed peers");
+            }
+            if let Err(e) = epoch_keys.save(&epoch_keys_path) {
+                warn!(path = %epoch_keys_path.display(), error = %e,
+                    "failed to persist epoch-key store after removing peers");
+            }
+            crate::telemetry::record_pq_rotation("revocation");
+            info!(
+                removed = forgotten.len(),
+                epoch_id, "forgot revoked or expired peers and rotated the epoch key"
+            );
+        }
+        // Members we have met keep a place when strangers fill the connection
+        // limits (see `verify_peer_admission`), also right after a start.
+        for (peer, _) in peer_certs.iter() {
+            if let Ok(peer) = peer.parse::<PeerId>() {
+                swarm.behaviour_mut().limits.bypass_peer_id(&peer);
+            }
+        }
+
         // Report initial epoch_id so the dds_pq_epoch_id gauge is
         // non-zero from the first Prometheus scrape after init.
         crate::telemetry::record_pq_epoch_id(epoch_keys.my_current_epoch().0);
@@ -1315,6 +1496,12 @@ impl DdsNode {
             config,
             sync_payloads: SyncPayloadCache::new(),
             sync_last_outbound: BTreeMap::new(),
+            sync_catch_up: BTreeMap::new(),
+            sync_wants_key: BTreeSet::new(),
+            sync_paging: BTreeMap::new(),
+            key_pushes: BTreeMap::new(),
+            key_delivered: BTreeMap::new(),
+            held_syncs: Vec::new(),
             sync_refused: BTreeMap::new(),
             unreadable_records: BTreeSet::new(),
             admission_retry_last_outbound: BTreeMap::new(),
@@ -1348,9 +1535,11 @@ impl DdsNode {
             probe_tx,
             probe_rx,
             probe_pending: BTreeMap::new(),
+            probe_waiting: BTreeMap::new(),
             probes: BTreeMap::new(),
             probe_seq: 0,
             bootstrap_addrs,
+            problem_log: ProblemLog::default(),
             p2p_signing_key,
             admission_key_provider,
             pending_challenges: BTreeMap::new(),
@@ -1407,9 +1596,19 @@ impl DdsNode {
 
     /// Start listening and subscribe to gossipsub topics.
     pub fn start(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        // Listen on configured address
-        let listen_addr: Multiaddr = self.config.network.listen_addr.parse()?;
-        self.swarm.listen_on(listen_addr)?;
+        // Listen on every configured address
+        for (setting, address) in self.config.network.listen_addrs() {
+            let parsed: Multiaddr = address
+                .parse()
+                .map_err(|e| format!("{setting} \"{address}\" is not a valid address: {e}"))?;
+            crate::run_checks::listen_tls(setting, &parsed, &self.config.network)?;
+            self.swarm.listen_on(parsed).map_err(|e| {
+                format!(
+                    "Cannot listen on {address} ({setting}): {}",
+                    connection_log::with_causes(&e)
+                )
+            })?;
+        }
 
         // Subscribe to org topics
         self.topics.subscribe_all(
@@ -1436,7 +1635,13 @@ impl DdsNode {
         }
 
         info!(
-            listen = %self.config.network.listen_addr,
+            listen = %self
+                .config
+                .network
+                .listen_addrs()
+                .map(|(_, a)| a)
+                .collect::<Vec<_>>()
+                .join(" "),
             "DDS node started"
         );
         Ok(())
@@ -1508,6 +1713,7 @@ impl DdsNode {
             // deadline arm doesn't borrow `self` inside the coroutine
             // (the swarm arm holds the mutable borrow).
             let probe_deadline = self.earliest_probe_deadline();
+            let key_deadline = self.held_syncs.iter().map(|sync| sync.until).min();
             tokio::select! {
                 event = self.swarm.select_next_some() => {
                     self.handle_swarm_event(event);
@@ -1621,6 +1827,19 @@ impl DdsNode {
                 } => {
                     self.expire_probes();
                 }
+                // A peer that has not answered our key push in time gets
+                // its sync answer anyway.
+                _ = async {
+                    match key_deadline {
+                        Some(deadline) => tokio::time::sleep_until(
+                            tokio::time::Instant::from_std(deadline)
+                        ).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let now = Instant::now();
+                    self.serve_held_syncs(|sync| sync.until <= now);
+                }
                 // **NET-REDIAL-1**: re-dial the bootstrap peers that are not
                 // connected. Fires every BOOTSTRAP_REDIAL_INTERVAL.
                 _ = bootstrap_redial.tick() => {
@@ -1630,6 +1849,8 @@ impl DdsNode {
                 // admission within the deadline.
                 _ = guard_tick.tick() => {
                     self.disconnect_stale_unadmitted_peers(Instant::now());
+                    self.drop_expired_peers(unix_now());
+                    self.sync_catch_up_due(Instant::now());
                 }
                 // **M-5** — demote admins whose promoting vouch lapsed.
                 _ = root_reconcile.tick() => {
@@ -1736,7 +1957,13 @@ impl DdsNode {
                         .behaviour_mut()
                         .kademlia
                         .add_address(&peer_id, addr);
-                    dds_net::discovery::add_mdns_peer(&mut self.swarm, peer_id);
+                    // An announcement proves nothing: gossip comes with
+                    // admission (`verify_peer_admission`).
+                    if self.admitted_peers.contains(&peer_id) {
+                        dds_net::discovery::add_mdns_peer(&mut self.swarm, peer_id);
+                    } else {
+                        dds_net::discovery::dial_mdns_peer(&mut self.swarm, peer_id);
+                    }
                 }
             }
             SwarmEvent::Behaviour(DdsBehaviourEvent::Mdns(libp2p::mdns::Event::Expired(peers))) => {
@@ -1758,8 +1985,29 @@ impl DdsNode {
             SwarmEvent::NewListenAddr { address, .. } => {
                 info!(%address, "listening on");
             }
-            SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+            SwarmEvent::ConnectionEstablished {
+                peer_id,
+                connection_id,
+                num_established,
+                ..
+            } => {
+                // A member passes `connection_limits` unchecked, also its
+                // limit per peer, so that one is applied here.
+                let per_peer = self
+                    .config
+                    .network
+                    .connection_limits
+                    .max_established_per_peer;
+                if num_established.get() > per_peer {
+                    debug!(%peer_id, per_peer, "closing a connection above the limit per peer");
+                    self.swarm.close_connection(connection_id);
+                    return;
+                }
                 info!(%peer_id, "connection established");
+                // Before anything can be published to this peer.
+                if !self.admitted_peers.contains(&peer_id) {
+                    self.withhold_gossip(&peer_id);
+                }
                 // FIX 1: if this peer is on the admission denylist and the
                 // cooldown has not yet expired, drop the connection at once
                 // without starting (another) doomed admission handshake —
@@ -1831,8 +2079,12 @@ impl DdsNode {
                 // Drop the cooldown so a fresh reconnect immediately
                 // re-syncs without waiting out the throttle.
                 self.sync_last_outbound.remove(&peer_id);
+                // A new connection syncs anew.
+                self.sync_wants_key.remove(&peer_id);
+                self.forget_key_delivery(&peer_id);
                 // Learned again within a round or two after a reconnect.
                 self.sync_refused.remove(&peer_id);
+                self.sync_paging.remove(&peer_id);
                 // Watchdog plan Step 6: same reasoning — a fresh
                 // reconnect should get an immediate admission retry
                 // rather than waiting out a cooldown left over from
@@ -1870,8 +2122,135 @@ impl DdsNode {
                 }
                 self.refresh_peer_count_gauges();
             }
+            SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                self.log_connect_error(peer_id, &error);
+            }
+            SwarmEvent::IncomingConnectionError {
+                send_back_addr,
+                error,
+                ..
+            } => {
+                // Anyone can cause these, so they are not warnings.
+                let reason = connection_log::with_causes(&error);
+                debug!(from = %send_back_addr, "incoming connection failed: {reason}");
+            }
+            SwarmEvent::ListenerError { listener_id, error } => {
+                let reason = connection_log::with_causes(&error);
+                if self
+                    .problem_log
+                    .report(Problem::Listener(listener_id), Instant::now())
+                {
+                    warn!("error on a listen address: {reason}");
+                } else {
+                    debug!("error on a listen address: {reason}");
+                }
+            }
+            SwarmEvent::ListenerClosed {
+                addresses,
+                reason: Err(e),
+                ..
+            } => {
+                warn!(?addresses, "no longer listening: {e}");
+            }
             _ => {}
         }
+    }
+
+    /// Say why a machine could not be reached, without filling the log.
+    fn log_connect_error(&mut self, peer_id: Option<PeerId>, error: &DialError) {
+        // Not a failure: there was nothing to do.
+        let nothing_to_do = matches!(
+            error,
+            DialError::DialPeerConditionFalse(_)
+                | DialError::Aborted
+                | DialError::NoAddresses
+                | DialError::LocalPeerId { .. }
+        );
+        // Another address of the machine may have worked.
+        let connected = peer_id.is_some_and(|p| self.swarm.is_connected(&p));
+        let reason = connection_log::dial_error(error);
+        let peer = peer_id.map_or_else(|| "unknown".to_string(), |p| p.to_string());
+        if !nothing_to_do
+            && !connected
+            && self
+                .problem_log
+                .report(Problem::Connect(peer_id), Instant::now())
+        {
+            warn!(%peer, "could not connect: {reason}");
+        } else {
+            debug!(%peer, "could not connect: {reason}");
+        }
+    }
+
+    /// Publish, forward and gossip nothing to `peer`, and read only its topic
+    /// subscriptions, until it is admitted. Admission sets the score back.
+    fn withhold_gossip(&mut self, peer: &PeerId) {
+        let gossipsub = &mut self.swarm.behaviour_mut().gossipsub;
+        // An explicit peer is published to whatever its score.
+        gossipsub.remove_explicit_peer(peer);
+        // `false` only for a peer gossipsub has no connection or record of.
+        let _ = gossipsub.set_application_score(peer, UNADMITTED_APP_SCORE);
+    }
+
+    /// Take back what admission gave a peer: gossip, epoch keys and its place
+    /// past the connection limits. Returns whether it was admitted.
+    fn end_admission(&mut self, peer: &PeerId) -> bool {
+        self.withhold_gossip(peer);
+        self.swarm.behaviour_mut().limits.remove_peer_id(peer);
+        self.sync_catch_up.remove(peer);
+        self.sync_wants_key.remove(peer);
+        self.sync_paging.remove(peer);
+        self.forget_key_delivery(peer);
+        self.admitted_peers.remove(peer)
+    }
+
+    /// Whether the certificate `peer` was last admitted with has expired.
+    fn peer_cert_expired(&self, peer: &PeerId, now_unix: u64) -> bool {
+        self.peer_certs
+            .get(&peer.to_string())
+            .is_some_and(|cert| cert_expired(cert, now_unix))
+    }
+
+    /// Disconnect the admitted peers whose certificate has expired since they
+    /// connected. Returns how many.
+    fn drop_expired_peers(&mut self, now_unix: u64) -> usize {
+        let expired: Vec<PeerId> = self
+            .admitted_peers
+            .iter()
+            .filter(|peer| self.peer_cert_expired(peer, now_unix))
+            .copied()
+            .collect();
+        for peer in &expired {
+            self.end_admission(peer);
+            let _ = self.swarm.disconnect_peer_id(*peer);
+            warn!(%peer, "admission cert of a connected peer expired — disconnecting");
+        }
+        if !expired.is_empty() {
+            // It holds our current epoch key.
+            self.schedule_rotation();
+            self.refresh_peer_count_gauges();
+        }
+        expired.len()
+    }
+
+    /// Test hook: run the expiry sweep as of `now_unix`.
+    #[doc(hidden)]
+    pub fn drop_expired_peers_for_tests(&mut self, now_unix: u64) -> usize {
+        self.drop_expired_peers(now_unix)
+    }
+
+    /// Rotate the epoch key soon, at a random moment so that the machines of
+    /// a domain do not all do it at once. One pending rotation is enough.
+    fn schedule_rotation(&mut self) {
+        if self.pending_revocation_rotation.is_some() {
+            return;
+        }
+        let jitter_secs = rand::Rng::gen_range(
+            &mut rand::rngs::OsRng,
+            0u64..REVOCATION_ROTATION_JITTER_SECS,
+        );
+        debug!(jitter_secs, "scheduling a jittered epoch rotation");
+        self.pending_revocation_rotation = Some(Instant::now() + Duration::from_secs(jitter_secs));
     }
 
     /// Send an `AdmissionRequest` to a peer we just connected to
@@ -2100,6 +2479,7 @@ impl DdsNode {
     }
 
     fn deny_and_disconnect(&mut self, peer_id: PeerId, now: Instant) {
+        self.swarm.behaviour_mut().limits.remove_peer_id(&peer_id);
         let _ = self.swarm.disconnect_peer_id(peer_id);
         self.admission_denied_until
             .insert(peer_id, now + ADMISSION_DENY_COOLDOWN);
@@ -2217,17 +2597,25 @@ impl DdsNode {
 
     /// Encode up to [`MAX_REVOCATIONS_PER_RESPONSE`] entries from the
     /// local revocation store as opaque CBOR blobs for the H-12
-    /// piggy-back. The order is whatever the store yields (insertion
-    /// order today); deterministic ordering is not required because
-    /// the receiver merges by `(peer_id, signature)` independent of
-    /// position. A serialization failure on any single entry skips
-    /// just that entry — the rest still ship.
+    /// piggy-back, the newest first and no more than
+    /// [`MAX_REVOCATION_BYTES_PER_RESPONSE`] on the wire. The receiver
+    /// merges by `(peer_id, signature)` independent of position. A
+    /// serialization failure on any single entry skips just that entry —
+    /// the rest still ship.
     fn serialized_revocations_for_wire(&self) -> Vec<Vec<u8>> {
         let entries = self.admission_revocations.entries();
         let mut out = Vec::with_capacity(entries.len().min(MAX_REVOCATIONS_PER_RESPONSE));
-        for rev in entries.iter().take(MAX_REVOCATIONS_PER_RESPONSE) {
+        let mut wire_bytes = 0usize;
+        for rev in entries.iter().rev().take(MAX_REVOCATIONS_PER_RESPONSE) {
             match rev.to_cbor() {
-                Ok(b) => out.push(b),
+                Ok(b) => {
+                    // A list of bytes in CBOR: a byte above 23 takes two.
+                    wire_bytes += 5 + b.iter().map(|&x| 1 + usize::from(x > 23)).sum::<usize>();
+                    if wire_bytes > MAX_REVOCATION_BYTES_PER_RESPONSE {
+                        break;
+                    }
+                    out.push(b);
+                }
                 Err(e) => {
                     warn!(error = %e, peer_id = %rev.body.peer_id, "H-12: skipping revocation that failed to encode for piggy-back")
                 }
@@ -2246,12 +2634,19 @@ impl DdsNode {
     /// possibly empty) `epoch_key_releases` field.
     ///
     /// Skip conditions (all logged at debug):
+    /// - requester is not admitted on this connection (a revoked or expired
+    ///   node never is), or its cert has expired since;
     /// - requester has no cached cert (first-ever connection; they will
     ///   use `EpochKeyRequest` after the H-12 handshake completes);
     /// - cached cert has no `pq_kem_pubkey` (pre-Phase-B requester);
     /// - KEM pubkey fails the schema gate;
     /// - any inner mint / serialization step fails.
     fn epoch_key_releases_for_admission_response(&self, requester: &PeerId) -> Vec<Vec<u8>> {
+        if !self.admitted_peers.contains(requester) || self.peer_cert_expired(requester, unix_now())
+        {
+            debug!(peer = %requester, "H-12 piggy-back: requester is not admitted — empty releases");
+            return Vec::new();
+        }
         let requester_str = requester.to_string();
         let recipient_kem_pk = match self
             .peer_certs
@@ -2371,6 +2766,12 @@ impl DdsNode {
             None => None,
         };
 
+        // Its place past the connection limits comes back below, if it
+        // passes.
+        if !self.admitted_peers.contains(&peer_id) {
+            self.swarm.behaviour_mut().limits.remove_peer_id(&peer_id);
+        }
+
         // Process piggy-backed revocations first. We do this even if
         // the cert later fails to verify — the revocations carry
         // their own domain-signed authority and `add` rejects any
@@ -2464,6 +2865,20 @@ impl DdsNode {
 
                 info!(%peer_id, "H-12: peer admitted to domain");
                 self.admitted_peers.insert(peer_id);
+                // Gossip from now on, and a place when strangers fill the
+                // connection limits.
+                self.sync_catch_up.insert(
+                    peer_id,
+                    Instant::now()
+                        + Duration::from_secs(self.config.network.heartbeat_secs)
+                        + GOSSIP_FIRST_HEARTBEAT_DELAY,
+                );
+                let behaviour = self.swarm.behaviour_mut();
+                let _ = behaviour.gossipsub.set_application_score(&peer_id, 0.0);
+                behaviour.limits.bypass_peer_id(&peer_id);
+                if self.mdns_known_peers.contains_key(&peer_id) {
+                    behaviour.gossipsub.add_explicit_peer(&peer_id);
+                }
                 // FIX 1: admission succeeded — clear the retry counter and,
                 // crucially, any denylist entry. A late-but-valid response
                 // (e.g. the peer's cert was just repaired, or a slow reply
@@ -2490,6 +2905,7 @@ impl DdsNode {
                 // full receive pipeline (schema → recipient binding →
                 // replay-window → KEM decap → AEAD unwrap) so a
                 // malformed or misaddressed blob is rejected harmlessly.
+                let got_release = !epoch_key_releases_from_response.is_empty();
                 self.ingest_piggybacked_epoch_key_releases(
                     &peer_id,
                     epoch_key_releases_from_response,
@@ -2502,7 +2918,7 @@ impl DdsNode {
                 // push our current epoch-key release to them and pull
                 // theirs if we don't hold one — one round on the
                 // existing B.9 wire.
-                self.exchange_epoch_keys_after_admission(peer_id);
+                self.exchange_epoch_keys_after_admission(peer_id, got_release);
                 // Now that we've verified the peer belongs to our
                 // domain, kick off an opportunistic sync.
                 self.try_sync_with(peer_id);
@@ -2646,7 +3062,7 @@ impl DdsNode {
             // and close the connection; on reconnect `verify_peer_admission`
             // rejects it because `admission_revocations.is_revoked` now matches.
             if let Ok(pid) = revoked_peer.parse::<PeerId>() {
-                if self.admitted_peers.remove(&pid) {
+                if self.end_admission(&pid) {
                     let _ = self.swarm.disconnect_peer_id(pid);
                     warn!(%pid, "AUDIT #8: dropped live admission for revoked peer");
                 }
@@ -2707,18 +3123,7 @@ impl DdsNode {
         // path). Deduplicated: if a user-token revocation already
         // scheduled a rotation, the admission-cert revocation does not
         // reset the jitter window.
-        if self.pending_revocation_rotation.is_none() {
-            let jitter_secs = rand::Rng::gen_range(
-                &mut rand::rngs::OsRng,
-                0u64..REVOCATION_ROTATION_JITTER_SECS,
-            );
-            debug!(
-                jitter_secs,
-                "Phase B.9: scheduling jittered epoch rotation after admission-cert revocation"
-            );
-            self.pending_revocation_rotation =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(jitter_secs));
-        }
+        self.schedule_rotation();
     }
 
     /// **Z-1 Phase B.5 / §4.5 H-12 piggy-back ingest** — process
@@ -2788,6 +3193,7 @@ impl DdsNode {
         }
         if installed > 0 {
             debug!(%peer_id, installed, "H-12 piggy-back: installed epoch-key releases");
+            self.sync_again_with_key(*peer_id);
         }
     }
 
@@ -3998,6 +4404,13 @@ impl DdsNode {
         if ciborium::into_writer(op, &mut op_bytes).is_err() {
             return;
         }
+        if token_bytes.len() > SYNC_MAX_TOKEN_BYTES || op_bytes.len() > SYNC_MAX_OP_BYTES {
+            warn!(
+                op_id,
+                token_bytes = token_bytes.len(),
+                "record too large to reach other nodes by sync"
+            );
+        }
         // M-5: enforce a hard cap with FIFO eviction so the cache can't
         // grow unbounded under steady-state op traffic. Eviction is by
         // insertion age (see `SyncPayloadCache`), never by key order.
@@ -4127,7 +4540,8 @@ impl DdsNode {
             .unwrap_or(0);
         let mut dead: Vec<(String, bool)> = Vec::new();
         let mut pending: Vec<Operation> = Vec::with_capacity(ids.len());
-        let mut cache_pairs: Vec<(Operation, Vec<u8>)> = Vec::with_capacity(ids.len());
+        // With the time each token was issued, and its kind.
+        let mut cache_pairs: Vec<((u64, u8), Operation, Vec<u8>)> = Vec::with_capacity(ids.len());
         for id in &ids {
             let op = match self.store.get_operation(id) {
                 Ok(op) => op,
@@ -4139,7 +4553,7 @@ impl DdsNode {
             // Op IDs follow the "op-{jti}" convention; extract jti for
             // the token lookup.
             let jti = op.id.strip_prefix("op-").unwrap_or(&op.id);
-            let token_bytes = match self.store.get_token(jti) {
+            let (issued, token_bytes) = match self.store.get_token(jti) {
                 Ok(t) => {
                     // Third review round (2026-10-17): never seed what no
                     // peer can merge; retire it below instead.
@@ -4148,8 +4562,14 @@ impl DdsNode {
                         dead.push((jti.to_string(), expired));
                         continue;
                     }
+                    let kind = match t.payload.kind {
+                        TokenKind::Burn => 0,
+                        TokenKind::Attest => 1,
+                        TokenKind::Vouch => 2,
+                        TokenKind::Revoke => 3,
+                    };
                     match t.to_cbor() {
-                        Ok(b) => b,
+                        Ok(b) => ((t.payload.iat, kind), b),
                         Err(e) => {
                             warn!("seed_dag_from_store: token to_cbor for {id}: {e}");
                             continue;
@@ -4162,7 +4582,7 @@ impl DdsNode {
                     continue;
                 }
             };
-            cache_pairs.push((op.clone(), token_bytes));
+            cache_pairs.push((issued, op.clone(), token_bytes));
             pending.push(op);
         }
 
@@ -4195,7 +4615,20 @@ impl DdsNode {
         }
 
         // Rebuild the sync-payload cache from the loaded (op, token) pairs.
-        for (op, token_bytes) in cache_pairs {
+        // The store lists them by name; answers are served in cache order, and
+        // a peer takes a record more easily after those it depends on. Not when
+        // they do not all fit: the order then also says which are dropped, and
+        // that is left as it was.
+        if cache_pairs.len() <= SYNC_PAYLOAD_CACHE_CAP {
+            cache_pairs.sort_by_key(|(issued, ..)| *issued);
+        } else {
+            warn!(
+                records = cache_pairs.len(),
+                served = SYNC_PAYLOAD_CACHE_CAP,
+                "more records than this node serves to peers: a new member may not get them all"
+            );
+        }
+        for (_, op, token_bytes) in cache_pairs {
             let id = op.id.clone();
             self.cache_sync_payload(&id, &op, &token_bytes);
         }
@@ -4667,7 +5100,7 @@ impl DdsNode {
             .insert(source, now + IDENTITY_FLOOD_QUARANTINE)
             .is_none();
         crate::telemetry::record_gossip_messages_dropped("identity_flood");
-        if self.admitted_peers.remove(&source) || self.swarm.is_connected(&source) {
+        if self.end_admission(&source) || self.swarm.is_connected(&source) {
             let _ = self.swarm.disconnect_peer_id(source);
             self.unadmitted_since.remove(&source);
             self.refresh_peer_count_gauges();
@@ -5078,91 +5511,102 @@ impl DdsNode {
     /// don't know `enc_payloads`) receive an empty `payloads` and do nothing
     /// — acceptable because they can't decrypt anyway (§4.7 mixed-fleet).
     fn build_sync_response(&self, req: &SyncRequest) -> SyncResponse {
-        let mut candidate_payloads: Vec<SyncPayload> =
-            Vec::with_capacity(SYNC_MAX_RESPONSE_ENTRIES.min(self.sync_payloads.len()));
-        let mut bytes_acc: usize = 0;
+        let encrypt = self
+            .domain
+            .has_capability(dds_domain::domain::CAPABILITY_ENC_V3);
+        let mut payloads: Vec<SyncPayload> = Vec::new();
+        let mut enc_payloads: Vec<Vec<u8>> = Vec::new();
+        let mut wire_bytes: usize = 0;
         let mut complete = true;
         for (id, payload) in self.sync_payloads.iter_oldest_first() {
             if req.known_op_ids.contains(id.as_str()) {
                 continue;
             }
-            let payload_bytes = payload.op_bytes.len() + payload.token_bytes.len();
-            if candidate_payloads.len() >= SYNC_MAX_RESPONSE_ENTRIES
-                || bytes_acc.saturating_add(payload_bytes) > SYNC_MAX_RESPONSE_BYTES
-            {
+            // The asker drops these however often they are sent.
+            if !sync_entry_fits(payload) {
+                continue;
+            }
+            if payloads.len() + enc_payloads.len() >= SYNC_MAX_RESPONSE_ENTRIES {
                 complete = false;
                 break;
             }
-            bytes_acc += payload_bytes;
-            candidate_payloads.push(payload.clone());
-        }
-
-        if !self
-            .domain
-            .has_capability(dds_domain::domain::CAPABILITY_ENC_V3)
-        {
-            return SyncResponse {
-                payloads: candidate_payloads,
-                complete,
-                enc_payloads: Vec::new(),
-            };
-        }
-
-        // enc-v3: encrypt each payload under our current epoch key.
-        let (epoch_id, epoch_key) = self.epoch_keys.my_current_epoch();
-        let my_peer_id_str = self.peer_id.to_string();
-        let mut rng = rand::rngs::OsRng;
-        let mut enc_payloads: Vec<Vec<u8>> = Vec::with_capacity(candidate_payloads.len());
-
-        for payload in &candidate_payloads {
-            // CBOR-encode the SyncPayload struct.
-            let mut payload_cbor: Vec<u8> = Vec::new();
-            if let Err(e) = ciborium::into_writer(payload, &mut payload_cbor) {
-                warn!(error = %e, "B.8: sync payload CBOR encode failed — skipping entry");
-                continue;
-            }
-            // AEAD-encrypt under our epoch key.
-            let (nonce, ciphertext) = match dds_core::crypto::epoch_key::encrypt_payload(
-                &mut rng,
-                epoch_key,
-                &payload_cbor,
-            ) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    warn!(error = ?e, "B.8: sync payload AEAD encrypt failed — skipping entry");
+            let envelope = if encrypt {
+                let Some(envelope) = self.seal_sync_payload(payload) else {
                     continue;
-                }
+                };
+                Some(envelope)
+            } else {
+                None
             };
-            let env = SyncEnvelopeV3 {
-                responder: my_peer_id_str.clone(),
-                epoch_id,
-                nonce,
-                ciphertext,
+            let size = match &envelope {
+                Some(envelope) => sync_wire_len(envelope),
+                None => sync_entry_wire_len(payload),
             };
-            match env.to_cbor() {
-                Ok(blob) => enc_payloads.push(blob),
-                Err(e) => {
-                    warn!(error = %e, "B.8: SyncEnvelopeV3 CBOR encode failed — skipping entry");
-                }
+            if wire_bytes + size > SYNC_MAX_WIRE_BYTES {
+                complete = false;
+                break;
+            }
+            wire_bytes += size;
+            match envelope {
+                Some(envelope) => enc_payloads.push(envelope),
+                None => payloads.push(payload.clone()),
             }
         }
-
         SyncResponse {
-            payloads: Vec::new(),
+            payloads,
             complete,
             enc_payloads,
         }
     }
 
-    /// Build a sync request to `peer` from local DAG state.
+    /// `payload` encrypted under our current epoch key, as it goes into
+    /// `enc_payloads`.
+    fn seal_sync_payload(&self, payload: &SyncPayload) -> Option<Vec<u8>> {
+        let (epoch_id, epoch_key) = self.epoch_keys.my_current_epoch();
+        let mut payload_cbor: Vec<u8> = Vec::new();
+        if let Err(e) = ciborium::into_writer(payload, &mut payload_cbor) {
+            warn!(error = %e, "B.8: sync payload CBOR encode failed — skipping entry");
+            return None;
+        }
+        let (nonce, ciphertext) = match dds_core::crypto::epoch_key::encrypt_payload(
+            &mut rand::rngs::OsRng,
+            epoch_key,
+            &payload_cbor,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!(error = ?e, "B.8: sync payload AEAD encrypt failed — skipping entry");
+                return None;
+            }
+        };
+        let env = SyncEnvelopeV3 {
+            responder: self.peer_id.to_string(),
+            epoch_id,
+            nonce,
+            ciphertext,
+        };
+        match env.to_cbor() {
+            Ok(blob) => Some(blob),
+            Err(e) => {
+                warn!(error = %e, "B.8: SyncEnvelopeV3 CBOR encode failed — skipping entry");
+                None
+            }
+        }
+    }
+
     fn build_sync_request(&self, peer: &PeerId) -> SyncRequest {
         let mut known_op_ids = self.dag.operation_ids();
         if let Some(refused) = self.sync_refused.get(peer) {
             known_op_ids.extend(refused.ids.iter().cloned());
         }
+        if let Some(paging) = self.sync_paging.get(peer) {
+            known_op_ids.extend(paging.passed.ids.iter().cloned());
+        }
         SyncRequest {
             known_op_ids,
-            heads: self.dag.heads().clone(),
+            // No version reads them, and with no dependencies between ops they
+            // are all the ids again: half of the room a request has.
+            heads: BTreeSet::new(),
         }
     }
 
@@ -5192,33 +5636,84 @@ impl DdsNode {
             });
             return;
         }
-        let target_op_ids: BTreeSet<String> =
-            cmd.jtis.iter().map(|jti| format!("op-{jti}")).collect();
-        // Advertise everything we have EXCEPT the probed ops. Do NOT
-        // touch `sync_last_outbound` — probes must neither consume nor
-        // reset the anti-entropy cooldown.
+        // Do NOT touch `sync_last_outbound` — probes must neither consume
+        // nor reset the anti-entropy cooldown.
         let seq = self.probe_seq;
         self.probe_seq += 1;
-        let mut outstanding = 0usize;
-        for peer in peers.into_iter().take(PROBE_MAX_PEERS) {
-            let mut req = self.build_sync_request(&peer);
-            req.known_op_ids.retain(|id| !target_op_ids.contains(id));
-            let req_id = self.swarm.behaviour_mut().sync.send_request(&peer, req);
-            self.probe_pending.insert(req_id, (seq, peer));
-            outstanding += 1;
-        }
-        debug!(seq, outstanding, targets = ?cmd.jtis, "replication probe launched");
+        let peers: Vec<PeerId> = peers.into_iter().take(PROBE_MAX_PEERS).collect();
+        debug!(seq, outstanding = peers.len(), targets = ?cmd.jtis, "replication probe launched");
         self.probes.insert(
             seq,
             ProbeAgg {
                 targets: cmd.jtis,
-                outstanding,
+                outstanding: peers.len(),
                 results: Vec::new(),
                 admitted_connected,
                 respond: Some(cmd.respond),
                 deadline: std::time::Instant::now() + PROBE_TIMEOUT,
             },
         );
+        for peer in peers {
+            self.probe_waiting.entry(peer).or_default().push(seq);
+            self.send_waiting_probes(peer);
+        }
+    }
+
+    /// Ask `peer` for what the probes waiting on it look for, unless a probe
+    /// request to it is still unanswered.
+    fn send_waiting_probes(&mut self, peer: PeerId) {
+        if self.probe_pending.values().any(|(_, p)| *p == peer) {
+            return;
+        }
+        let Some(waiting) = self.probe_waiting.remove(&peer) else {
+            return;
+        };
+        // The request lists our operation ids: only for an admitted peer.
+        if !self.admitted_peers.contains(&peer) {
+            for seq in waiting {
+                self.add_probe_result(
+                    seq,
+                    failed_probe_result(&peer, "connection closed".to_string()),
+                );
+            }
+            return;
+        }
+        let mut seqs = Vec::new();
+        let mut later = Vec::new();
+        let mut target_op_ids: BTreeSet<String> = BTreeSet::new();
+        for seq in waiting {
+            let Some(agg) = self.probes.get(&seq) else {
+                continue;
+            };
+            if !seqs.is_empty()
+                && target_op_ids.len() + agg.targets.len() > PROBE_MAX_JTIS_PER_REQUEST
+            {
+                later.push(seq);
+                continue;
+            }
+            target_op_ids.extend(agg.targets.iter().map(|jti| format!("op-{jti}")));
+            seqs.push(seq);
+        }
+        if !later.is_empty() {
+            self.probe_waiting.insert(peer, later);
+        }
+        if seqs.is_empty() {
+            return;
+        }
+        // Advertise everything we have EXCEPT the probed ops.
+        let mut req = self.build_sync_request(&peer);
+        req.known_op_ids.retain(|id| !target_op_ids.contains(id));
+        let req_id = self.swarm.behaviour_mut().sync.send_request(&peer, req);
+        self.probe_pending.insert(req_id, (seqs, peer));
+    }
+
+    /// Record one peer's answer to one probe.
+    fn add_probe_result(&mut self, seq: u64, result: PeerProbeResult) {
+        if let Some(agg) = self.probes.get_mut(&seq) {
+            agg.results.push(result);
+            agg.outstanding = agg.outstanding.saturating_sub(1);
+        }
+        self.maybe_finish_probe(seq);
     }
 
     /// Consume a sync response that belongs to a pending probe.
@@ -5232,7 +5727,7 @@ impl DdsNode {
         request_id: libp2p::request_response::OutboundRequestId,
         resp: SyncResponse,
     ) {
-        let Some((seq, _)) = self.probe_pending.remove(&request_id) else {
+        let Some((seqs, _)) = self.probe_pending.remove(&request_id) else {
             return;
         };
         // **L-10**: clamp BEFORE reading `complete`. Truncation clears
@@ -5278,7 +5773,10 @@ impl DdsNode {
             }
             present.insert(token.payload.jti.clone());
         }
-        if let Some(agg) = self.probes.get_mut(&seq) {
+        for seq in seqs {
+            let Some(agg) = self.probes.get(&seq) else {
+                continue;
+            };
             let result = probe_result_from_response(
                 &peer.to_string(),
                 &agg.targets,
@@ -5289,10 +5787,9 @@ impl DdsNode {
             if let Some(err) = result.error.as_deref() {
                 warn!(%peer, dropped, err, "replication probe: inconclusive peer response");
             }
-            agg.results.push(result);
-            agg.outstanding = agg.outstanding.saturating_sub(1);
+            self.add_probe_result(seq, result);
         }
-        self.maybe_finish_probe(seq);
+        self.send_waiting_probes(peer);
     }
 
     /// Record an outbound failure against a pending probe request.
@@ -5303,19 +5800,13 @@ impl DdsNode {
         peer: PeerId,
         error: String,
     ) -> bool {
-        let Some((seq, _)) = self.probe_pending.remove(&request_id) else {
+        let Some((seqs, _)) = self.probe_pending.remove(&request_id) else {
             return false;
         };
-        if let Some(agg) = self.probes.get_mut(&seq) {
-            agg.results.push(PeerProbeResult {
-                peer_id: peer.to_string(),
-                present_jtis: Vec::new(),
-                complete: false,
-                error: Some(error),
-            });
-            agg.outstanding = agg.outstanding.saturating_sub(1);
+        for seq in seqs {
+            self.add_probe_result(seq, failed_probe_result(&peer, error.clone()));
         }
-        self.maybe_finish_probe(seq);
+        self.send_waiting_probes(peer);
         true
     }
 
@@ -5359,23 +5850,27 @@ impl DdsNode {
             return;
         }
         let mut timed_out: Vec<(u64, PeerId)> = Vec::new();
-        self.probe_pending.retain(|_, (s, p)| {
-            if expired.contains(s) {
-                timed_out.push((*s, *p));
-                false
-            } else {
-                true
-            }
-        });
+        let mut give_up = |seqs: &mut Vec<u64>, peer: PeerId| {
+            seqs.retain(|seq| {
+                let late = expired.contains(seq);
+                if late {
+                    timed_out.push((*seq, peer));
+                }
+                !late
+            });
+            !seqs.is_empty()
+        };
+        // A request stays listed until libp2p is done with it: until then its
+        // stream is open, and no further one is opened to that peer.
+        for (seqs, peer) in self.probe_pending.values_mut() {
+            give_up(seqs, *peer);
+        }
+        self.probe_waiting.retain(|peer, seqs| give_up(seqs, *peer));
         for seq in expired {
             if let Some(mut agg) = self.probes.remove(&seq) {
                 for (_, peer) in timed_out.iter().filter(|(s, _)| *s == seq) {
-                    agg.results.push(PeerProbeResult {
-                        peer_id: peer.to_string(),
-                        present_jtis: Vec::new(),
-                        complete: false,
-                        error: Some("timeout".to_string()),
-                    });
+                    agg.results
+                        .push(failed_probe_result(peer, "timeout".to_string()));
                 }
                 if let Some(tx) = agg.respond.take() {
                     let _ = tx.send(ProbeReport {
@@ -5385,11 +5880,24 @@ impl DdsNode {
                 }
             }
         }
+        let waiting: Vec<PeerId> = self.probe_waiting.keys().copied().collect();
+        for peer in waiting {
+            self.send_waiting_probes(peer);
+        }
     }
 
     /// Send a sync request to a peer, respecting the per-peer cooldown.
-    /// No-op if the peer was contacted within `SYNC_PER_PEER_COOLDOWN`.
+    /// No-op if the peer was contacted within `SYNC_PER_PEER_COOLDOWN`, or
+    /// is not admitted: the request lists our operation ids, and they contain
+    /// names.
     fn try_sync_with(&mut self, peer: PeerId) {
+        if !self.admitted_peers.contains(&peer) {
+            return;
+        }
+        // It would fetch the page that is on its way a second time.
+        if (self.sync_paging.get(&peer)).is_some_and(|paging| paging.next.is_some()) {
+            return;
+        }
         let now = Instant::now();
         if let Some(prev) = self.sync_last_outbound.get(&peer) {
             if now.duration_since(*prev) < SYNC_PER_PEER_COOLDOWN {
@@ -5402,12 +5910,42 @@ impl DdsNode {
         debug!(%peer, ?req_id, "sync: sent request");
     }
 
+    /// Gossip is relayed to a peer only once a heartbeat has put it in the
+    /// mesh, and its score kept it out until admission. Ask each newly
+    /// admitted peer once more, after that heartbeat, for what passed in
+    /// between.
+    fn sync_catch_up_due(&mut self, now: Instant) {
+        let due: Vec<PeerId> = self
+            .sync_catch_up
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in due {
+            // While a page is on its way no request goes out: try again later.
+            if (self.sync_paging.get(&peer)).is_some_and(|paging| paging.next.is_some()) {
+                continue;
+            }
+            self.sync_catch_up.remove(&peer);
+            self.force_sync_with(peer);
+        }
+    }
+
     /// Send a sync request to a peer unconditionally, bypassing the
     /// per-peer cooldown. Intended for tests and for the HTTP layer when
     /// a fresh enrollment makes an immediate re-sync desirable.
     pub fn force_sync_with(&mut self, peer: PeerId) {
         self.sync_last_outbound.remove(&peer);
         self.try_sync_with(peer);
+    }
+
+    /// A key of `peer` was just installed. If an answer of theirs was dropped
+    /// for want of it, ask again now. That happens when the answer overtakes
+    /// the key: both are asked for at admission.
+    fn sync_again_with_key(&mut self, peer: PeerId) {
+        if self.sync_wants_key.remove(&peer) {
+            self.force_sync_with(peer);
+        }
     }
 
     /// **Z-1 Phase B.7 / PQ-B7-RECOVERY-1** — request the epoch key for
@@ -5488,10 +6026,14 @@ impl DdsNode {
     /// dropped by a peer that hasn't admitted us yet — harmless,
     /// because that peer sends its own exchange once it admits us, and
     /// a single surviving exchange establishes both directions.
-    fn exchange_epoch_keys_after_admission(&mut self, peer: PeerId) {
+    fn exchange_epoch_keys_after_admission(&mut self, peer: PeerId, got_release: bool) {
         let peer_str = peer.to_string();
         let outbound_releases = self.epoch_key_releases_for_admission_response(&peer);
-        let need_pull = !self.epoch_keys.has_peer_release(&peer_str);
+        // An answer without a release means the peer had not admitted us
+        // yet, and a key we hold from an earlier connection may be old. Its
+        // own push can arrive before we admit it, so ask: one of the two
+        // always gets through.
+        let need_pull = !got_release || !self.epoch_keys.has_peer_release(&peer_str);
         if outbound_releases.is_empty() && !need_pull {
             return;
         }
@@ -5500,14 +6042,7 @@ impl DdsNode {
         } else {
             Vec::new()
         };
-        let req = EpochKeyRequest {
-            publishers,
-            outbound_releases,
-        };
-        self.swarm
-            .behaviour_mut()
-            .epoch_keys
-            .send_request(&peer, req);
+        self.send_epoch_keys(peer, publishers, outbound_releases);
         // Only stamp the pull cooldown when we actually asked for the
         // peer's key. A push-only exchange (need_pull == false) must not
         // arm the 30s cooldown, or a subsequent no-key drop's late-join
@@ -5568,6 +6103,7 @@ impl DdsNode {
     fn emit_epoch_key_releases_to_all_admitted_peers(&mut self) {
         let my_peer_id_str = self.peer_id.to_string();
         let (epoch_id, epoch_key) = self.epoch_keys.my_current_epoch();
+        let epoch_key = *epoch_key;
         let now_unix = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
             Ok(d) => d.as_secs(),
             Err(_) => {
@@ -5612,7 +6148,7 @@ impl DdsNode {
                 &mut rand::rngs::OsRng,
                 &my_peer_id_str,
                 epoch_id,
-                epoch_key,
+                &epoch_key,
                 peer_str,
                 &recipient_kem_pk,
                 now_unix,
@@ -5635,14 +6171,7 @@ impl DdsNode {
             // Push via EpochKeyRequest with empty publishers list and the
             // pre-minted release as an outbound blob. The responder will
             // install the release and reply with an empty response.
-            let req = EpochKeyRequest {
-                publishers: vec![],
-                outbound_releases: vec![blob],
-            };
-            self.swarm
-                .behaviour_mut()
-                .epoch_keys
-                .send_request(&peer_id, req);
+            self.send_epoch_keys(peer_id, Vec::new(), vec![blob]);
             sent += 1;
             if sent >= EPOCH_KEY_FANOUT_CONCURRENCY {
                 debug!(
@@ -5672,18 +6201,21 @@ impl DdsNode {
     /// verification + merge pipeline. Plaintext `payloads` are used
     /// unchanged when `enc_payloads` is absent (non-`enc-v3` peers,
     /// mixed-fleet window per §4.7).
-    fn handle_sync_response(&mut self, peer: PeerId, resp: SyncResponse) {
+    fn handle_sync_response(
+        &mut self,
+        peer: PeerId,
+        request_id: Option<libp2p::request_response::OutboundRequestId>,
+        resp: SyncResponse,
+    ) {
         // **L-10**: clamp BEFORE reading `complete` — see
         // `handle_probe_response`. A truncated response is not the whole
         // diff, so anti-entropy must keep pulling.
         let resp = truncate_sync_response(peer, resp);
         let complete = resp.complete;
-        let (resp_payloads, _dropped) = self.decrypt_sync_payloads(peer, resp);
-
-        if resp_payloads.is_empty() {
-            debug!(%peer, "sync: peer reported no diff");
-            return;
-        }
+        let full = is_full_page(&resp);
+        let (resp_payloads, dropped) = self.decrypt_sync_payloads(peer, resp);
+        let received = resp_payloads.len();
+        let unseen = self.unseen_ops(&peer, &resp_payloads);
 
         // Shadow `resp` so the existing pipeline below is unchanged.
         let resp = SyncResponse {
@@ -5692,6 +6224,76 @@ impl DdsNode {
             enc_payloads: Vec::new(),
         };
         self.apply_decrypted_sync_response(peer, resp);
+        // Only a full page that we could read is followed up at once.
+        let more = !complete && full && dropped == 0;
+        self.continue_sync(peer, request_id, more, received, unseen);
+    }
+
+    /// The ops of `payloads` that are neither in our DAG nor already passed
+    /// over in the paging with `peer`.
+    fn unseen_ops(&self, peer: &PeerId, payloads: &[SyncPayload]) -> BTreeSet<String> {
+        let passed = self.sync_paging.get(peer).map(|paging| &paging.passed.ids);
+        payloads
+            .iter()
+            // Size before decoding; bounded depth: peer-supplied (I-6).
+            .filter(|p| p.op_bytes.len() <= SYNC_MAX_OP_BYTES)
+            .filter_map(|p| {
+                dds_core::cbor_bounded::from_reader::<Operation, _>(p.op_bytes.as_slice()).ok()
+            })
+            .map(|op| op.id)
+            .filter(|id| self.dag.get(id).is_none() && !passed.is_some_and(|ids| ids.contains(id)))
+            .collect()
+    }
+
+    /// An answer that did not hold everything is followed by a request for
+    /// the next page at once: up to 1.9.0 the rest came a page a minute.
+    /// `more` says that the peer has more and that this answer was a full
+    /// page. The next page is asked for only if it can differ from this one,
+    /// and only so many entries are taken, so the paging ends whatever the
+    /// peer sends.
+    fn continue_sync(
+        &mut self,
+        peer: PeerId,
+        request_id: Option<libp2p::request_response::OutboundRequestId>,
+        more: bool,
+        received: usize,
+        unseen: BTreeSet<String>,
+    ) {
+        if !more && !self.sync_paging.contains_key(&peer) {
+            return;
+        }
+        let paging = self.sync_paging.entry(peer).or_default();
+        if request_id.is_some() && paging.next == request_id {
+            paging.next = None;
+        }
+        paging.entries = paging.entries.saturating_add(received);
+        // With nothing here that is new to us, the paging stops; the next
+        // round takes it up again.
+        let mut moved = false;
+        if more {
+            for id in unseen {
+                moved |= self.dag.get(&id).is_some() || paging.passed.insert(id);
+            }
+        }
+        if !moved
+            || paging.entries > SYNC_PAGING_MAX_ENTRIES
+            || paging.pages >= SYNC_PAGING_MAX_PAGES
+        {
+            // A request may still be out: its answer ends the paging.
+            if paging.next.is_none() {
+                self.sync_paging.remove(&peer);
+            }
+            return;
+        }
+        if paging.next.is_some() || !self.admitted_peers.contains(&peer) {
+            return;
+        }
+        paging.pages += 1;
+        let req = self.build_sync_request(&peer);
+        let next = self.swarm.behaviour_mut().sync.send_request(&peer, req);
+        self.sync_last_outbound.insert(peer, Instant::now());
+        self.sync_paging.entry(peer).or_default().next = Some(next);
+        debug!(%peer, "sync: asked for the next page");
     }
 
     /// Resolve a sync response's effective payload list. If
@@ -5749,6 +6351,7 @@ impl DdsNode {
                             "B.8: no cached epoch key for sync responder — dropping entry"
                         );
                         crate::telemetry::record_pq_envelope_decrypt("no_key");
+                        self.sync_wants_key.insert(peer);
                         self.try_epoch_key_request(&env.responder);
                         continue;
                     }
@@ -5811,9 +6414,7 @@ impl DdsNode {
             .filter(|payload| {
                 // **Single-node review 2026-10-13** — per-entry size bound
                 // (see `SYNC_MAX_TOKEN_BYTES`).
-                if payload.token_bytes.len() > SYNC_MAX_TOKEN_BYTES
-                    || payload.op_bytes.len() > SYNC_MAX_OP_BYTES
-                {
+                if !sync_entry_fits(payload) {
                     warn!(
                         %peer,
                         token_bytes = payload.token_bytes.len(),
@@ -5821,6 +6422,15 @@ impl DdsNode {
                         "sync: dropping oversized payload"
                     );
                     crate::telemetry::record_sync_payloads_rejected("oversized");
+                    if payload.op_bytes.len() <= SYNC_MAX_OP_BYTES {
+                        never_accepted.extend(
+                            dds_core::cbor_bounded::from_reader::<Operation, _>(
+                                payload.op_bytes.as_slice(),
+                            )
+                            .ok()
+                            .map(|op| op.id),
+                        );
+                    }
                     return false;
                 }
                 // Bounded depth: peer-supplied (I-6).
@@ -5847,8 +6457,8 @@ impl DdsNode {
                 // same gate `ingest_operation` runs on gossip. An op that
                 // fails to decode is left for `apply_sync_payloads_with_graph`
                 // to report.
-                if let Some(op) = op {
-                    if let Err(e) = dds_net::sync::validate_op_binding(&op, &token) {
+                if let Some(op) = &op {
+                    if let Err(e) = dds_net::sync::validate_op_binding(op, &token) {
                         warn!(
                             %peer,
                             jti = %token.payload.jti,
@@ -5873,6 +6483,7 @@ impl DdsNode {
                         "sync: dropping legacy v1 token (allow_legacy_v1_tokens=false)"
                     );
                     crate::telemetry::record_sync_payloads_rejected("legacy_v1");
+                    never_accepted.extend(op.map(|op| op.id));
                     return false;
                 }
                 // **F1 (2026-09-07 security review)**: mirror of the gossip
@@ -5887,6 +6498,7 @@ impl DdsNode {
                         "sync: dropping user-auth attestation that is not self-issued (iss != sub)"
                     );
                     crate::telemetry::record_sync_payloads_rejected("user_auth_not_self_issued");
+                    never_accepted.extend(op.map(|op| op.id));
                     return false;
                 }
                 if !publisher_capability_ok(&token, &self.trust_graph, &self.trusted_roots) {
@@ -5915,6 +6527,7 @@ impl DdsNode {
                         "sync: dropping payload with malformed SoftwareAssignment.publisher_identity"
                     );
                     crate::telemetry::record_sync_payloads_rejected("publisher_identity");
+                    never_accepted.extend(op.map(|op| op.id));
                     return false;
                 }
                 // **M-9 (security review) / single-node review 2026-10-13.**
@@ -6146,26 +6759,7 @@ impl DdsNode {
                         drop(channel);
                         return;
                     }
-                    let response = self.build_sync_response(&request);
-                    // On enc-v3 domains the payloads ride
-                    // `enc_payloads`; log both counts so a served
-                    // encrypted diff doesn't read as "served nothing".
-                    let payload_count = response.payloads.len();
-                    let enc_count = response.enc_payloads.len();
-                    if self
-                        .swarm
-                        .behaviour_mut()
-                        .sync
-                        .send_response(channel, response)
-                        .is_err()
-                    {
-                        warn!(%peer, "sync: failed to send response (channel closed)");
-                        crate::telemetry::record_sync_serve("channel_closed");
-                    } else {
-                        debug!(%peer, payload_count, enc_count, "sync: served request");
-                        crate::telemetry::record_sync_serve("ok");
-                        self.sync_requests_served = self.sync_requests_served.saturating_add(1);
-                    }
+                    self.answer_sync(peer, request, channel);
                 }
                 RrMessage::Response {
                     request_id,
@@ -6174,11 +6768,12 @@ impl DdsNode {
                     // H-12: ignore sync responses from unadmitted
                     // peers — their payloads could carry unauthorised
                     // state. Without admission we can't trust the
-                    // peer belongs to our domain. A pending probe row
-                    // for such a peer is resolved by the probe timeout.
+                    // peer belongs to our domain. A probe that waits
+                    // for this answer is told that it failed.
                     if !self.admitted_peers.contains(&peer) {
                         debug!(%peer, "H-12: dropping sync response from unadmitted peer");
                         crate::telemetry::record_sync_pull("fail");
+                        self.probe_note_failure(request_id, peer, "not admitted".to_string());
                         return;
                     }
                     // Replication-probe diversion: a probe's response
@@ -6189,7 +6784,7 @@ impl DdsNode {
                         self.handle_probe_response(peer, request_id, response);
                         return;
                     }
-                    self.handle_sync_response(peer, response);
+                    self.handle_sync_response(peer, Some(request_id), response);
                     crate::telemetry::record_sync_pull("ok");
                 }
             },
@@ -6203,6 +6798,12 @@ impl DdsNode {
                     debug!(%peer, %error, "replication probe: outbound failure");
                     return;
                 }
+                // The next periodic request takes the paging up again.
+                if let Some(paging) = self.sync_paging.get_mut(&peer)
+                    && paging.next == Some(request_id)
+                {
+                    paging.next = None;
+                }
                 debug!(%peer, %error, "sync: outbound failure");
                 crate::telemetry::record_sync_pull("fail");
             }
@@ -6211,6 +6812,117 @@ impl DdsNode {
             }
             RrEvent::ResponseSent { .. } => {}
         }
+    }
+
+    /// Serve a sync request from an admitted peer.
+    ///
+    /// A peer drops what is encrypted under an epoch key it does not have yet,
+    /// and one that then waits for its next round (1.9.0 does) gets it a
+    /// minute late. The admission answer to a peer we had not admitted yet
+    /// carries no key, and our push needs a new stream, so the answer here can
+    /// overtake it. So the key goes first, and the answer once the push is
+    /// answered.
+    fn answer_sync(
+        &mut self,
+        peer: PeerId,
+        request: SyncRequest,
+        channel: ResponseChannel<SyncResponse>,
+    ) {
+        let response = self.build_sync_response(&request);
+        let epoch = self.epoch_keys.my_current_epoch().0;
+        if !response.enc_payloads.is_empty()
+            && self.key_delivered.get(&peer) != Some(&epoch)
+            && self.held_syncs.iter().filter(|s| s.peer == peer).count() < SYNC_HELD_PER_PEER
+        {
+            let mut on_its_way = self.key_pushes.values().any(|push| *push == (peer, epoch));
+            if !on_its_way {
+                // Empty for a peer we hold no KEM key of: nothing to wait for.
+                let releases = self.epoch_key_releases_for_admission_response(&peer);
+                if !releases.is_empty() {
+                    self.send_epoch_keys(peer, Vec::new(), releases);
+                    on_its_way = true;
+                }
+            }
+            if on_its_way {
+                self.held_syncs.push(HeldSync {
+                    peer,
+                    epoch,
+                    response,
+                    channel,
+                    until: Instant::now() + SYNC_KEY_WAIT,
+                });
+                return;
+            }
+        }
+        self.send_sync_response(peer, channel, response);
+    }
+
+    /// Send the held sync answers that `due` matches, whether or not the key
+    /// got there.
+    fn serve_held_syncs(&mut self, due: impl Fn(&HeldSync) -> bool) {
+        let (ready, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_syncs)
+            .into_iter()
+            .partition(|sync| due(sync));
+        self.held_syncs = held;
+        for sync in ready {
+            if self.admitted_peers.contains(&sync.peer) {
+                self.send_sync_response(sync.peer, sync.channel, sync.response);
+            }
+        }
+    }
+
+    fn send_sync_response(
+        &mut self,
+        peer: PeerId,
+        channel: ResponseChannel<SyncResponse>,
+        response: SyncResponse,
+    ) {
+        // On enc-v3 domains the payloads ride `enc_payloads`; log both
+        // counts so a served encrypted diff doesn't read as "served
+        // nothing".
+        let payload_count = response.payloads.len();
+        let enc_count = response.enc_payloads.len();
+        if self
+            .swarm
+            .behaviour_mut()
+            .sync
+            .send_response(channel, response)
+            .is_err()
+        {
+            warn!(%peer, "sync: failed to send response (channel closed)");
+            crate::telemetry::record_sync_serve("channel_closed");
+        } else {
+            debug!(%peer, payload_count, enc_count, "sync: served request");
+            crate::telemetry::record_sync_serve("ok");
+            self.sync_requests_served = self.sync_requests_served.saturating_add(1);
+        }
+    }
+
+    /// Send `peer` our epoch key, ask for `publishers`' keys, or both. A push
+    /// is noted until it is answered.
+    fn send_epoch_keys(
+        &mut self,
+        peer: PeerId,
+        publishers: Vec<String>,
+        outbound_releases: Vec<Vec<u8>>,
+    ) {
+        let pushed = (!outbound_releases.is_empty()).then(|| self.epoch_keys.my_current_epoch().0);
+        let request_id = self.swarm.behaviour_mut().epoch_keys.send_request(
+            &peer,
+            EpochKeyRequest {
+                publishers,
+                outbound_releases,
+            },
+        );
+        if let Some(epoch) = pushed {
+            self.key_pushes.insert(request_id, (peer, epoch));
+        }
+    }
+
+    fn forget_key_delivery(&mut self, peer: &PeerId) {
+        self.key_pushes.retain(|_, (to, _)| to != peer);
+        self.key_delivered.remove(peer);
+        self.held_syncs.retain(|sync| sync.peer != *peer);
     }
 
     /// **Z-1 Phase B.5 + B.9 (`docs/pqc-phase-b-plan.md` §4.5 + §4.5.1)** —
@@ -6286,15 +6998,32 @@ impl DdsNode {
                         );
                     }
                 }
-                RrMessage::Response { response, .. } => {
+                RrMessage::Response {
+                    request_id,
+                    response,
+                } => {
                     if !self.admitted_peers.contains(&peer) {
                         debug!(%peer, "Phase B.5: dropping epoch-key response from unadmitted peer");
                         return;
                     }
                     self.handle_epoch_key_response(peer, response);
+                    // It takes in a pushed key before it answers.
+                    if let Some((_, epoch)) = self.key_pushes.remove(&request_id) {
+                        let delivered = self.key_delivered.entry(peer).or_insert(epoch);
+                        *delivered = epoch.max(*delivered);
+                        self.serve_held_syncs(|sync| sync.peer == peer && sync.epoch <= epoch);
+                    }
                 }
             },
-            RrEvent::OutboundFailure { peer, error, .. } => {
+            RrEvent::OutboundFailure {
+                peer,
+                error,
+                request_id,
+                ..
+            } => {
+                if let Some((_, epoch)) = self.key_pushes.remove(&request_id) {
+                    self.serve_held_syncs(|sync| sync.peer == peer && sync.epoch <= epoch);
+                }
                 // Clear any pull cooldown we stamped for this peer: the
                 // request didn't land (e.g. the peer hasn't admitted us
                 // yet, so it dropped our epoch-key channel), and holding
@@ -6355,6 +7084,11 @@ impl DdsNode {
     ) -> EpochKeyResponse {
         let my_peer_id_str = self.peer_id.to_string();
         let requester_str = requester.to_string();
+
+        if self.peer_cert_expired(requester, unix_now()) {
+            debug!(peer = %requester, "Phase B.7: requester's cert has expired — empty response");
+            return EpochKeyResponse::default();
+        }
 
         // Requester KEM pubkey lookup. Bail early if any prerequisite
         // is missing — we still ship the (empty) response shape so the
@@ -6538,6 +7272,7 @@ impl DdsNode {
                     "Phase B.5: failed to persist epoch-key store after install"
                 );
             }
+            self.sync_again_with_key(peer);
         }
         if installed > 0 || rejected > 0 {
             debug!(
@@ -6813,7 +7548,7 @@ impl DdsNode {
     /// decrypted and merged into the node's state.
     #[doc(hidden)]
     pub fn handle_sync_response_for_tests(&mut self, peer: PeerId, resp: SyncResponse) {
-        self.handle_sync_response(peer, resp);
+        self.handle_sync_response(peer, None, resp);
     }
 
     /// Run a single token-expiry sweep using the current system time.
@@ -7222,6 +7957,54 @@ fn rejected_action_for(kind: &TokenKind) -> &'static str {
 /// `SyncRequest` with a hundred thousand payloads. Truncation is logged
 /// at `warn` rather than silently applied — a legitimate peer hitting it
 /// would be a protocol bug worth seeing.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The same rule as `AdmissionCert::verify_with_domain`.
+fn cert_expired(cert: &dds_domain::AdmissionCert, now_unix: u64) -> bool {
+    cert.body.expires_at.is_some_and(|exp| now_unix > exp)
+}
+
+/// How the network layer is set up for this configuration.
+fn swarm_config(config: &NodeConfig, domain_id: DomainId) -> SwarmConfig {
+    let mut connection_caps =
+        dds_net::transport::ConnectionCaps::from(config.network.connection_limits);
+    if config.network.listens_on_websocket()
+        && config
+            .network
+            .connection_limits
+            .max_pending_incoming
+            .is_none()
+    {
+        connection_caps.max_pending_incoming = WEBSOCKET_MAX_PENDING_INCOMING;
+    }
+    // A silent stranger holds an incoming slot until the limit runs out, so
+    // only a node that listens nowhere waits longer.
+    let dials_only = config.network.listen_addrs().next().is_none();
+    SwarmConfig {
+        heartbeat_interval: Duration::from_secs(config.network.heartbeat_secs),
+        domain_tag: domain_id.protocol_tag(),
+        idle_timeout: Duration::from_secs(config.network.idle_timeout_secs),
+        mdns_enabled: config.network.mdns_enabled,
+        // **M-1 (pre-prod review 2026-07-24)** — swarm-layer inbound
+        // connection ceilings; see `ConnectionLimitsConfig`.
+        connection_caps,
+        tls: config.network.tls_files(),
+        connection_timeout: if dials_only && config.network.uses_websocket() {
+            WEBSOCKET_CONNECTION_TIMEOUT
+        } else {
+            CONNECTION_TIMEOUT
+        },
+        // Through a tunnel or proxy every peer comes from its address.
+        ip_colocation_scoring: !config.network.listens_on_websocket(),
+        // Strangers reached through HTTPS need not learn our local addresses.
+        hide_listen_addrs: config.network.has_websocket_address(),
+    }
+}
+
 fn truncate_sync_response(peer: PeerId, mut resp: SyncResponse) -> SyncResponse {
     if resp.payloads.len() > SYNC_MAX_RESPONSE_ENTRIES {
         warn!(
@@ -7247,6 +8030,16 @@ fn truncate_sync_response(peer: PeerId, mut resp: SyncResponse) -> SyncResponse 
         resp.complete = false;
     }
     resp
+}
+
+/// The answer for a peer that gave none.
+fn failed_probe_result(peer: &PeerId, error: String) -> PeerProbeResult {
+    PeerProbeResult {
+        peer_id: peer.to_string(),
+        present_jtis: Vec::new(),
+        complete: false,
+        error: Some(error),
+    }
 }
 
 fn probe_result_from_response(
@@ -11600,6 +12393,88 @@ mod publish_seed_roots_tests {
                 3,
                 "all three tokens (attest + cap vouch + policy) apply"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod swarm_config_tests {
+    use super::*;
+
+    fn configured(network: &str) -> SwarmConfig {
+        let domain = dds_domain::DomainKey::from_secret_bytes("settings.local", [9; 32]);
+        let config: NodeConfig = toml::from_str(&format!(
+            "data_dir = '/nowhere'\norg_hash = 'o'\n[network]\n{network}\n\
+             [domain]\nname = 'settings.local'\nid = '{}'\npubkey = '{}'\n",
+            domain.id(),
+            dds_domain::domain::to_hex(&domain.pubkey()),
+        ))
+        .expect("config");
+        swarm_config(&config, domain.id())
+    }
+
+    #[test]
+    fn a_node_on_its_own_network_keeps_the_defaults() {
+        let c = configured("listen_addr = '/ip4/0.0.0.0/tcp/4001'");
+        assert!(c.ip_colocation_scoring);
+        assert!(!c.hide_listen_addrs);
+    }
+
+    /// Only a node that listens nowhere gives a new connection more than
+    /// libp2p's time, and a WebSocket listener more room for incoming ones.
+    #[test]
+    fn incoming_connections_are_not_waited_for_longer() {
+        let wss = "bootstrap_peers = ['/dns4/dds.example.com/tcp/443/wss']";
+        let c = configured(&format!("listen_addr = ''\n{wss}"));
+        assert_eq!(c.connection_timeout, WEBSOCKET_CONNECTION_TIMEOUT);
+        for (listen, pending) in [
+            ("listen_addr = '/ip4/0.0.0.0/tcp/4001'", 64),
+            ("listen_addr = '/ip4/127.0.0.1/tcp/4002/ws'", 256),
+            (
+                "listen_addr = '/ip4/127.0.0.1/tcp/4002/ws'\n\
+                 connection_limits = { max_pending_incoming = 32 }",
+                32,
+            ),
+            (
+                "listen_addr = ''\n\
+                 extra_listen_addrs = ['/ip4/127.0.0.1/tcp/4002/ws']",
+                256,
+            ),
+        ] {
+            let c = configured(&format!("{listen}\n{wss}"));
+            assert_eq!(c.connection_timeout, CONNECTION_TIMEOUT, "{listen}");
+            assert_eq!(c.connection_caps.max_pending_incoming, pending, "{listen}");
+        }
+    }
+
+    /// A tunnel or proxy in front: all peers share its address, and they are
+    /// not told ours.
+    #[test]
+    fn a_websocket_listener_turns_colocation_off_and_hides_addresses() {
+        let c = configured("listen_addr = '/ip4/127.0.0.1/tcp/4002/ws'");
+        assert!(!c.ip_colocation_scoring);
+        assert!(c.hide_listen_addrs);
+        let c = configured(
+            "listen_addr = '/ip4/0.0.0.0/tcp/4001'\n\
+             extra_listen_addrs = ['/ip4/127.0.0.1/tcp/4002/ws']",
+        );
+        assert!(!c.ip_colocation_scoring);
+        assert!(c.hide_listen_addrs);
+    }
+
+    /// Dialing or announcing a WebSocket address says nothing about what
+    /// stands in front of our own listeners.
+    #[test]
+    fn a_websocket_elsewhere_only_hides_addresses() {
+        for network in [
+            "listen_addr = '/ip4/0.0.0.0/tcp/4001'\n\
+             advertise_addrs = ['/dns4/dds.example.com/tcp/443/wss']",
+            "listen_addr = '/ip4/0.0.0.0/tcp/4001'\n\
+             bootstrap_peers = ['/dns4/dds.example.com/tcp/443/wss']",
+        ] {
+            let c = configured(network);
+            assert!(c.ip_colocation_scoring, "{network}");
+            assert!(c.hide_listen_addrs, "{network}");
         }
     }
 }

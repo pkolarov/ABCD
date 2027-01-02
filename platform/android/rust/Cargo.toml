@@ -1,0 +1,27 @@
+[package]
+name = "dds-android"
+description = "The DDS node as a library inside the Android app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "dds_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+dds-node = { path = "../../../dds-node" }
+jni = "0.22.5"
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+dds-domain = { path = "../../../dds-domain" }
+rand = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -12,6 +12,7 @@ members = [
     "dds-fido2-test",
     "dds-fido2-cli",
     "platform/linux/pam_dds",
+    "platform/android/rust",
 ]
 
 [workspace.package]
@@ -55,7 +56,10 @@ zeroize = { version = "1", features = ["derive"] }
 redb = "2"
 
 # Networking
-libp2p = { version = "0.57", features = ["gossipsub", "kad", "mdns", "noise", "tcp", "quic", "yamux", "tokio", "macros", "identify", "request-response", "cbor"] }
+# "websocket" carries nodes over HTTPS. "dns" is here only because libp2p's
+# builder does not compile "websocket" without it: names are resolved by
+# dds-net itself (websocket.rs).
+libp2p = { version = "0.57", features = ["gossipsub", "kad", "mdns", "noise", "tcp", "quic", "yamux", "tokio", "macros", "identify", "request-response", "cbor", "websocket", "dns"] }
 tokio = { version = "1", features = ["full"] }
 
 # Auth

@@ -257,9 +257,38 @@ pub enum AdmissionKeyBackend {
 /// Network settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkConfig {
-    /// TCP listen address.
+    /// Listen address: TCP (`/ip4/0.0.0.0/tcp/4001`), WebSocket
+    /// (`.../tcp/8443/ws`, for a node behind an HTTPS tunnel or proxy) or
+    /// WebSocket over TLS (`.../tcp/443/wss`, needs `tls_cert_path` and
+    /// `tls_key_path`). Empty: listen nowhere and only dial, as a phone does.
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
+
+    /// More listen addresses, written like `listen_addr`, for example TCP
+    /// and a WebSocket side by side.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_listen_addrs: Vec<String>,
+
+    /// How other machines reach this node, for example
+    /// `/dns4/dds.example.com/tcp/443/wss`. Written into provisioning
+    /// bundles and phone join files instead of the listen address. The
+    /// node's own peer ID is added when an address has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advertise_addrs: Vec<String>,
+
+    /// Certificate chain (PEM) for `/wss` listen addresses. Only when the
+    /// node ends TLS itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_path: Option<PathBuf>,
+
+    /// The key (PEM, without a passphrase) of `tls_cert_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_path: Option<PathBuf>,
+
+    /// A certificate authority (PEM) to trust when dialing `/wss`
+    /// addresses, besides the public authorities built into the program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_extra_ca_path: Option<PathBuf>,
 
     /// Bootstrap peer multiaddrs (with embedded peer IDs).
     #[serde(default)]
@@ -422,9 +451,11 @@ pub struct NetworkConfig {
 /// [`dds_net::transport::ConnectionCaps`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionLimitsConfig {
-    /// Half-open inbound connections (post-accept, pre-Noise).
-    #[serde(default = "default_max_pending_incoming")]
-    pub max_pending_incoming: u32,
+    /// Half-open inbound connections (post-accept, pre-Noise). Unset: 64, or
+    /// [`dds_net::transport::WEBSOCKET_MAX_PENDING_INCOMING`] on a node with
+    /// a WebSocket listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pending_incoming: Option<u32>,
     /// Half-open outbound connections.
     #[serde(default = "default_max_pending_outgoing")]
     pub max_pending_outgoing: u32,
@@ -444,7 +475,7 @@ impl Default for ConnectionLimitsConfig {
     fn default() -> Self {
         let caps = dds_net::transport::ConnectionCaps::default();
         Self {
-            max_pending_incoming: caps.max_pending_incoming,
+            max_pending_incoming: None,
             max_pending_outgoing: caps.max_pending_outgoing,
             max_established_incoming: caps.max_established_incoming,
             max_established_outgoing: caps.max_established_outgoing,
@@ -456,7 +487,9 @@ impl Default for ConnectionLimitsConfig {
 impl From<ConnectionLimitsConfig> for dds_net::transport::ConnectionCaps {
     fn from(c: ConnectionLimitsConfig) -> Self {
         Self {
-            max_pending_incoming: c.max_pending_incoming,
+            max_pending_incoming: c
+                .max_pending_incoming
+                .unwrap_or(Self::default().max_pending_incoming),
             max_pending_outgoing: c.max_pending_outgoing,
             max_established_incoming: c.max_established_incoming,
             max_established_outgoing: c.max_established_outgoing,
@@ -465,10 +498,65 @@ impl From<ConnectionLimitsConfig> for dds_net::transport::ConnectionCaps {
     }
 }
 
+impl NetworkConfig {
+    /// Every address the node listens on, with the setting it comes from.
+    pub fn listen_addrs(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        std::iter::once(("listen_addr", self.listen_addr.as_str()))
+            .filter(|(_, a)| !a.is_empty())
+            .chain(
+                self.extra_listen_addrs
+                    .iter()
+                    .map(|a| ("extra_listen_addrs", a.as_str())),
+            )
+    }
+
+    /// The TLS files, as the network layer takes them.
+    pub fn tls_files(&self) -> dds_net::transport::TlsFiles {
+        dds_net::transport::TlsFiles {
+            cert_path: self.tls_cert_path.clone(),
+            key_path: self.tls_key_path.clone(),
+            extra_ca_path: self.tls_extra_ca_path.clone(),
+        }
+    }
+
+    /// Whether this node listens on, or connects to, a WebSocket address.
+    pub fn uses_websocket(&self) -> bool {
+        self.listen_addrs()
+            .map(|(_, a)| a)
+            .chain(self.bootstrap_peers.iter().map(String::as_str))
+            .any(is_websocket_address)
+    }
+
+    /// Whether a listen address is a WebSocket one. A tunnel or proxy may
+    /// then stand in front, and every peer may arrive from its address.
+    pub fn listens_on_websocket(&self) -> bool {
+        self.listen_addrs().any(|(_, a)| is_websocket_address(a))
+    }
+
+    /// Whether any address setting names a WebSocket, so that this node may
+    /// be talking to machines outside its own network.
+    pub fn has_websocket_address(&self) -> bool {
+        self.uses_websocket() || self.advertise_addrs.iter().any(|a| is_websocket_address(a))
+    }
+}
+
+fn is_websocket_address(address: &str) -> bool {
+    use libp2p::multiaddr::Protocol;
+    address.parse::<libp2p::Multiaddr>().is_ok_and(|a| {
+        a.iter()
+            .any(|p| matches!(p, Protocol::Ws(_) | Protocol::Wss(_)))
+    })
+}
+
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             listen_addr: default_listen_addr(),
+            extra_listen_addrs: Vec::new(),
+            advertise_addrs: Vec::new(),
+            tls_cert_path: None,
+            tls_key_path: None,
+            tls_extra_ca_path: None,
             bootstrap_peers: Vec::new(),
             mdns_enabled: true,
             heartbeat_secs: default_heartbeat(),
@@ -702,10 +790,6 @@ fn default_unanchored_token_bytes_per_day() -> u64 {
     16 * 1024 * 1024
 }
 
-fn default_max_pending_incoming() -> u32 {
-    dds_net::transport::ConnectionCaps::default().max_pending_incoming
-}
-
 fn default_max_pending_outgoing() -> u32 {
     dds_net::transport::ConnectionCaps::default().max_pending_outgoing
 }
@@ -890,6 +974,11 @@ const KNOWN_SETTINGS: &[(&str, &[&str])] = &[
         "network",
         &[
             "listen_addr",
+            "extra_listen_addrs",
+            "advertise_addrs",
+            "tls_cert_path",
+            "tls_key_path",
+            "tls_extra_ca_path",
             "bootstrap_peers",
             "mdns_enabled",
             "heartbeat_secs",
@@ -1105,7 +1194,13 @@ pubkey = "0000000000000000000000000000000000000000000000000000000000000000"
             ca_pem_path: "x".into(),
         }];
         config.network.metrics_addr = Some("x".into());
+        config.network.extra_listen_addrs = vec!["x".into()];
+        config.network.advertise_addrs = vec!["x".into()];
+        config.network.tls_cert_path = Some("x".into());
+        config.network.tls_key_path = Some("x".into());
+        config.network.tls_extra_ca_path = Some("x".into());
         config.network.api_auth.node_hmac_secret_path = Some("x".into());
+        config.network.connection_limits.max_pending_incoming = Some(1);
 
         fn walk(section: &str, table: &toml::Table, seen: &mut Vec<(String, Vec<String>)>) {
             seen.push((section.to_string(), table.keys().cloned().collect()));
@@ -1140,6 +1235,75 @@ pubkey = "0000000000000000000000000000000000000000000000000000000000000000"
             keys.sort();
             assert_eq!(keys, known, "settings of section [{section}]");
         }
+    }
+
+    #[test]
+    fn websocket_settings_are_read() {
+        let toml = format!(
+            r#"
+            org_hash = "abc"
+            {DOMAIN_TOML}
+            [network]
+            listen_addr = "/ip4/0.0.0.0/tcp/4001"
+            extra_listen_addrs = ["/ip4/127.0.0.1/tcp/8443/ws", "/ip4/0.0.0.0/tcp/443/wss"]
+            advertise_addrs = ["/dns4/dds.example.com/tcp/443/wss"]
+            tls_cert_path = "/etc/dds/cert.pem"
+            tls_key_path = "/etc/dds/key.pem"
+            tls_extra_ca_path = "/etc/dds/ca.pem"
+        "#
+        );
+        let network = NodeConfig::from_str(&toml).unwrap().network;
+        assert_eq!(unknown_settings(&toml), []);
+        assert_eq!(
+            network.listen_addrs().collect::<Vec<_>>(),
+            [
+                ("listen_addr", "/ip4/0.0.0.0/tcp/4001"),
+                ("extra_listen_addrs", "/ip4/127.0.0.1/tcp/8443/ws"),
+                ("extra_listen_addrs", "/ip4/0.0.0.0/tcp/443/wss"),
+            ]
+        );
+        assert_eq!(
+            network.advertise_addrs,
+            ["/dns4/dds.example.com/tcp/443/wss"]
+        );
+        let tls = network.tls_files();
+        assert_eq!(tls.cert_path, Some("/etc/dds/cert.pem".into()));
+        assert_eq!(tls.key_path, Some("/etc/dds/key.pem".into()));
+        assert_eq!(tls.extra_ca_path, Some("/etc/dds/ca.pem".into()));
+        assert!(network.uses_websocket());
+
+        // A file without any of them is as before.
+        let plain = NodeConfig::from_str(&format!(r#"org_hash = "abc"{DOMAIN_TOML}"#)).unwrap();
+        assert!(plain.network.extra_listen_addrs.is_empty());
+        assert!(plain.network.advertise_addrs.is_empty());
+        assert_eq!(plain.network.tls_files(), Default::default());
+        assert!(!plain.network.uses_websocket());
+        let mut dials = plain.network.clone();
+        dials.bootstrap_peers = vec!["/dns4/dds.example.com/tcp/443/tls/ws".into()];
+        assert!(dials.uses_websocket());
+
+        // Misspelled ones are pointed out.
+        let wrong = format!(
+            r#"
+            org_hash = "abc"
+            {DOMAIN_TOML}
+            [network]
+            extra_listen_addr = []
+            advertised_addrs = []
+        "#
+        );
+        let found = unknown_settings(&wrong);
+        let suggested: Vec<_> = found
+            .iter()
+            .map(|u| (u.name.as_str(), u.suggestion.as_deref()))
+            .collect();
+        assert_eq!(
+            suggested,
+            [
+                ("network.advertised_addrs", Some("\"advertise_addrs\"")),
+                ("network.extra_listen_addr", Some("\"extra_listen_addrs\"")),
+            ]
+        );
     }
 
     #[test]

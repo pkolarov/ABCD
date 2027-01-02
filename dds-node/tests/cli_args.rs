@@ -12,6 +12,7 @@ const COMMANDS: &[&str] = &[
     "create-provision-bundle",
     "gen-node-key",
     "admit",
+    "admit-device",
     "self-admit",
     "revoke-admission",
     "import-revocation",

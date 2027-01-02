@@ -4,8 +4,10 @@
 use std::path::Path;
 
 use dds_domain::local_node::HostOs;
+use dds_net::websocket::check_tls_files;
 use dds_node::config::{NodeConfig, unknown_settings};
 use dds_node::p2p_identity::{self, P2pIdentityError};
+use dds_node::provision::check_peer_address;
 use dds_node::{domain_store, identity_store, run_checks};
 
 /// A valid peer id, used only to run the node's own address parser on an
@@ -35,12 +37,36 @@ pub fn check(text: &str, cfg: &NodeConfig, path: &Path) -> Findings {
         Err(e) => f.problems.push(e),
     }
     f.warnings.extend(run_checks::pq_not_checked(cfg, path));
-    let listen = &cfg.network.listen_addr;
-    if dds_net::discovery::parse_peer_multiaddr(&format!("{listen}/p2p/{ANY_PEER}")).is_err() {
-        f.problems.push(format!(
-            "network.listen_addr \"{listen}\" is not usable. Write it like \
-             \"/ip4/0.0.0.0/tcp/4001\"."
-        ));
+    for (setting, listen) in cfg.network.listen_addrs() {
+        match dds_net::discovery::parse_peer_multiaddr(&format!("{listen}/p2p/{ANY_PEER}")) {
+            // A node cannot listen on a name.
+            Ok((_, parsed)) if !listen.starts_with("/dns") => {
+                if run_checks::listen_tls(setting, &parsed, &cfg.network).is_err() {
+                    f.problems.push(format!(
+                        "network.{setting} \"{listen}\" needs tls_cert_path and tls_key_path. \
+                         Behind an HTTPS tunnel or proxy, listen with /ws instead."
+                    ));
+                }
+            }
+            _ => f.problems.push(format!(
+                "network.{setting} \"{listen}\" is not usable. Write it like \
+                 \"/ip4/0.0.0.0/tcp/4001\"."
+            )),
+        }
+    }
+    check_tls(cfg, &mut f);
+    for address in &cfg.network.advertise_addrs {
+        let named = if address.contains("/p2p/") {
+            address.clone()
+        } else {
+            format!("{}/p2p/{ANY_PEER}", address.trim_end_matches('/'))
+        };
+        if check_peer_address(&named).is_err() {
+            f.warnings.push(format!(
+                "network.advertise_addrs entry \"{address}\" cannot be put into a bundle. \
+                 Write it like \"/dns4/dds.example.com/tcp/443/wss\"."
+            ));
+        }
     }
     match check_api_addr(&cfg.network.api_addr, HostOs::current()) {
         Ok(None) => {}
@@ -48,11 +74,17 @@ pub fn check(text: &str, cfg: &NodeConfig, path: &Path) -> Findings {
         Err(problem) => f.problems.push(problem),
     }
     for peer in &cfg.network.bootstrap_peers {
-        if dds_net::discovery::parse_peer_multiaddr(peer).is_err() {
-            f.warnings.push(format!(
+        match dds_net::discovery::parse_peer_multiaddr(peer) {
+            Err(_) => f.warnings.push(format!(
                 "network.bootstrap_peers entry \"{peer}\" is ignored. Write it like \
                  \"/ip4/192.0.2.10/tcp/4001/p2p/<peer id of that machine>\"."
-            ));
+            )),
+            Ok(_) if run_checks::name_without_websocket(peer) => f.warnings.push(format!(
+                "network.bootstrap_peers entry \"{peer}\" cannot be used: a name works \
+                     only in an HTTPS address, which ends in /wss before /p2p. Otherwise use the \
+                     IP address."
+            )),
+            Ok(_) => {}
         }
     }
     if cfg.expiry_scan_interval_secs == 0 {
@@ -64,6 +96,28 @@ pub fn check(text: &str, cfg: &NodeConfig, path: &Path) -> Findings {
             .push("domain.epoch_rotation_secs must be more than 0.".to_string());
     }
     f
+}
+
+/// The TLS files the node reads when it starts.
+fn check_tls(cfg: &NodeConfig, f: &mut Findings) {
+    let files = cfg.network.tls_files();
+    for file in [&files.cert_path, &files.key_path, &files.extra_ca_path]
+        .into_iter()
+        .flatten()
+    {
+        let denied = std::io::ErrorKind::PermissionDenied;
+        if std::fs::File::open(file).is_err_and(|e| e.kind() == denied) {
+            f.warnings.push(format!(
+                "The TLS files were not checked: no permission to read {}. {}",
+                file.display(),
+                HostOs::current().elevate()
+            ));
+            return;
+        }
+    }
+    if let Err(problem) = check_tls_files(&files) {
+        f.problems.push(problem);
+    }
 }
 
 /// The test the node makes before it starts: is this machine admitted to
@@ -356,6 +410,52 @@ mod tests {
         });
         assert!(f.problems.is_empty());
         assert!(f.warnings[0].contains("10.0.0.1:4001") && f.warnings[0].contains("ignored"));
+    }
+
+    #[test]
+    fn websocket_and_tls_settings_are_checked() {
+        let with =
+            |lines: &str| findings(|t| t.replace("[network]\n", &format!("[network]\n{lines}\n")));
+        let good = with(
+            "extra_listen_addrs = [\"/ip4/127.0.0.1/tcp/8443/ws\"]\n\
+             advertise_addrs = [\"/dns4/dds.example.com/tcp/443/wss\"]\n\
+             bootstrap_peers = [\"/dns4/dds.example.com/tcp/443/wss/p2p/\
+             12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN\"]",
+        );
+        assert_eq!(good, Findings::default());
+
+        let f = with("extra_listen_addrs = [\"/ip4/0.0.0.0/tcp/443/wss\", \"443\"]");
+        assert_eq!(f.problems.len(), 2, "{f:?}");
+        assert!(
+            f.problems[0].contains("needs tls_cert_path and tls_key_path"),
+            "{f:?}"
+        );
+        assert!(
+            f.problems[1].starts_with("network.extra_listen_addrs \"443\" is not usable"),
+            "{f:?}"
+        );
+
+        let f = with("tls_extra_ca_path = \"/nowhere/ca.pem\"");
+        assert_eq!(f.problems.len(), 1, "{f:?}");
+        assert!(
+            f.problems[0].starts_with("tls_extra_ca_path /nowhere/ca.pem could not be read"),
+            "{f:?}"
+        );
+        let f = with("tls_key_path = \"/nowhere/key.pem\"");
+        assert!(f.problems[0].contains("belong together"), "{f:?}");
+
+        let f = with(
+            "advertise_addrs = [\"/dns4/dds.example.com/tcp/4001\"]\n\
+             bootstrap_peers = [\"/dns4/dds.example.com/tcp/4001/p2p/\
+             12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN\"]",
+        );
+        assert!(f.problems.is_empty(), "{f:?}");
+        assert_eq!(f.warnings.len(), 2, "{f:?}");
+        assert!(
+            f.warnings[0].contains("cannot be put into a bundle"),
+            "{f:?}"
+        );
+        assert!(f.warnings[1].contains("a name works only"), "{f:?}");
     }
 
     #[test]

@@ -164,13 +164,15 @@ pub const COMMANDS: &[Command] = &[
             optional(
                 "--config",
                 "FILE",
-                "the first machine's dds.toml, to read the first admin and its address from it",
+                "the first machine's dds.toml, to read the first admin and its address \
+                 (advertise_addrs if set) from it",
             ),
             optional(
                 "--peer-address",
                 "ADDRESSES",
                 "where new machines connect to, instead of the address of this machine; several \
-                 with commas, each like /ip4/192.0.2.10/tcp/4001/p2p/<peer ID>",
+                 with commas, each like /ip4/192.0.2.10/tcp/4001/p2p/<peer ID> or, over HTTPS, \
+                 /dns4/dds.example.com/tcp/443/wss/p2p/<peer ID>",
             ),
             switch(
                 "--no-address",
@@ -216,6 +218,46 @@ pub const COMMANDS: &[Command] = &[
         windows_only: false,
     },
     Command {
+        name: "admit-device",
+        summary: "Answer a phone's join request with the file that lets it join",
+        positional: Some(("<PHONE.ddsreq>", "join request")),
+        options: &[
+            required("--config", "FILE", "the dds.toml of this computer's node"),
+            required(
+                "--out",
+                "FILE",
+                "the join file for the phone, e.g. phone.ddsjoin",
+            ),
+            optional(
+                "--peer-id",
+                "ID",
+                "the peer ID the phone shows below its request file; without it the command \
+                 shows the one in the file and asks",
+            ),
+            optional(
+                "--peer-address",
+                "ADDRESSES",
+                "where the phone connects to, besides advertise_addrs of the config; may be given \
+                 more than once, or several with commas, each like \
+                 /ip4/192.0.2.10/tcp/4001/p2p/<peer ID> or, over HTTPS, \
+                 /dns4/dds.example.com/tcp/443/wss/p2p/<peer ID>",
+            ),
+            optional(
+                "--domain-key",
+                "FILE",
+                "default: domain_key.bin in the node's data directory",
+            ),
+            optional(
+                "--domain",
+                "FILE",
+                "default: domain.toml in the node's data directory",
+            ),
+            TTL_DAYS,
+        ],
+        example: "dds-node admit-device phone.ddsreq --config dds.toml --out phone.ddsjoin",
+        windows_only: false,
+    },
+    Command {
         name: "self-admit",
         summary: "Issue the certificate for this machine itself",
         positional: None,
@@ -245,7 +287,11 @@ pub const COMMANDS: &[Command] = &[
             DOMAIN_KEY,
             DOMAIN,
             PEER_ID,
-            optional("--reason", "TEXT", "shown in the revocation list"),
+            optional(
+                "--reason",
+                "TEXT",
+                "kept in the revocation list, which anyone who can connect can read",
+            ),
             optional(
                 "--out",
                 "FILE",
@@ -582,6 +628,11 @@ pub fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     walk(args).find(|(n, _)| *n == name).and_then(|(_, v)| v)
 }
 
+/// Every value of an option that may be given more than once.
+pub fn flags<'a>(args: &'a [String], name: &'a str) -> impl Iterator<Item = &'a str> {
+    walk(args).filter_map(move |(n, v)| v.filter(|_| n == name))
+}
+
 /// The value of an option the command cannot do without. The parser has
 /// checked this already; the error is for callers that skip it.
 pub fn require_flag<'a>(args: &'a [String], name: &str) -> Result<&'a str, UsageError> {
@@ -714,6 +765,25 @@ mod tests {
         ]);
         assert_eq!(flag(&a, "--reason"), Some("--out"));
         assert_eq!(flag(&a, "--out"), None);
+    }
+
+    #[test]
+    fn an_option_given_twice_keeps_both_values() {
+        let (_, a) = parsed(&[
+            "admit-device",
+            "x.ddsreq",
+            "--config=c",
+            "--out=o",
+            "--peer-address",
+            "a",
+            "--peer-address=b,c",
+        ]);
+        assert_eq!(positional(&a), Some("x.ddsreq"));
+        assert_eq!(
+            flags(&a, "--peer-address").collect::<Vec<_>>(),
+            ["a", "b,c"]
+        );
+        assert_eq!(flags(&a, "--ttl-days").count(), 0);
     }
 
     #[test]

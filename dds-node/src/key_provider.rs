@@ -51,12 +51,16 @@ impl SoftwareKeyfile {
         // Stable handle: SHA-256 of the path string (not a secret).
         let handle = hex::encode(Sha256::digest(path.display().to_string().as_bytes()));
 
-        tracing::warn!(
-            path = %path.display(),
-            "the admission key is a file on this machine; on a Mac, \
-             \"dds-node provision-admission-key --backend secure-enclave\" \
-             keeps it in the Secure Enclave instead"
-        );
+        // Not on a phone: the file is in the app's private folder, and there is
+        // no other place the person could move it to.
+        if !cfg!(target_os = "android") {
+            tracing::warn!(
+                path = %path.display(),
+                "the admission key is a file on this machine; on a Mac, \
+                 \"dds-node provision-admission-key --backend secure-enclave\" \
+                 keeps it in the Secure Enclave instead"
+            );
+        }
 
         Ok(Self {
             signing_key,

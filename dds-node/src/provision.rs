@@ -49,8 +49,10 @@ use machine::{ApiAddr, Os, StartError, System, ThisMachine};
 /// [`ProvisionBundle::bootstrap_admin_urn`]). The writer picks the
 /// lowest version the bundle's populated fields require, so a plain
 /// Ed25519 domain bootstrapped before any admin exists still emits a
-/// byte-identical v3 bundle.
-const BUNDLE_VERSION: u64 = 6;
+/// byte-identical v3 bundle. v7 is for addresses that older programs cannot
+/// use: a name, or WebSocket (HTTPS). They then say the file was made by a
+/// newer version.
+const BUNDLE_VERSION: u64 = 7;
 /// Minimum supported bundle version for read. v1 had no integrity
 /// metadata; v2 carried a SHA-256 fingerprint but no signature; we
 /// still read both but emit a warning because neither prevents a
@@ -182,7 +184,9 @@ pub struct ProvisionBundle {
 /// else v3 for legacy Ed25519-only domains with no bootstrap admin
 /// seed — so existing fleets keep emitting byte-identical bundles.
 fn wire_version(bundle: &ProvisionBundle) -> u64 {
-    if !bundle.bootstrap_peers.is_empty() {
+    if bundle.bootstrap_peers.iter().any(|a| needs_version_7(a)) {
+        7
+    } else if !bundle.bootstrap_peers.is_empty() {
         6
     } else if bundle.bootstrap_admin_urn.is_some() {
         5
@@ -211,6 +215,7 @@ fn signing_bytes(bundle: &ProvisionBundle) -> Vec<u8> {
     let version = wire_version(bundle);
     let mut h = Sha256::new();
     match version {
+        7 => h.update(b"dds-bundle-v7|"),
         6 => h.update(b"dds-bundle-v6|"),
         5 => h.update(b"dds-bundle-v5|"),
         4 => h.update(b"dds-bundle-v4|"),
@@ -446,7 +451,7 @@ pub fn save_bundle(
 /// a URN is accepted into a bundle (`create_bundle`) and the point
 /// it's about to be written to disk (`run_provision`), so this can
 /// never be reached through either the CLI or a hand-crafted bundle.
-fn validate_bootstrap_admin_urn(urn: &str) -> Result<(), ProvisionError> {
+pub(crate) fn validate_bootstrap_admin_urn(urn: &str) -> Result<(), ProvisionError> {
     if urn.is_empty() {
         return Err(ProvisionError::Format(
             "bootstrap_admin_urn must not be empty".into(),
@@ -479,7 +484,10 @@ fn validate_bootstrap_admin_urn(urn: &str) -> Result<(), ProvisionError> {
 /// 0x00-0x1F and 0x7F to be escaped, not just CR/LF). Called at both
 /// bundle-creation time (`create_bundle`) and consumption time
 /// (`run_provision`), mirroring `validate_bootstrap_admin_urn`.
-fn validate_toml_safe_string(value: &str, field_name: &str) -> Result<(), ProvisionError> {
+pub(crate) fn validate_toml_safe_string(
+    value: &str,
+    field_name: &str,
+) -> Result<(), ProvisionError> {
     if value.contains(['"', '\\']) || value.chars().any(can_forge) {
         return Err(ProvisionError::Format(format!(
             "{field_name} contains a '\"', '\\\\', or control character that would break \
@@ -493,23 +501,81 @@ fn validate_toml_safe_string(value: &str, field_name: &str) -> Result<(), Provis
 const MAX_BUNDLE_PEERS: usize = 8;
 
 /// An address a bundle may name: one the node can dial (an IP address, a TCP
-/// port and the machine's peer ID), in characters that cannot leave the
-/// string they are written into in the config.
-fn check_peer_address(addr: &str) -> Result<(), ProvisionError> {
+/// port and the machine's peer ID, or a name with WebSocket on TLS), in
+/// characters that cannot leave the string they are written into in the
+/// config.
+pub fn check_peer_address(addr: &str) -> Result<(), ProvisionError> {
     let plain = addr.len() <= 256
         && addr
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/.:-_".contains(&b));
-    let dialable = (addr.starts_with("/ip4/") || addr.starts_with("/ip6/"))
-        && dds_net::discovery::parse_peer_multiaddr(addr).is_ok();
+    let dialable = if addr.starts_with("/ip4/") || addr.starts_with("/ip6/") {
+        dds_net::discovery::parse_peer_multiaddr(addr).is_ok()
+    } else {
+        is_https_by_name(addr)
+    };
     if plain && dialable {
         return Ok(());
     }
     Err(ProvisionError::Format(format!(
         "'{}' is not an address a machine can connect to. It looks like \
-         /ip4/192.0.2.10/tcp/4001/p2p/<peer ID> — with an IP address, not a name",
+         /ip4/192.0.2.10/tcp/4001/p2p/<peer ID> with an IP address, or like \
+         /dns4/dds.example.com/tcp/443/wss/p2p/<peer ID> with a name, for HTTPS",
         crate::log_text::log_safe(addr)
     )))
+}
+
+/// `/dns4/<name>/tcp/<port>/wss/p2p/<peer ID>`, also with `/dns`, `/dns6` or
+/// `/tls/ws`, and nothing else.
+fn is_https_by_name(addr: &str) -> bool {
+    use libp2p::multiaddr::Protocol;
+    let Ok(parsed) = addr.parse::<libp2p::Multiaddr>() else {
+        return false;
+    };
+    let mut parts = parsed.iter();
+    let name = match parts.next() {
+        Some(Protocol::Dns(n) | Protocol::Dns4(n) | Protocol::Dns6(n)) => n,
+        _ => return false,
+    };
+    let host_name = name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    let port = matches!(parts.next(), Some(Protocol::Tcp(p)) if p != 0);
+    let secure = match parts.next() {
+        Some(Protocol::Wss(path)) => path == "/",
+        Some(Protocol::Tls) => matches!(parts.next(), Some(Protocol::Ws(path)) if path == "/"),
+        _ => false,
+    };
+    host_name
+        && port
+        && secure
+        && matches!(parts.next(), Some(Protocol::P2p(_)))
+        && parts.next().is_none()
+}
+
+/// Whether programs older than bundle version 7 could not use the address.
+fn needs_version_7(addr: &str) -> bool {
+    use libp2p::multiaddr::Protocol;
+    addr.parse::<libp2p::Multiaddr>().is_ok_and(|a| {
+        a.iter().any(|p| {
+            matches!(
+                p,
+                Protocol::Dns(_)
+                    | Protocol::Dns4(_)
+                    | Protocol::Dns6(_)
+                    | Protocol::Dnsaddr(_)
+                    | Protocol::Tls
+                    | Protocol::Ws(_)
+                    | Protocol::Wss(_)
+            )
+        })
+    })
 }
 
 /// Which machines a new bundle names, see [`ProvisionBundle::bootstrap_peers`].
@@ -524,35 +590,100 @@ pub enum BundleAddresses<'a> {
     Leave,
 }
 
-/// The address other machines reach this one at: the port it listens on and,
-/// when it listens on every address, the one it connects outwards from.
-fn own_address(config: &crate::config::NodeConfig) -> Result<String, String> {
+/// The addresses `advertise_addrs` names, each with this node's peer ID.
+pub(crate) fn advertised_addresses(
+    config: &crate::config::NodeConfig,
+) -> Result<Vec<String>, String> {
+    use libp2p::multiaddr::Protocol;
+    let own = own_peer_id(config)?;
+    config
+        .network
+        .advertise_addrs
+        .iter()
+        .map(|given| {
+            let parsed: libp2p::Multiaddr = given
+                .parse()
+                .map_err(|e| format!("advertise_addrs '{given}' could not be read: {e}"))?;
+            let named = parsed.iter().find_map(|p| match p {
+                Protocol::P2p(id) => Some(id.to_string()),
+                _ => None,
+            });
+            let address = match named {
+                Some(id) if id == own => given.clone(),
+                Some(_) => {
+                    return Err(format!(
+                        "advertise_addrs '{given}' has the peer ID of another machine"
+                    ));
+                }
+                None => format!("{}/p2p/{own}", given.trim_end_matches('/')),
+            };
+            check_peer_address(&address).map_err(|e| format!("advertise_addrs: {e}"))?;
+            Ok(address)
+        })
+        .collect()
+}
+
+fn own_peer_id(config: &crate::config::NodeConfig) -> Result<String, String> {
+    domain_store::load_admission_cert(&config.admission_path())
+        .map(|cert| cert.body.peer_id)
+        .map_err(|e| format!("its admission certificate could not be read: {e}"))
+}
+
+/// The address other machines reach this one at, taken from where it listens:
+/// the port and, when it listens on every address, the one it connects
+/// outwards from. Plain TCP comes first: a WebSocket listener is often only
+/// for a proxy or tunnel on this machine.
+fn listening_address(config: &crate::config::NodeConfig) -> Result<String, String> {
     use libp2p::multiaddr::Protocol;
     let listen = &config.network.listen_addr;
-    let parsed: libp2p::Multiaddr = listen
-        .parse()
-        .map_err(|e| format!("listen_addr '{listen}' could not be read: {e}"))?;
-    let (mut ip, mut port) = (None, None);
-    for part in parsed.iter() {
-        match part {
-            Protocol::Ip4(a) => ip = Some(IpAddr::from(a)),
-            Protocol::Ip6(a) => ip = Some(IpAddr::from(a)),
-            Protocol::Tcp(p) if p != 0 => port = Some(p),
-            _ => {}
+    let mut websocket = None;
+    let mut tcp = None;
+    for (_, address) in config.network.listen_addrs() {
+        let parsed: libp2p::Multiaddr = address
+            .parse()
+            .map_err(|e| format!("listen address '{address}' could not be read: {e}"))?;
+        let (mut ip, mut port, mut ws, mut tls) = (None, None, false, false);
+        for part in parsed.iter() {
+            match part {
+                Protocol::Ip4(a) => ip = Some(IpAddr::from(a)),
+                Protocol::Ip6(a) => ip = Some(IpAddr::from(a)),
+                Protocol::Tcp(p) if p != 0 => port = Some(p),
+                Protocol::Ws(_) => ws = true,
+                Protocol::Wss(_) | Protocol::Tls => tls = true,
+                _ => {}
+            }
+        }
+        let (Some(ip), Some(port)) = (ip, port) else {
+            continue;
+        };
+        if !ws && !tls {
+            tcp = Some((ip, port, ""));
+            break;
+        }
+        // Others can use an IP address only without TLS, and only when the
+        // listener is not for this machine alone.
+        if !tls && !ip.is_loopback() {
+            websocket.get_or_insert((ip, port, "/ws"));
         }
     }
-    let (Some(ip), Some(port)) = (ip, port) else {
-        return Err(format!("listen_addr '{listen}' has no fixed IP port"));
+    let Some((ip, port, suffix)) = tcp.or(websocket) else {
+        return Err(if config.network.uses_websocket() {
+            format!(
+                "others cannot be told a WebSocket address such as '{listen}'; set \
+                 advertise_addrs to the address they use"
+            )
+        } else {
+            format!("listen_addr '{listen}' has no fixed IP port")
+        });
     };
     let ip = if ip.is_unspecified() {
         outward_address().ok_or("this machine has no network connection")?
     } else {
         ip
     };
-    let cert = domain_store::load_admission_cert(&config.admission_path())
-        .map_err(|e| format!("its admission certificate could not be read: {e}"))?;
+    let peer_id = own_peer_id(config)?;
     let kind = if ip.is_ipv4() { "ip4" } else { "ip6" };
-    Ok(format!("/{kind}/{ip}/tcp/{port}/p2p/{}", cert.body.peer_id))
+    Ok(format!("/{kind}/{ip}/tcp/{port}{suffix}/p2p/{peer_id}"))
 }
 
 /// The IPv4 address this machine uses to reach other networks. Connecting a
@@ -579,15 +710,20 @@ fn bundle_peers(
         }
         (BundleAddresses::FromConfig, Some(config)) => {
             let mut peers = Vec::new();
-            match own_address(config) {
-                Ok(addr) => peers.push(addr),
-                Err(why) => eprintln!(
-                    "WARNING: the address of this machine is not in the bundle, because {why}. \
-                     Give it with --peer-address."
-                ),
+            if config.network.advertise_addrs.is_empty() {
+                match listening_address(config) {
+                    Ok(addr) => peers.push(addr),
+                    Err(why) => eprintln!(
+                        "WARNING: the address of this machine is not in the bundle, because \
+                         {why}. Give it with --peer-address."
+                    ),
+                }
+            } else {
+                // Asked for in the config: a mistake there stops the command.
+                peers.extend(advertised_addresses(config).map_err(ProvisionError::Format)?);
             }
-            // One that cannot be written into a bundle, such as a name, is
-            // left out: the machine that joins can be told by hand.
+            // One that cannot be written into a bundle, such as a name without
+            // HTTPS, is left out: the machine that joins can be told by hand.
             peers.extend(
                 config
                     .network
@@ -812,6 +948,13 @@ pub fn load_bundle(path: &Path) -> Result<ProvisionBundle, ProvisionError> {
         )));
     }
 
+    if version < 7 && stored_peers.iter().any(|a| needs_version_7(a)) {
+        return Err(ProvisionError::Format(format!(
+            "v{version} bundle carries a name or a WebSocket address — only v7+ may \
+             include one, refuse to import"
+        )));
+    }
+
     let bundle = ProvisionBundle {
         bootstrap_peers: stored_peers,
         domain_name: get_text("domain_name")?,
@@ -850,7 +993,7 @@ pub fn load_bundle(path: &Path) -> Result<ProvisionBundle, ProvisionError> {
     let computed_fingerprint = compute_fingerprint(&bundle);
 
     match version {
-        3..=6 => {
+        3..=7 => {
             // **H-10 (security review)**: v3 and later MUST carry a
             // signature and MUST carry the fingerprint. Both are
             // verified here; the caller then prints the fingerprint
@@ -1066,7 +1209,22 @@ pub fn create_bundle(
         for addr in &bundle.bootstrap_peers {
             println!("    {addr}");
         }
-        println!("  (DDS 1.8.4 and older cannot read such a bundle; for them add --no-address.)");
+        if wire_version(&bundle) >= 7 {
+            println!(
+                "  (DDS 1.9.0 and older cannot read a bundle with a name or a WebSocket \
+                 address.)"
+            );
+            if config.is_some_and(|c| c.network.tls_extra_ca_path.is_some()) {
+                println!(
+                    "  The bundle does not carry your own certificate authority: copy it to the \
+                     new machine and set tls_extra_ca_path there."
+                );
+            }
+        } else {
+            println!(
+                "  (DDS 1.8.4 and older cannot read such a bundle; for them add --no-address.)"
+            );
+        }
     }
     if unprotected {
         eprintln!(
@@ -3310,6 +3468,183 @@ mod tests {
         std::fs::write(&given, tampered).unwrap();
         let message = load_bundle(&given).unwrap_err().to_string();
         assert!(message.contains("changed after it was made"), "{message}");
+    }
+
+    /// A node reached over HTTPS is named by `advertise_addrs`; the bundle
+    /// is then version 7, which older programs refuse as too new.
+    #[test]
+    fn a_bundle_with_an_https_name_is_version_7_and_the_joiner_connects_there() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = TempDir::new().unwrap();
+        let domain_dir = dir.path().join("domain");
+        std::fs::create_dir_all(&domain_dir).unwrap();
+        unsafe { std::env::set_var("DDS_DOMAIN_PASSPHRASE", "") };
+        unsafe { std::env::remove_var("DDS_REQUIRE_ENCRYPTED_KEYS") };
+        let key = DomainKey::generate("https-test", &mut OsRng);
+        domain_store::save_domain_file(&domain_dir.join("domain.toml"), &key.domain()).unwrap();
+        domain_store::save_domain_key(&domain_dir.join("domain_key.bin"), &key).unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let make = |out: &Path, config: Option<&Path>, addresses| {
+            create_bundle(&domain_dir, "org", out, None, config, addresses)
+        };
+
+        make(&file("first.dds"), None, BundleAddresses::FromConfig).unwrap();
+        let first = run_provision(&file("first.dds"), Some(&file("one")), false).unwrap();
+        let id = first.peer_id.clone();
+        let text = std::fs::read_to_string(&first.config_path).unwrap();
+        // Behind a tunnel: plain WebSocket for the proxy on this machine.
+        let with = |network: &str| {
+            let changed = text.replace("listen_addr = \"/ip4/0.0.0.0/tcp/4001\"", network);
+            assert_ne!(changed, text);
+            std::fs::write(&first.config_path, changed).unwrap();
+            crate::config::NodeConfig::from_file(&first.config_path).unwrap()
+        };
+        let config = Some(first.config_path.as_path());
+        with(
+            "listen_addr = \"/ip4/127.0.0.1/tcp/8443/ws\"\n\
+             advertise_addrs = [\"/dns4/dds.example.com/tcp/443/wss\"]",
+        );
+        let bundle_path = file("https.dds");
+        make(&bundle_path, config, BundleAddresses::FromConfig).unwrap();
+        let address = format!("/dns4/dds.example.com/tcp/443/wss/p2p/{id}");
+        let loaded = load_bundle(&bundle_path).unwrap();
+        assert_eq!(loaded.bootstrap_peers, std::slice::from_ref(&address));
+        assert_eq!(wire_version(&loaded), 7);
+
+        let second = run_provision(&bundle_path, Some(&file("two")), false).unwrap();
+        let joined = crate::config::NodeConfig::from_file(&second.config_path).unwrap();
+        assert_eq!(
+            joined.network.bootstrap_peers,
+            std::slice::from_ref(&address)
+        );
+        assert!(joined.network.uses_websocket());
+
+        // The same file with the version of older programs is refused.
+        let bytes = std::fs::read(&bundle_path).unwrap();
+        let mut value: CborValue = ciborium::from_reader(&bytes[..]).unwrap();
+        for (k, v) in value.as_map_mut().unwrap() {
+            if k.as_text() == Some("version") {
+                assert_eq!(*v, CborValue::Integer(7u64.into()));
+                *v = CborValue::Integer(6u64.into());
+            }
+        }
+        let mut older = Vec::new();
+        ciborium::into_writer(&value, &mut older).unwrap();
+        std::fs::write(file("older.dds"), older).unwrap();
+        let message = load_bundle(&file("older.dds")).unwrap_err().to_string();
+        assert!(message.contains("only v7+"), "{message}");
+        // And another name does not load.
+        let at = bytes
+            .windows(15)
+            .position(|w| w == b"dds.example.com")
+            .unwrap();
+        let mut tampered = bytes.clone();
+        tampered[at] = b'x';
+        std::fs::write(file("tampered.dds"), tampered).unwrap();
+        let message = load_bundle(&file("tampered.dds")).unwrap_err().to_string();
+        assert!(message.contains("changed after it was made"), "{message}");
+
+        // Without advertise_addrs a WebSocket for a proxy is not named: the
+        // others could not use it. A TCP listener beside it is.
+        let none = file("none.dds");
+        with("listen_addr = \"/ip4/127.0.0.1/tcp/8443/ws\"");
+        make(&none, config, BundleAddresses::FromConfig).unwrap();
+        assert!(load_bundle(&none).unwrap().bootstrap_peers.is_empty());
+        with(
+            "listen_addr = \"/ip4/127.0.0.1/tcp/8443/ws\"\n\
+             extra_listen_addrs = [\"/ip4/192.0.2.5/tcp/4001\"]",
+        );
+        make(&none, config, BundleAddresses::FromConfig).unwrap();
+        assert_eq!(
+            load_bundle(&none).unwrap().bootstrap_peers,
+            [format!("/ip4/192.0.2.5/tcp/4001/p2p/{id}")]
+        );
+        assert_eq!(wire_version(&load_bundle(&none).unwrap()), 6);
+
+        // A mistake in advertise_addrs stops the command.
+        for (advertise, expected) in [
+            ("/dns4/dds.example.com/tcp/443", "is not an address"),
+            (
+                "/dns4/dds.example.com/tcp/443/wss/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN",
+                "the peer ID of another machine",
+            ),
+            ("dds.example.com:443", "could not be read"),
+        ] {
+            with(&format!(
+                "listen_addr = \"/ip4/127.0.0.1/tcp/8443/ws\"\n\
+                 advertise_addrs = [\"{advertise}\"]"
+            ));
+            let out = file("bad.dds");
+            let message = make(&out, config, BundleAddresses::FromConfig)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(expected), "{message}");
+            assert!(!out.exists());
+        }
+    }
+
+    /// A bundle made by DDS 1.9.0, which knows nothing of names or HTTPS.
+    #[test]
+    fn a_bundle_from_dds_1_9_0_still_loads() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let bundle =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1.9.0/provision-v6.dds");
+        let loaded = load_bundle(&bundle).unwrap();
+        assert_eq!(wire_version(&loaded), 6);
+        let address = "/ip4/192.0.2.19/tcp/4001/p2p/\
+                       12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+        assert_eq!(loaded.bootstrap_peers, [address]);
+
+        unsafe { std::env::set_var("DDS_DOMAIN_PASSPHRASE", "fixture-passphrase") };
+        unsafe { std::env::remove_var("DDS_REQUIRE_ENCRYPTED_KEYS") };
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("node-data");
+        let result = run_provision(&bundle, Some(&data_dir), false).unwrap();
+        let joined = crate::config::NodeConfig::from_file(&result.config_path).unwrap();
+        assert_eq!(joined.network.bootstrap_peers, [address]);
+    }
+
+    /// Only whole, plain addresses: an IP address, or a name with HTTPS.
+    #[test]
+    fn peer_addresses_with_names_are_checked_strictly() {
+        const ID: &str = "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+        for good in [
+            "/dns/dds.example.com/tcp/443/wss",
+            "/dns4/dds.example.com/tcp/443/wss",
+            "/dns6/dds.example.com/tcp/8443/tls/ws",
+            "/dns4/localhost/tcp/443/wss",
+            "/dns4/my_host-1.internal/tcp/443/wss",
+            "/ip4/192.0.2.7/tcp/443/wss",
+            "/ip4/192.0.2.7/tcp/4001",
+        ] {
+            let address = format!("{good}/p2p/{ID}");
+            check_peer_address(&address).unwrap_or_else(|e| panic!("{address}: {e}"));
+        }
+        for bad in [
+            "/dns4/dds.example.com/tcp/443/ws",
+            "/dns4/dds.example.com/tcp/4001",
+            "/dns4/dds.example.com/tcp/0/wss",
+            "/dns4/dds.example.com/udp/443/quic-v1",
+            "/dns4/dds.example.com/tcp/443/tls/sni/other.example/ws",
+            "/dns4/dds.example.com/tcp/443/tls/wss",
+            "/dns4/-dds.example.com/tcp/443/wss",
+            "/dns4/dds..example.com/tcp/443/wss",
+            "/dns4/dds.example.com./tcp/443/wss",
+            "/dns4/dds example.com/tcp/443/wss",
+            "/dnsaddr/dds.example.com/tcp/443/wss",
+            "/dns4/dds.example.com/tcp/443/wss/tcp/1",
+        ] {
+            let address = format!("{bad}/p2p/{ID}");
+            assert!(check_peer_address(&address).is_err(), "{address}");
+        }
+        for bad in [
+            "/dns4/dds.example.com/tcp/443/wss".to_string(),
+            format!("/dns4/dds.example.com/tcp/443/wss/p2p/{ID}/p2p/{ID}"),
+            format!("/dns4/dds.example.com/tcp/443/wss/p2p/{ID}\"]\ntrusted_roots = [\"x"),
+            format!("/dns4/{}/tcp/443/wss/p2p/{ID}", "a".repeat(64)),
+        ] {
+            assert!(check_peer_address(&bad).is_err(), "{bad}");
+        }
     }
 
     /// **SC-2** — single-file provisioning emits UDS-first defaults
